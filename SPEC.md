@@ -50,7 +50,7 @@ Each array has one **dtype** (`int8|16|32|64`, `uint8|16|32|64`, `float32|64`, `
 
 ### 1.3 Catalog
 
-The catalog is a table with exactly one row per entry, where row `i` describes entry `i`. Its columns are the dimensions that identify an entry, of any Arrow type (integer, float, string, date, …). The format does not reserve column names. The catalog is stored as Apache Parquet (§4.5), so any Parquet or Arrow tool can query it. Readers SHOULD load the whole catalog when a file is opened; catalogs are small (one row per entry, not per cell or axis position). Catalog column names MUST differ from the array's axis names, so a selection like `scenario_id=7, calendar_year=2050` is unambiguous.
+The catalog is a table with exactly one row per entry, where row `i` describes entry `i`. Its columns are the dimensions that identify an entry, of any table column type (integer, float, string, date, …; §2.5). The format does not reserve column names. The catalog is stored as a table BLOB (§2.5, §4.5). Readers SHOULD load the whole catalog when a file is opened; catalogs are small (one row per entry, not per cell or axis position). Catalog column names MUST differ from the array's axis names, so a selection like `scenario_id=7, calendar_year=2050` is unambiguous.
 
 **Catalog column or axis?** A dimension SHOULD be an axis when (1) its values are shared by the entries and known up front, or extended only at the end; (2) nearly every entry has data for every value, independent of the other catalog columns; (3) the values measure the same quantity in the same units (different variables are separate arrays); and (4) reads slice across it, such as time series or all asset types at one cell. Everything else, such as run identifiers, scenarios and sparse combinations, belongs in the catalog.
 
@@ -58,7 +58,7 @@ The catalog is a table with exactly one row per entry, where row `i` describes e
 
 ### 1.4 Axes
 
-An axis is a name, a one-column Arrow table of **values** (integers, dates, timestamps, strings, …) and a `sorted` flag. Position `i` along the dimension is described by row `i` of the table, just as entry `i` is described by catalog row `i`. Association is purely positional; nothing else links values to data.
+An axis is a name, a one-column table (§2.5) of **values** (integers, dates, timestamps, strings, …) and a `sorted` flag. Position `i` along the dimension is described by row `i` of the table, just as entry `i` is described by catalog row `i`. Association is purely positional; nothing else links values to data.
 
 - A **sorted** axis has strictly increasing values. Readers can select ranges (`2030 ≤ year ≤ 2050`) by binary search. It can only be extended with values greater than the last.
 - An **unsorted** (categorical) axis has unique values in any order, selected by value. It can be extended with any new values.
@@ -132,7 +132,7 @@ Everything after the header is a sequence of records:
 | `GRID` | UTF-8 JSON grid definition (§3) | grid; refers to earlier BLOBs |
 | `BLOB` | opaque bytes | grid geometry, masks, parent maps, catalogs, chunk indexes |
 | `SCHM` | UTF-8 JSON array definition (§4) | declares an array before any of its chunks |
-| `CATL` | `u16` array id, `u64` first entry, Arrow IPC stream bytes | catalog rows for streaming readers |
+| `CATL` | `u16` array id, `u64` first entry, table payload (§2.5) | catalog rows for streaming readers |
 | `CHNK` | chunk key + encoded chunk (§2.3) | data |
 | `FOOT` | zstd-compressed UTF-8 JSON manifest (§2.4) | index of the file |
 
@@ -168,7 +168,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
       "dtype": "float32",
       "fill_value": "NaN",
       "dims": ["entry", "calendar_day", "cell"],
-      "axes": [{"name": "calendar_day", "dtype": "date32[day]", "sorted": true,
+      "axes": [{"name": "calendar_day", "dtype": "date32", "sorted": true,
                 "values": {"offset": 123, "length": 4400}}],
       "shape": [4, 1096, 1657],
       "chunks": [4, 366, 256],
@@ -187,11 +187,48 @@ The FOOT record payload is a zstd frame containing a JSON object:
 
 - `fill_value` is a JSON number, or one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`.
 - `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
-- `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a BLOB holding the axis values as a one-column Arrow IPC stream whose column has the axis name. `dtype` is the Arrow type, for information.
+- `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information.
 - `chunk_index[k]` points to the chunk index BLOB for overview level `k` (§4.6).
 - `extent` points to a BLOB of zstd-compressed `int64` values with shape `(entries, max(1, axes), 2)`: for each entry and axis, the half-open range `[first, last + 1)` of positions written, or `(0, 0)` if nothing has been written. It is a hull: positions inside it that were never written read as fill. An array without axes stores `(0, 1)` for written entries.
 
 **Placement.** At each commit, writers SHOULD write every BLOB that opening the file needs immediately before the FOOT record: the axis values, catalog, extent and chunk indexes of every array. This includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Compaction (§4.3) keeps this order. A remote reader can then open a file with one read of its last few hundred kilobytes (§6.1). The grid is the exception: an embedded grid's BLOBs stay where they were written, and an external grid is a separate file.
+
+### 2.5 Tables
+
+Catalogs, axis values, `CATL` rows, grid cell tables and the collection index are small columnar **tables**. They use weft's own encoding, built from the chunk codecs (§5), so a reader needs no Parquet or Arrow library. A table payload (the whole payload of a table BLOB, or the rest of a `CATL` payload) is:
+
+| Size | Field |
+|---|---|
+| 4 | `u32` header length `h` |
+| h | zstd frame holding the UTF-8 JSON header |
+| … | the parts of every column, in column order |
+
+```jsonc
+{"rows": 4,
+ "columns": [{"name": "run_id", "type": "int64", "parts": [[12, [{"name": "delta", "axis": 0}, {"name": "pcodec", "level": 8}]]]},
+             {"name": "label", "type": "string", "nulls": true,
+              "parts": [[9, [{"name": "bytes"}, {"name": "zstd", "level": 9}]], [14, ...], [20, ...]]}]}
+```
+
+Each part is a 1-D array encoded with a pipeline (§5) and stored as `[byte length, pipeline]`. Its element count isn't stored; it follows from `rows` and the parts before it. A part with 0 elements has length 0 and pipeline `[bytes]`. A column's parts are, in order:
+
+1. **validity**, only when `"nulls": true`: a `uint8` bit array of `rows` bits, 1 = valid, most significant bit first, padded to a whole byte (like the NaN mask in §5);
+2. the **values** for the column's type:
+   - `bool`: `uint8` 0 or 1, one per row;
+   - `int8` … `int64`, `uint8` … `uint64`, `float32`, `float64`: one value per row;
+   - `date32`: `int32` days since 1970-01-01;
+   - `timestamp[u]`, `duration[u]` with unit `u` in `s`, `ms`, `us`, `ns`: `int64` counts of the unit since 1970-01-01T00:00:00 UTC (timestamps) or of elapsed time. A timestamp column MAY have a `"tz"` key with an IANA zone name or offset, for display only;
+   - `string` (UTF-8), `binary`: `int32` byte lengths, one per row, then the `uint8` bytes of all rows concatenated;
+   - `list<T>`: `int32` lengths, one per row, then the parts of the child values of type `T` (with as many elements as the lengths sum to; `T` may itself be a list);
+   - `null`: no parts.
+
+Null rows still have a value slot, which holds 0, an empty string or an empty list. Nulls are only allowed at the top level of a column: list elements can't be null. Floats are stored bit-exactly, so NaN and -0.0 are kept.
+
+Writers choose each part's pipeline; the reference writer tries `[delta(axis 0), pcodec]`, `[pcodec]`, `[decimal, pcodec]` (floats with a decimal exponent), `[bytes, shuffle, zstd]` and `[bytes, zstd]` and keeps the smallest, and uses `[bytes, zstd]` for 1-byte parts. Writers SHOULD normalize types with the same content onto these: dictionary-encoded columns to their value type, large or view strings, binaries and lists to `string`, `binary` and `list`.
+
+Because column sizes are in the header, a reader can fetch a subset of columns with two range reads: the start of the payload (header), then those columns' byte ranges. Such a partial read doesn't check the record's CRC, which covers the whole payload.
+
+**Why not Parquet.** On the 126,174-cell test grid, the level-0 `cells` table is 3.97 MB in this encoding against 8.96 MB as Parquet with zstd (6.52 MB with Parquet's byte-stream-split and delta encodings), and decodes in 10 ms against 51 ms. All seven levels take 5.23 MB against 12.0 MB. Catalogs of a few rows are 250–320 bytes against 1.4–2.9 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
 
 ---
 
@@ -234,13 +271,13 @@ The FOOT record payload is a zstd frame containing a JSON object:
 }
 ```
 
-`cells` (for level 0 and for each overview level) is a BLOB containing a Parquet table in storage order with these columns:
+`cells` (for level 0 and for each overview level) is a table BLOB (§2.5) in storage order with these columns:
 
 | Column | Type | Notes |
 |---|---|---|
 | `id` | int64 | stable cell id (level 0), or the storage index (overview levels) |
 | `faces` | list<list<list<int32>>> | `topology` only: polygons → rings → signed arc references (§3.5); null for cells with no geometry |
-| `geometry` | binary (WKB) | `polygons` only (the table is then GeoParquet); null for cells with no geometry |
+| `geometry` | binary (WKB) | `polygons` only (ISO WKB, no SRID; the CRS is the grid's); null for cells with no geometry |
 | `area` | float64 | used for area-weighted aggregation |
 | `x`, `y` | float64 | representative point (inside the polygon) |
 | `xmin`, `ymin`, `xmax`, `ymax` | float64 | bounding box, used for spatial queries |
@@ -341,7 +378,7 @@ When writing, values at masked-out cells MUST be stored as the fill value, which
 
 ### 4.5 Catalog storage
 
-The catalog BLOB is a Parquet file, with zstd compression recommended. It has one row group per append, or is rewritten as one row group on compaction. Row order is entry order.
+The catalog BLOB is a table (§2.5) whose row order is entry order. Each commit writes the whole catalog again; catalogs are small. Streaming readers get the rows of each append from `CATL` records instead (§7).
 
 ### 4.6 Chunk index
 
@@ -457,7 +494,7 @@ A **collection index** is an optional weft file (suggested extension `.weftc`) t
                     "axes": [["calendar_year", "int16", true]]},
       "levels": 7,
       "axes": [{"name": "calendar_year", "sorted": true, "values": {"offset": 64, "length": 600}}],
-      "catalog": {"offset": 680, "length": 2400}   // Parquet: the union catalog + __member, __entry
+      "catalog": {"offset": 680, "length": 2400}   // table (§2.5): the union catalog + __member, __entry
     }
   }
 }
@@ -478,14 +515,16 @@ A reader MUST NOT read a member through the recorded footer without checking the
 - NaN-aware `decimal` (`"nan": "mask"`, §5).
 - Collections and the collection index (§8.1, §8.2).
 - Metadata placement for one-request opens, and remote reading (§2.4, §6.1).
+- Tables in weft's own encoding (§2.5) instead of Apache Parquet and Arrow IPC, for catalogs, axis values, `CATL` rows, grid cell tables and the collection index.
 
 ### Open questions
 
+- Row blocks for very large tables, so a reader can fetch some rows of a column without decoding all of it. Today a column is one part per array, which is fine for catalogs and grids up to a few hundred thousand cells.
 - A paged chunk index (one BLOB per entry chunk, or per entry chunk and axis chunk), so that opening a file with hundreds of runs doesn't load every run's chunk offsets, and a flush doesn't rewrite them all. One file per run plus a collection index avoids the problem today (§4.6).
 - Exact (per-position) coverage per entry, if the extent hull proves too coarse.
 - An optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level.
 - A "union" axis whose values only some entries have (filled elsewhere), if dense axes prove too strict.
 - Topology for meshes with non-polygonal elements (UGRID edges and nodes as data locations).
-- Integer bounding-box columns for topology cells: they lie on the quantum grid. The float `area`, `x`, `y` and bbox columns are now about a third of the 126,174-cell grid's level-0 `cells` BLOB.
+- Integer bounding-box columns for topology cells: they lie on the quantum grid. The float `area`, `x`, `y` and bbox columns are 3.2 MB of the 126,174-cell grid's 3.97 MB level-0 `cells` table; `faces` is 0.57 MB.
 - A spatial index finer than per-chunk bounding boxes, for very large irregular grids.
 - Registering `decimal` and `xor` as Zarr v3 codecs so the chunk encoding is interoperable.

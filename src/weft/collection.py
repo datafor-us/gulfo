@@ -19,11 +19,10 @@ import os
 
 import numpy as np
 import polars as pl
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 from . import container as C
-from .file import Array, File, Selection, _AxisState, _ipc_bytes, _ipc_table, _parquet_bytes, _spatial_selection, open_file
+from . import table
+from .file import Array, File, Selection, _AxisState, _axis_bytes, _axis_values, _spatial_selection, open_file
 
 INDEX_KEY = "collection"
 
@@ -287,9 +286,9 @@ def write_collection_index(path, members) -> dict:
                               "axes": [list(x) for x in ca._sig["axes"]]},
                 "levels": ca.levels,
                 "axes": [{"name": a.name, "sorted": a.sorted,
-                          "values": w.write_record(b"BLOB", _ipc_bytes(pa.table({a.name: pa.array(a.values)})))}
+                          "values": w.write_record(b"BLOB", _axis_bytes(a.name, a.values))}
                          for a in ca.axes],
-                "catalog": w.write_record(b"BLOB", _parquet_bytes(df)),
+                "catalog": w.write_record(b"BLOB", table.encode(df)),
             }
         manifest = {"format": "weft", "version": list(C.VERSION), "grid": gdef, "arrays": {},
                     INDEX_KEY: {"members": mem, "arrays": arrays}, "attrs": {}}
@@ -321,8 +320,8 @@ def _open_index(path) -> Collection:
         for name, d in ci["arrays"].items():
             sig = {**d["signature"], "catalog": [tuple(c) for c in d["signature"]["catalog"]],
                    "axes": [tuple(x) for x in d["signature"]["axes"]]}
-            df = pl.from_arrow(pq.read_table(pa.BufferReader(r.record(d["catalog"]))))
-            axes = [_AxisState(a["name"], _ipc_table(r.record(a["values"])).column(0).to_numpy(zero_copy_only=False),
+            df = pl.from_arrow(table.decode(r.record(d["catalog"])))
+            axes = [_AxisState(a["name"], _axis_values(r.record(a["values"])),
                                a["sorted"], None) for a in d["axes"]]
             arrays[name] = {"sig": sig, "levels": d["levels"], "axes": axes,
                             "catalog": df.drop("__member", "__entry"),

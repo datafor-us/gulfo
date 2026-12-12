@@ -5,17 +5,15 @@ overview levels, storage order, fingerprints and value aggregation for overviews
 from __future__ import annotations
 
 import hashlib
-import io
-import json
 import math
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 import shapely
 import zstandard
 
 from . import container as C
+from . import table as WT
 from . import topology as T
 
 HILBERT_BITS = 16
@@ -56,37 +54,6 @@ def _unzstd(b: bytes) -> bytes:
 
 def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
-
-
-class SliceFile(io.RawIOBase):
-    """File-like view of one record's payload, so pyarrow can read Parquet column subsets
-    from a BLOB without reading the whole BLOB."""
-
-    def __init__(self, reader, r):
-        self.reader = reader
-        self.start = r["offset"] + C.RECORD_HEADER.size
-        self.size = r["length"] - C.RECORD_HEADER.size
-        self.pos = 0
-
-    def readable(self):
-        return True
-
-    def seekable(self):
-        return True
-
-    def seek(self, off, whence=0):
-        self.pos = {0: off, 1: self.pos + off, 2: self.size + off}[whence]
-        return self.pos
-
-    def tell(self):
-        return self.pos
-
-    def readinto(self, b):
-        n = max(0, min(len(b), self.size - self.pos))
-        data = self.reader.read_at(self.start + self.pos, n)
-        b[: len(data)] = data
-        self.pos += len(data)
-        return len(data)
 
 
 # --------------------------------------------------------------------------------------
@@ -320,13 +287,7 @@ def _cells_table(ids, area, pts, bounds, faces) -> bytes:
         "y": pa.array(pts[:, 1], pa.float64()),
         "xmin": bounds[:, 0], "ymin": bounds[:, 1], "xmax": bounds[:, 2], "ymax": bounds[:, 3],
     })
-    return _parquet(tbl)
-
-
-def _parquet(tbl) -> bytes:
-    buf = io.BytesIO()
-    pq.write_table(tbl, buf, compression="zstd", compression_level=9, row_group_size=65536)
-    return buf.getvalue()
+    return WT.encode(tbl)
 
 
 def detect_quantum(geoms, max_decimals=9) -> float:
@@ -372,29 +333,16 @@ def snap(geoms, quantum):
     return shapely.transform(geoms, lambda c: T.to_float(np.rint(c / quantum).astype(np.int64), (0.0, 0.0), quantum))
 
 
-def _geoparquet(ids, geoms, area, pts, bounds, crs) -> bytes:
+def _wkb_cells_table(ids, geoms, area, pts, bounds) -> bytes:
     wkb = shapely.to_wkb(geoms, include_srid=False)
-    tbl = pa.table({
+    return WT.encode(pa.table({
         "id": pa.array(ids, pa.int64()),
         "geometry": pa.array(list(wkb), pa.binary()),
         "area": pa.array(area, pa.float64()),
         "x": pa.array(pts[:, 0], pa.float64()),
         "y": pa.array(pts[:, 1], pa.float64()),
         "xmin": bounds[:, 0], "ymin": bounds[:, 1], "xmax": bounds[:, 2], "ymax": bounds[:, 3],
-    })
-    types = sorted({t for t in shapely.get_type_id(geoms[~shapely.is_missing(geoms)]).tolist()})
-    names = {3: "Polygon", 6: "MultiPolygon", 0: "Point", 1: "LineString", 5: "MultiLineString", 4: "MultiPoint", 7: "GeometryCollection"}
-    try:
-        import pyproj
-        crs_json = json.loads(pyproj.CRS(crs).to_json())
-    except Exception:
-        crs_json = None
-    geo = {"version": "1.1.0", "primary_column": "geometry",
-           "columns": {"geometry": {"encoding": "WKB", "geometry_types": [names[t] for t in types], "crs": crs_json}}}
-    tbl = tbl.replace_schema_metadata({"geo": json.dumps(geo)})
-    buf = io.BytesIO()
-    pq.write_table(tbl, buf, compression="zstd", compression_level=9, row_group_size=65536)
-    return buf.getvalue()
+    }))
 
 
 def _union(geoms):
@@ -588,7 +536,7 @@ class IrregularGrid:
 
         def cells(lv):
             if not topo:
-                return [_geoparquet(lv["ids"], lv["geoms"], lv["area"], lv["pts"], lv["bounds"], self.crs)]
+                return [_wkb_cells_table(lv["ids"], lv["geoms"], lv["area"], lv["pts"], lv["bounds"])]
             arcs, faces, _ = T.encode(lv["geoms"], self.topology["quantum"], self.topology["origin"])
             return [_cells_table(lv["ids"], lv["area"], lv["pts"], lv["bounds"], faces),
                     T.arcs_blob(arcs)]
@@ -647,8 +595,8 @@ class IrregularGrid:
     def column(self, name, level=0) -> np.ndarray:
         key = (level, name)
         if key not in self._cols:
-            f = pq.ParquetFile(SliceFile(self._reader, self._cells_ref(level)))
-            self._cols[key] = f.read(columns=[name]).column(name).to_numpy(zero_copy_only=False)
+            t = WT.read(self._reader, self._cells_ref(level), [name])
+            self._cols[key] = t.column(name).to_numpy(zero_copy_only=False)
         return self._cols[key]
 
     def ids(self, level=0) -> np.ndarray:
@@ -665,8 +613,7 @@ class IrregularGrid:
         return self._parents[level]
 
     def cells(self, level=0, columns=None) -> pa.Table:
-        f = pq.ParquetFile(SliceFile(self._reader, self._cells_ref(level)))
-        return f.read(columns=columns)
+        return WT.read(self._reader, self._cells_ref(level), columns)
 
     def geometries(self, level=0) -> np.ndarray:
         if self._reader is None and hasattr(self, "_build"):

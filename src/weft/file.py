@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import itertools
 import json
 import math
@@ -13,12 +12,11 @@ from dataclasses import dataclass, field
 import numpy as np
 import polars as pl
 import pyarrow as pa
-import pyarrow.ipc
-import pyarrow.parquet as pq
 import zstandard
 
 from . import codecs
 from . import container as C
+from . import table
 from .grid import IrregularGrid, RegularGrid, aggregate_regular, read_grid
 
 # --------------------------------------------------------------------------------------
@@ -26,21 +24,12 @@ from .grid import IrregularGrid, RegularGrid, aggregate_regular, read_grid
 # --------------------------------------------------------------------------------------
 
 
-def _ipc_bytes(table: pa.Table) -> bytes:
-    sink = io.BytesIO()
-    with pa.ipc.new_stream(sink, table.schema) as w:
-        w.write_table(table)
-    return sink.getvalue()
+def _axis_bytes(name: str, values) -> bytes:
+    return table.encode(pa.table({name: pa.array(values)}))
 
 
-def _ipc_table(b: bytes) -> pa.Table:
-    return pa.ipc.open_stream(b).read_all()
-
-
-def _parquet_bytes(df: pl.DataFrame) -> bytes:
-    buf = io.BytesIO()
-    pq.write_table(df.to_arrow(), buf, compression="zstd", compression_level=9)
-    return buf.getvalue()
+def _axis_values(b: bytes) -> np.ndarray:
+    return table.decode(b).column(0).to_numpy(zero_copy_only=False)
 
 
 def _is_nan(v):
@@ -107,7 +96,7 @@ class _AxisState:
 
     @property
     def dtype(self):
-        return str(pa.array(self.values).type)
+        return table.type_name(pa.array(self.values).type)
 
     def positions(self, sel) -> np.ndarray:
         """None (all), slice (positions), (lo, hi) inclusive range (sorted axes), or value(s)."""
@@ -243,7 +232,7 @@ class Array:
         self.axes: list[_AxisState] = []
         for a in meta.get("axes", []):
             vals = a["array"] if "array" in a else \
-                _ipc_table(file._reader.record(a["values"])).column(0).to_numpy(zero_copy_only=False)
+                _axis_values(file._reader.record(a["values"]))
             self.axes.append(_AxisState(a["name"], vals, a["sorted"], a.get("values")))
         k = len(self.axes)
         shape = meta.get("shape", [0])
@@ -292,7 +281,7 @@ class Array:
     def catalog(self) -> pl.DataFrame:
         if self._catalog is None:
             if self._catalog_ref:
-                self._catalog = pl.from_arrow(pq.read_table(pa.BufferReader(self.file._reader.record(self._catalog_ref))))
+                self._catalog = pl.from_arrow(table.decode(self.file._reader.record(self._catalog_ref)))
             else:
                 self._catalog = pl.DataFrame()
         return self._catalog
@@ -448,7 +437,7 @@ class Array:
                 raise ValueError(f"data shape {data.shape} != expected {exp}")
         start = self.n_entries
         self._ensure_schema(data)
-        self.file._writer.write_record(b"CATL", struct.pack("<HQ", self.id, start) + _ipc_bytes(rows.to_arrow()))
+        self.file._writer.write_record(b"CATL", struct.pack("<HQ", self.id, start) + table.encode(rows))
         self._catalog = pl.concat([self.catalog, rows], how="vertical_relaxed") if len(self.catalog) else rows
         self.n_entries += n
         self._extent = np.concatenate([self._extent, np.zeros((n, *self._extent.shape[1:]), np.int64)])
@@ -536,7 +525,7 @@ class Array:
             codecs.validate(p)
         for a in self.axes:
             if a.ref is None:
-                a.ref = self.file._writer.write_record(b"BLOB", _ipc_bytes(pa.table({a.name: pa.array(a.values)})))
+                a.ref = self.file._writer.write_record(b"BLOB", _axis_bytes(a.name, a.values))
         self.file._writer.write_record(b"SCHM", C.dumps({"name": self.name, **self._meta(schema_only=True)}))
         self._schema_written = True
 
@@ -656,9 +645,9 @@ class Array:
         # can get it with one read of the file's tail (SPEC §2.4). That includes fresh copies
         # of the axis values; earlier SCHM records keep pointing at the earlier copies.
         for a in self.axes:
-            a.ref = w.write_record(b"BLOB", _ipc_bytes(pa.table({a.name: pa.array(a.values)})))
+            a.ref = w.write_record(b"BLOB", _axis_bytes(a.name, a.values))
         m = self._meta()
-        m["catalog"] = w.write_record(b"BLOB", _parquet_bytes(self.catalog)) if len(self.catalog) else None
+        m["catalog"] = w.write_record(b"BLOB", table.encode(self.catalog)) if len(self.catalog) else None
         m["chunk_index"] = [w.write_record(b"BLOB", _zstd_i8(self.index(lv).astype("<u8").view("<i8")))
                             for lv in range(self.levels + 1)]
         m["extent"] = w.write_record(b"BLOB", _zstd_i8(self._extent[: self.n_entries]))

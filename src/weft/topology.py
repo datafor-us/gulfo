@@ -150,7 +150,7 @@ def encode(geoms: np.ndarray, quantum: float, origin=None):
 
 
 # --------------------------------------------------------------------------------------
-# storage: arcs as a pcodec BLOB, faces as a nested-list Parquet column
+# storage: arcs as a pcodec BLOB, faces as a nested-list column of a cells table (table.py)
 # --------------------------------------------------------------------------------------
 
 ARCS_PIPELINE_LENGTHS = [{"name": "pcodec", "level": 8}]

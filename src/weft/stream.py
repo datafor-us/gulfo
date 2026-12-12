@@ -16,7 +16,8 @@ import zstandard
 
 from . import codecs
 from . import container as C
-from .file import _ipc_table
+from . import table
+from .file import _axis_values
 from .grid import read_grid
 
 
@@ -133,14 +134,14 @@ def iter_stream(f, grid=None, base_dir=None, decode=True):
             yield GridEvent(grid)
         elif rtype == b"SCHM":
             meta = json.loads(payload)
-            axes = {a["name"]: _ipc_table(blobs.record(a["values"])).column(0).to_numpy(zero_copy_only=False)
+            axes = {a["name"]: _axis_values(blobs.record(a["values"]))
                     for a in meta.get("axes", [])}
             meta["fill_value"] = C.parse_fill(meta["fill_value"])
             arrays_by_id[meta["id"]] = meta
             yield SchemaEvent(meta["name"], meta, axes)
         elif rtype == b"CATL":
             aid, start = struct.unpack_from("<HQ", payload)
-            rows = pl.from_arrow(_ipc_table(payload[10:]))
+            rows = pl.from_arrow(table.decode(payload[10:]))
             yield CatalogEvent(arrays_by_id[aid]["name"], start, rows)
         elif rtype == b"CHNK":
             aid, level, coords, pidx, data = C.parse_chunk_payload(payload)
