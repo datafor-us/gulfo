@@ -1,0 +1,643 @@
+import io
+import math
+import struct
+
+import numpy as np
+import polars as pl
+import pytest
+import shapely
+
+import weft
+from weft import codecs
+from weft import container as C
+from weft.stream import read_stream
+
+RNG = np.random.default_rng(42)
+
+
+# ---------------------------------------------------------------- codecs
+@pytest.mark.parametrize("dtype", ["float32", "float64", "int16", "int32", "uint8"])
+def test_codecs_roundtrip(dtype):
+    a = RNG.random((3, 20, 50)) * 100
+    if np.dtype(dtype).kind == "f":
+        a = np.round(a, 2).astype(dtype)
+        a[0, 0, :5] = np.nan
+    else:
+        a = a.astype(dtype)
+    pipes = codecs.default_pipelines(np.dtype(dtype), axis=1, sample=a.ravel())
+    for p in pipes:
+        try:
+            b = codecs.encode(a, p)
+        except codecs.NotApplicable:
+            continue
+        back = codecs.decode(b, p, a.dtype, a.shape)
+        assert back.tobytes() == a.tobytes(), p  # bit-exact, including NaN payloads
+    i, b = codecs.encode_best(a, pipes)
+    assert codecs.decode(b, pipes[i], a.dtype, a.shape).tobytes() == a.tobytes()
+
+
+def test_decimal_refuses_inexact():
+    a = np.array([0.1, 0.2, 1 / 3], np.float64)
+    with pytest.raises(codecs.NotApplicable):
+        codecs.encode(a, [{"name": "decimal", "exponent": 2}, {"name": "pcodec", "level": 8}])
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_decimal_nan_mask(dtype):
+    pipe = [{"name": "decimal", "exponent": 2, "nan": "mask"}, {"name": "delta", "axis": 1},
+            {"name": "pcodec", "level": 8}]
+    a = np.round(RNG.random((2, 40, 30)) * 100, 2).astype(dtype)
+    a[0, 5:9] = np.nan
+    a[1, :, 3] = np.nan
+    b = codecs.encode(a, pipe)
+    assert codecs.decode(b, pipe, a.dtype, a.shape).tobytes() == a.tobytes()
+    (n,) = struct.unpack_from("<I", b)
+    assert n > 0
+    # no NaN: an empty mask (4 bytes of length) and the same values
+    clean = np.nan_to_num(a)
+    b2 = codecs.encode(clean, pipe)
+    assert struct.unpack_from("<I", b2)[0] == 0
+    assert codecs.decode(b2, pipe, a.dtype, a.shape).tobytes() == clean.tobytes()
+    # without nan=mask, NaN is still refused
+    with pytest.raises(codecs.NotApplicable):
+        codecs.encode(a, [{"name": "decimal", "exponent": 2}, {"name": "pcodec", "level": 8}])
+    # refused: a NaN with a non-canonical payload, infinities, negative zero
+    odd = a.copy()
+    u = odd.view("u4" if dtype == "float32" else "u8")
+    u[0, 0, 0] = 0x7FC00001 if dtype == "float32" else 0x7FF8000000000001
+    for bad in (odd, np.where(np.isnan(a), np.inf, a), np.where(np.isnan(a), -0.0, a).astype(dtype)):
+        with pytest.raises(codecs.NotApplicable):
+            codecs.encode(bad, pipe)
+    # the default pipelines still store all of these losslessly via another pipeline
+    for x in (a, odd):
+        pipes = codecs.default_pipelines(x.dtype, axis=1, sample=a.ravel())
+        i, b = codecs.encode_best(x, pipes)
+        assert codecs.decode(b, pipes[i], x.dtype, x.shape).tobytes() == x.tobytes()
+    assert codecs.default_pipelines(a.dtype, axis=1, sample=a.ravel())[0][0] == \
+        {"name": "decimal", "exponent": 2, "nan": "mask"}
+
+
+def test_decimal_refuses_negative_zero():
+    # -0.0 survives a float round trip but not the int64 that is stored
+    with pytest.raises(codecs.NotApplicable):
+        codecs.encode(np.array([1.5, -0.0], np.float32), [{"name": "decimal", "exponent": 2}, {"name": "pcodec"}])
+
+
+def test_negative_zero_and_specials_lossless():
+    a = np.array([[0.0, -0.0, np.inf, -np.inf, np.nan, 1.5]], np.float32)
+    pipes = codecs.default_pipelines(a.dtype, axis=1, sample=a.ravel())
+    i, b = codecs.encode_best(a, pipes)
+    assert codecs.decode(b, pipes[i], a.dtype, a.shape).tobytes() == a.tobytes()
+
+
+# ---------------------------------------------------------------- fixtures
+def regular_grid():
+    mask = np.zeros((70, 90), bool)
+    mask[10:60, 5:85] = True
+    return weft.RegularGrid("EPSG:26915", [100, 0, 0, 0, -100, 7000], (70, 90), mask=mask, levels=2), mask
+
+
+def irregular_grid(n=800, missing=5):
+    pts = RNG.random((n, 2)) * 5000
+    geoms = shapely.buffer(shapely.points(pts), 30, quad_segs=2)
+    geoms[:missing] = None
+    ids = RNG.permutation(np.arange(1000, 1000 + 2 * n))[:n]
+    return weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915", min_cells=16), ids, geoms
+
+
+# ---------------------------------------------------------------- regular
+def test_regular_roundtrip_overviews_append_compact(tmp_path):
+    g, mask = regular_grid()
+    p = tmp_path / "r.weft"
+    data = np.round(RNG.random((5, 4, 70, 90)), 3).astype("float32")
+    with weft.create(p, g) as f:
+        a = f.create_array("v", "float32", axes={"year": [2020, 2021, 2022, 2023]}, chunks=(2, 4, 32, 32),
+                           overview="mean")
+        a.append({"run": [1, 2, 3, 4, 5]}, data)
+    masked = np.where(mask, data, np.nan)
+    with weft.open(p) as f:
+        a = f["v"]
+        assert a.shape() == (5, 4, 70, 90)
+        assert np.array_equal(a.read().data, masked, equal_nan=True)
+        s = a.read(run=[2, 5], year=(2021, 2022), window=(12, 20, 3, 9))
+        assert np.array_equal(s.data, masked[[1, 4], 1:3, 12:20, 3:9], equal_nan=True)
+        assert s.catalog["run"].to_list() == [2, 5]
+        # level 1 = nanmean over 2x2 blocks (70x90 divides evenly)
+        with np.errstate(all="ignore"), pytest.warns(RuntimeWarning):
+            ref = np.nanmean(masked.reshape(5, 4, 35, 2, 45, 2), axis=(3, 5))
+        assert np.allclose(a.read(level=1).data, ref, equal_nan=True)
+        assert a.read(level=2).data.shape == (5, 4, 18, 23)
+        # bbox
+        s = a.read(bbox=(500, 5000, 900, 5500))
+        assert s.window == (15, 20, 5, 9)
+    # append
+    more = np.round(RNG.random((3, 4, 70, 90)), 3).astype("float32")
+    with weft.open(p, "a") as f:
+        f["v"].append({"run": [6, 7, 8]}, more)
+    with weft.open(p) as f:
+        a = f["v"]
+        full = np.concatenate([masked, np.where(mask, more, np.nan)])
+        assert np.array_equal(a.read().data, full, equal_nan=True)
+        assert a.catalog["run"].to_list() == list(range(1, 9))
+        lv2 = a.read(level=2).data
+    q = tmp_path / "c.weft"
+    weft.compact(p, q)
+    assert q.stat().st_size < p.stat().st_size
+    with weft.open(q) as f:
+        assert np.array_equal(f["v"].read(level=2).data, lv2, equal_nan=True)
+        assert np.array_equal(f["v"].read().data, full, equal_nan=True)
+
+
+def test_int_array_no_axes_mode_overview(tmp_path):
+    g, mask = regular_grid()
+    p = tmp_path / "i.weft"
+    data = RNG.integers(0, 4, (3, 70, 90)).astype("int16")
+    with weft.create(p, g) as f:
+        f.create_array("cls", "int16", chunks=(3, 64, 64), fill_value=-1, overview="mode").append(
+            {"scenario": ["a", "b", "c"]}, data)
+    with weft.open(p) as f:
+        a = f["cls"]
+        assert a.axes == [] and a.dims == ("entry", "y", "x")
+        got = a.read(scenario="b").data
+        assert np.array_equal(got[0], np.where(mask, data[1], -1))
+        ov = a.read(level=1).data
+        assert set(np.unique(ov)) <= {-1, 0, 1, 2, 3}
+
+
+def test_region_writes(tmp_path):
+    g, mask = regular_grid()
+    p = tmp_path / "w.weft"
+    data = RNG.random((2, 3, 70, 90)).astype("float64")
+    with weft.create(p, g) as f:
+        a = f.create_array("v", "float64", axes={"t": [1, 2, 3]}, chunks=(1, 3, 40, 40))
+        a.append({"k": [0, 1]})
+        a.write(data[:, :, :35, :], window_origin=(0, 0))
+        a.write(data[:, :, 35:, :50], window_origin=(35, 0))
+        a.write(data[:, :, 35:, 50:], window_origin=(35, 50))
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, np.where(mask, data, np.nan), equal_nan=True)
+
+
+def test_crash_after_uncommitted_append_is_ignored(tmp_path):
+    g, mask = regular_grid()
+    p = tmp_path / "x.weft"
+    with weft.create(p, g) as f:
+        f.create_array("v", "float32", chunks=(1, 64, 64)).append({"k": [1]}, np.ones((1, 70, 90), "float32"))
+    size = p.stat().st_size
+    with open(p, "ab") as fh:  # simulate a writer that died mid-append
+        fh.write(C.pack_record(b"CHNK", b"\0" * 100))
+    with weft.open(p) as f:
+        assert f["v"].shape() == (1, 70, 90)
+    with weft.open(p, "a") as f:  # resuming truncates the garbage
+        f["v"].append({"k": [2]}, np.full((1, 70, 90), 2, "float32"))
+    with weft.open(p) as f:
+        assert np.nanmax(f["v"].read(k=2).data) == 2
+
+
+# ---------------------------------------------------------------- irregular
+def test_irregular_hierarchy_and_overviews(tmp_path):
+    g, ids, geoms = irregular_grid()
+    assert g.levels >= 2
+    p = tmp_path / "irr.weft"
+    T = 10
+    vals = np.round(RNG.random((3, T, 800)) * 30, 4).astype("float32")
+    with weft.create(p, g) as f:
+        stored = f.grid.ids(0)
+        a = f.create_array("sal", "float32", axes={"day": np.arange("2020-01-01", T, dtype="datetime64[D]")},
+                           chunks=(2, 5, 128), overview="mean")
+        a.append({"run": ["a", "b", "c"]}, vals)
+    with weft.open(p) as f:
+        gr = f.grid
+        assert np.array_equal(gr.ids(0), stored)
+        assert sorted(stored.tolist()) == sorted(ids.tolist())
+        # cells without geometry sort last and have no parent
+        nogeo = set(ids[:5].tolist())
+        assert set(stored[-5:].tolist()) == nogeo
+        assert (gr.parent(1)[-5:] == -1).all()
+        a = f["sal"]
+        pick = stored[[0, 17, 400]]
+        s = a.read(run="c", cells=pick)
+        assert np.array_equal(s.data[0], vals[2][:, [0, 17, 400]])
+        assert s.cells.tolist() == pick.tolist()
+        # level 1 area-weighted mean
+        par, area = gr.parent(1), gr.area(0)
+        lv1 = a.read(level=1).data
+        j = 3
+        ch = np.flatnonzero(par == j)
+        exp = (vals[..., ch] * area[ch]).sum(-1) / area[ch].sum()
+        assert np.allclose(lv1[..., j], exp, rtol=1e-5)
+        # parent maps chain: every level-1 cell has a level-2 parent
+        assert (gr.parent(2) >= 0).all() and len(gr.parent(2)) == gr.counts[1]
+        # bbox
+        sel = a.read(bbox=(0, 0, 1000, 1000), day=np.datetime64("2020-01-03"))
+        assert sel.data.shape[1] == 1 and 0 < sel.data.shape[2] < 800
+        df = sel.to_polars()
+        assert set(df.columns) == {"run", "day", "grid_cell", "value"}
+
+
+def test_topology_encoding(tmp_path):
+    from weft.grid import clean_coverage
+    from weft import topology as TP
+    pts = shapely.points(RNG.random((600, 2)) * 5000)
+    vor = shapely.get_parts(shapely.voronoi_polygons(shapely.multipoints(pts), extend_to=shapely.box(0, 0, 5000, 5000)))
+    vor = shapely.intersection(vor, shapely.box(0, 0, 5000, 5000))
+    # overlap two cells and punch a hole + island to exercise cleaning and multi-ring faces
+    vor[0] = shapely.buffer(vor[0], 20)
+    vor[1] = vor[1].difference(shapely.buffer(vor[1].centroid, 5))
+    geoms = np.r_[vor, shapely.buffer(vor[1].centroid, 5), None]
+    assert not shapely.coverage_is_valid(geoms[:-1])
+    with pytest.raises(ValueError):
+        weft.IrregularGrid.from_geometries(np.arange(len(geoms)), geoms, "EPSG:26915", geometry_encoding="topology")
+    clean = clean_coverage(geoms, quantum=0.01)
+    assert shapely.coverage_is_valid(clean[~shapely.is_missing(clean)])
+    g = weft.IrregularGrid.from_geometries(np.arange(len(geoms)), clean, "EPSG:26915", min_cells=16)
+    assert g.geometry_encoding == "topology" and g.levels >= 2
+    p = tmp_path / "t.weft"
+    weft.write_grid(p, g).close()
+    with weft.open(p) as f:
+        gr = f.grid
+        assert gr.geometry_encoding == "topology"
+        stored = gr.geometries(0)
+        by_id = dict(zip(gr.ids(0).tolist(), stored))
+        for i, c in enumerate(clean):
+            if c is None:
+                assert by_id[i] is None
+            else:
+                assert shapely.equals_exact(shapely.normalize(by_id[i]), shapely.normalize(c), tolerance=0.005)
+        for lv in range(1, gr.levels + 1):
+            geo = gr.geometries(lv)
+            ok = ~shapely.is_missing(geo)
+            assert shapely.coverage_is_valid(geo[ok]), lv
+            # overview cells tile the base coverage (up to dropped slivers)
+            assert abs(shapely.area(geo[ok]).sum() - gr.area(0).sum()) < 1e-3 * gr.area(0).sum()
+    # encode/decode is exact on an integer grid
+    arcs, faces, o = TP.encode(clean, 0.01, (0.0, 0.0))
+    dec = TP.decode(TP.faces_array(faces), TP.arcs_blob(arcs), o, 0.01)
+    have = ~shapely.is_missing(clean)
+    assert shapely.equals_exact(shapely.normalize(dec[have]), shapely.normalize(clean[have]), tolerance=1e-6).all()
+
+
+def test_external_grid_and_fingerprint(tmp_path):
+    g, ids, _ = irregular_grid(300)
+    gp = tmp_path / "grid.weft"
+    weft.write_grid(gp, g).close()
+    p = tmp_path / "d.weft"
+    with weft.create(p, grid_file=gp) as f:
+        f.create_array("v", "int32", chunks=(1, 300), fill_value=-9999).append(
+            {"k": [1]}, np.arange(300, dtype="int32").reshape(1, 300))
+    with weft.open(p) as f:
+        assert f.grid.fingerprint == g.fingerprint
+        assert f.grid_def == {"href": "grid.weft", "fingerprint": g.fingerprint}
+        assert f["v"].read().data.ravel().tolist() == list(range(300))
+    # data file is much smaller than the grid file
+    assert p.stat().st_size < gp.stat().st_size / 5
+    # a different grid with the same href is rejected
+    g2, _, _ = irregular_grid(300)
+    weft.write_grid(gp, g2).close()
+    with pytest.raises(C.FormatError):
+        weft.open(p)
+
+
+# ---------------------------------------------------------------- streaming
+def test_stream_read_matches_random_access(tmp_path):
+    g, mask = regular_grid()
+    p = tmp_path / "s.weft"
+    d1 = np.round(RNG.random((3, 2, 70, 90)), 2).astype("float32")
+    d2 = np.round(RNG.random((2, 2, 70, 90)), 2).astype("float32")
+    with weft.create(p, g) as f:
+        f.create_array("v", "float32", axes={"t": [0, 1]}, chunks=(2, 2, 32, 32), overview="max").append(
+            {"k": [1, 2, 3]}, d1)
+    with weft.open(p, "a") as f:
+        f["v"].append({"k": [4, 5]}, d2)
+
+    class NoSeek(io.RawIOBase):  # forbid seeking to prove sequential access
+        def __init__(self, b):
+            self.b = io.BytesIO(b)
+        def readable(self):
+            return True
+        def readinto(self, buf):
+            data = self.b.read(len(buf))
+            buf[: len(data)] = data
+            return len(data)
+
+    grid, res = read_stream(io.BufferedReader(NoSeek(p.read_bytes())))
+    with weft.open(p) as f:
+        a = f["v"]
+        assert res["v"]["catalog"]["k"].to_list() == [1, 2, 3, 4, 5]
+        for lv in range(3):
+            assert np.array_equal(res["v"]["levels"][lv], a.read(level=lv).data, equal_nan=True), lv
+
+
+# ---------------------------------------------------------------- axis growth
+def test_runs_fill_time_incrementally(tmp_path):
+    """Fixed plan period declared up front; runs write later years over several sessions."""
+    g, ids, _ = irregular_grid(300)
+    p = tmp_path / "t.weft"
+    years = np.arange(2019, 2071)
+    full = np.round(RNG.random((3, len(years), 300)) * 10, 2).astype("float32")
+    with weft.create(p, g) as f:
+        a = f.create_array("v", "float32", axes={"year": years}, chunks=(2, 8, 128), overview="mean")
+        a.append({"run": [1, 2, 3]})
+        a.write(full[:, :10], year=0)  # first decade for all runs
+    for t0 in range(10, len(years), 7):  # later sessions add a few years at a time
+        with weft.open(p, "a") as f:
+            a = f["v"]
+            a.write(full[:2, t0 : t0 + 7], year=t0)  # run 3 stalls after the first decade
+    with weft.open(p) as f:
+        a = f["v"]
+        got = a.read().data
+        assert np.array_equal(got[:2], full[:2])
+        assert np.array_equal(got[2, :10], full[2, :10]) and np.isnan(got[2, 10:]).all()
+        ext = a.extent()
+        assert ext["year_first"].to_list() == [2019, 2019, 2019]
+        assert ext["year_last"].to_list() == [2070, 2070, 2028]
+        # overviews were refreshed for every slab touched
+        par, area = f.grid.parent(1), f.grid.area(0)
+        ch = np.flatnonzero(par == 0)
+        exp = (full[0, :, ch].T * area[ch]).sum(-1) / area[ch].sum()
+        assert np.allclose(a.read(entries=0, level=1).data[0, :, 0], exp, rtol=1e-5)
+    # dead space from rewritten partial chunks is reclaimed by compact
+    q = tmp_path / "tc.weft"
+    weft.compact(p, q)
+    assert q.stat().st_size < p.stat().st_size
+    with weft.open(q) as f:
+        assert np.array_equal(f["v"].read().data, got, equal_nan=True)
+        assert f["v"].extent()["year_last"].to_list() == [2070, 2070, 2028]
+
+
+def test_extend_sorted_axis(tmp_path):
+    g, mask = regular_grid()
+    p = tmp_path / "e.weft"
+    d = np.round(RNG.random((2, 5, 70, 90)), 2).astype("float32")
+    with weft.create(p, g) as f:
+        f.create_array("v", "float32", axes={"year": np.arange(2020, 2025)}, chunks=(2, 4, 32, 32),
+                       overview="max").append({"k": [1, 2]}, d)
+    more = np.round(RNG.random((2, 3, 70, 90)), 2).astype("float32")
+    with weft.open(p, "a") as f:
+        a = f["v"]
+        with pytest.raises(ValueError):
+            a.extend_axis("year", [2023])
+        a.extend_axis("year", [2025, 2026, 2027])
+        assert a.shape() == (2, 8, 70, 90)
+        assert np.isnan(a.read(year=2026).data).all()  # new steps read as fill until written
+        a.write(more, year=5)
+    exp = np.where(mask, np.concatenate([d, more], axis=1), np.nan)
+    with weft.open(p) as f:
+        a = f["v"]
+        assert a.axis("year").tolist() == list(range(2020, 2028))
+        assert np.array_equal(a.read().data, exp, equal_nan=True)
+        lv1 = a.read(level=1).data
+    grid, res = read_stream(open(p, "rb"))
+    assert res["v"]["axes"]["year"].tolist() == list(range(2020, 2028))
+    assert np.array_equal(res["v"]["levels"][0], exp, equal_nan=True)
+    assert np.array_equal(res["v"]["levels"][1], lv1, equal_nan=True)
+
+
+def test_multiple_axes_categorical(tmp_path):
+    """One catalog row per run, a categorical asset_type axis and a year axis."""
+    g, ids, _ = irregular_grid(300)
+    p = tmp_path / "m.weft"
+    types, years = [3, 1, 2], np.arange(2020, 2080, 10)
+    d = np.round(RNG.random((2, 3, 6, 300)) * 100, 1).astype("float32")
+    with weft.create(p, g) as f:
+        a = f.create_array("dmg", "float32", axes={"asset_type": weft.Axis(types, sorted=False), "year": years},
+                           chunks=(1, 3, 6, 128), overview="sum")
+        assert a.dims == ("entry", "asset_type", "year", "cell")
+        with pytest.raises(ValueError):  # catalog columns and axes must not overlap
+            a.append({"year": [1]})
+        a.append({"scenario": ["low", "high"]}, d)
+    with weft.open(p, "a") as f:
+        a = f["dmg"]
+        s = a.read(scenario="high", asset_type=[2, 3], year=(2040, 2050))
+        assert np.array_equal(s.data[0], d[1][[2, 0]][:, 2:4])
+        assert s.axes["asset_type"].tolist() == [2, 3] and s.axes["year"].tolist() == [2040, 2050]
+        df = a.read(entries=0, asset_type=1, year=2070, cells=a.grid.ids(0)[:4]).to_polars()
+        assert df.columns == ["scenario", "asset_type", "year", "grid_cell", "value"]
+        assert df["value"].to_list() == d[0, 1, 5, :4].tolist()
+        with pytest.raises(KeyError):
+            a.read(asset_type=9)
+        a.extend_axis("asset_type", [0])  # categorical: any new unique value
+        a.write(np.ones((2, 1, 6, 300), "float32"), asset_type=3)
+        with pytest.raises(ValueError):
+            a.extend_axis("asset_type", [1])
+    with weft.open(p) as f:
+        a = f["dmg"]
+        assert a.axis("asset_type").tolist() == [3, 1, 2, 0]
+        assert (a.read(asset_type=0).data == 1).all()
+        ext = a.extent()
+        assert ext["asset_type_first"].to_list() == [3, 3] and ext["asset_type_last"].to_list() == [0, 0]
+    _, res = read_stream(open(p, "rb"))
+    assert res["dmg"]["axes"]["asset_type"].tolist() == [3, 1, 2, 0]
+    with weft.open(p) as f:
+        assert np.array_equal(res["dmg"]["levels"][1], f["dmg"].read(level=1).data)
+
+
+def _session_writes(p, d, years, runs, per_session=1):
+    """Each session writes one year for one run."""
+    for r in runs:
+        for y in range(0, len(years), per_session):
+            with weft.open(p, "a") as f:
+                f["v"].write(d[r : r + 1, y : y + per_session], entry=r, year=y)
+
+
+def test_space_and_explicit_compaction(tmp_path):
+    g, mask = regular_grid()
+    p = tmp_path / "a.weft"
+    years = np.arange(20)
+    d = np.round(RNG.random((3, 20, 70, 90)), 2).astype("float32")
+    exp = np.where(mask, d, np.nan)
+    with weft.create(p, g) as f:
+        f.create_array("v", "float32", axes={"year": years}, chunks=(1, 20, 64, 64), overview="mean").append(
+            {"k": [1, 2, 3]})
+    _session_writes(p, d, years, [0])  # run 1, year by year: no automatic compaction
+    with weft.open(p) as f:
+        sp = f.space()
+        assert sp["size"] == p.stat().st_size and sp["dead"] > 3 * sp["live"]
+    weft.compact(p)  # run 1 finished
+    head = p.read_bytes()
+    with weft.open(p) as f:
+        sp = f.space()
+        assert sp["dead"] < 0.05 * sp["size"], sp
+        assert np.array_equal(f["v"].read(entries=0).data, exp[:1], equal_nan=True)
+        frozen = max(int(f["v"].index(lv)[0, ..., :].sum(-1).max()) for lv in range(3))  # end of run 1
+    _session_writes(p, d, years, [1])
+    st = weft.compact(p)  # only the tail written since the last compaction is rewritten
+    assert st["size_after"] - st["rewritten"] >= frozen  # run 1 stays where it is
+    assert p.read_bytes()[64:frozen] == head[64:frozen]  # (the header holds the footer pointer)
+    _session_writes(p, d, years, [2], per_session=5)
+    with weft.open(p) as f:
+        lv1 = f["v"].read(level=1).data
+    weft.compact(p)
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, exp, equal_nan=True)
+        assert np.array_equal(f["v"].read(level=1).data, lv1, equal_nan=True)
+        assert f.space()["dead"] < 0.05 * p.stat().st_size
+    _, res = read_stream(open(p, "rb"))  # stream order survives in-place compaction
+    assert np.array_equal(res["v"]["levels"][0], exp, equal_nan=True)
+    assert np.array_equal(res["v"]["levels"][1], lv1, equal_nan=True)
+    with weft.open(p, "a", compact_threshold=2.0) as f:  # opt-in compaction on close
+        for y in range(20):
+            f["v"].write(d[:1, y : y + 1], entry=0, year=y)
+            f.flush()
+    with weft.open(p) as f:
+        assert f.space()["dead"] < 0.05 * p.stat().st_size
+
+
+def test_interrupted_compaction_is_replayed(tmp_path):
+    g, mask = regular_grid()
+    p = tmp_path / "j.weft"
+    d = np.round(RNG.random((2, 6, 70, 90)), 2).astype("float32")
+    with weft.create(p, g) as f:
+        f.create_array("v", "float32", axes={"year": np.arange(6)}, chunks=(2, 6, 64, 64)).append({"k": [1, 2]})
+    _session_writes(p, d, np.arange(6), [0, 1])
+    orig = p.read_bytes()
+    # a crash before the journal is complete leaves the file untouched
+    jp = C.journal_path(p)
+    open(jp, "wb").write(b"WEFTJRNL" + b"\0" * 20)
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, np.where(mask, d, np.nan), equal_nan=True)
+    assert p.read_bytes() == orig and not (tmp_path / "j.weft.weft-journal").exists()
+    # a crash after the journal is complete but mid-copy is finished on the next open
+    real = C.replay_journal
+    C.replay_journal = lambda path: False
+    try:
+        import weft.file as WF
+        WF.C.replay_journal = C.replay_journal
+        weft.compact(p)
+    finally:
+        C.replay_journal = real
+    assert (tmp_path / "j.weft.weft-journal").exists()
+    with open(p, "r+b") as fh:  # simulate a partial copy over the tail
+        fh.seek(len(orig) // 2)
+        fh.write(b"\xff" * 1000)
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, np.where(mask, d, np.nan), equal_nan=True)
+    assert not (tmp_path / "j.weft.weft-journal").exists() and p.stat().st_size < len(orig)
+
+
+# ---------------------------------------------------------------- collections
+def _member(p, gp, runs, years, data):
+    with weft.create(p, grid_file=gp) as f:
+        f.create_array("elev", "int32", axes={"year": years}, chunks=(1, 2, 32, 32), fill_value=-1,
+                       overview="mean").append({"run": runs}, data)
+
+
+def test_collection_union_read_and_index(tmp_path):
+    g, mask = regular_grid()
+    gp = tmp_path / "grid.weft"
+    weft.write_grid(gp, g).close()
+    yrs = np.arange(2020, 2026)
+    d = RNG.integers(0, 1000, (5, 6, 70, 90)).astype("int32")
+    _member(tmp_path / "m0.weft", gp, [10, 11], yrs, d[:2])
+    _member(tmp_path / "m1.weft", gp, [12], yrs, d[2:3])
+    _member(tmp_path / "m2.weft", gp, [13, 14], yrs[:4], d[3:, :4])  # runs still in progress
+    exp = np.where(mask, d, -1)
+    exp[3:, 4:] = -1
+    members = sorted(tmp_path.glob("m*.weft"))
+
+    with weft.open_collection(str(tmp_path / "m*.weft")) as c:
+        a = c["elev"]
+        assert a.shape() == (5, 6, 70, 90) and a.catalog["run"].to_list() == [10, 11, 12, 13, 14]
+        assert np.array_equal(a.read().data, exp)
+        s = a.read(run=[14, 11], year=(2023, 2025), window=(10, 20, 30, 45))
+        assert np.array_equal(s.data, exp[[1, 4]][:, 3:6, 10:20, 30:45])
+        assert a.members(run=13)["member_entry"].to_list() == [0]
+        with weft.open(members[0]) as f:
+            assert np.array_equal(a.read(run=[10, 11], level=2).data, f["elev"].read(level=2).data)
+        ext = a.extent()
+        assert ext["year_last"].to_list() == [2025, 2025, 2025, 2023, 2023]
+
+    idx = tmp_path / "elev.weftc"
+    weft.write_collection_index(idx, members)
+    with weft.open_collection(idx) as c:
+        a = c["elev"]
+        assert c.io_stats["files_open"] == 0  # the catalog comes from the index alone
+        s = a.read(run=12, year=2021)
+        assert c.io_stats["files_open"] == 1
+        assert np.array_equal(s.data[0, 0], exp[2, 1])
+        assert np.array_equal(a.read().data, exp)
+
+    # a member that only gained years since the index was written is still fine ...
+    with weft.open(members[2], "a") as f:
+        f["elev"].extend_axis("year", yrs[4:])
+        f["elev"].write(d[3:, 4:], year=4)
+    exp[3:, 4:] = np.where(mask, d[3:, 4:], -1)
+    with weft.open_collection(idx) as c:
+        assert np.array_equal(c["elev"].read().data, exp)
+    # ... one that gained entries makes the index stale
+    with weft.open(members[1], "a") as f:
+        f["elev"].append({"run": [15]}, d[:1])
+    with weft.open_collection(idx) as c:
+        with pytest.raises(weft.CollectionError):
+            c["elev"].read(run=12)
+
+
+def test_collection_rejects_mismatches(tmp_path):
+    g, _ = regular_grid()
+    gp = tmp_path / "grid.weft"
+    weft.write_grid(gp, g).close()
+    d = np.zeros((1, 2, 70, 90), "int32")
+    _member(tmp_path / "a.weft", gp, [1], [2020, 2021], d)
+    _member(tmp_path / "b.weft", gp, [2], [2020, 2022], d)  # not a prefix
+    with pytest.raises(weft.CollectionError):
+        weft.open_collection([tmp_path / "a.weft", tmp_path / "b.weft"])
+    with weft.create(tmp_path / "c.weft", grid_file=gp) as f:  # different catalog schema
+        f.create_array("elev", "int32", axes={"year": [2020, 2021]}, chunks=(1, 2, 32, 32), fill_value=-1,
+                       overview="mean").append({"run": ["x"]}, d)
+    with pytest.raises(weft.CollectionError):
+        weft.open_collection([tmp_path / "a.weft", tmp_path / "c.weft"])
+    g2 = weft.RegularGrid("EPSG:26915", [100, 0, 0, 0, -100, 7000], (70, 90), levels=2)
+    weft.create(tmp_path / "d.weft", g2).close()
+    with pytest.raises(weft.CollectionError):
+        weft.open_collection([tmp_path / "a.weft", tmp_path / "d.weft"])
+
+
+# ---------------------------------------------------------------- HTTP
+@pytest.fixture
+def http_dir(tmp_path):
+    import importlib.util
+    import pathlib
+    spec = importlib.util.spec_from_file_location(
+        "range_server", pathlib.Path(__file__).parent / "range_server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    log = []
+    srv, url = mod.serve(str(tmp_path), log=log)
+    yield tmp_path, url, log
+    srv.shutdown()
+
+
+def test_http_reader_matches_local(http_dir):
+    d, url, log = http_dir
+    g, mask = regular_grid()
+    gp = d / "grid.weft"
+    weft.write_grid(gp, g).close()
+    data = RNG.integers(0, 1000, (3, 6, 70, 90)).astype("int32")
+    _member(d / "m0.weft", gp, [10, 11, 12], np.arange(2020, 2026), data)
+    with weft.open(d / "m0.weft") as f:
+        local = f["elev"].read().data
+        lv2 = f["elev"].read(level=2, year=2021).data
+    log.clear()
+    with weft.open(url + "m0.weft", reader_options={"tail": 1 << 20}) as f:
+        opened = len(log)
+        assert opened == 1 + 1  # one tail request for the member, one for the external grid
+        a = f["elev"]
+        assert np.array_equal(a.read().data, local)
+        assert np.array_equal(a.read(level=2, year=2021).data, lv2)
+        with pytest.raises(ValueError):
+            weft.open(url + "m0.weft", "a")
+    # a small tail forces separate requests for the footer and the catalog/index blobs
+    log.clear()
+    with weft.open(url + "m0.weft", reader_options={"tail": 64, "gap": 0, "workers": 1}) as f:
+        s = f["elev"].read(run=11, year=2023, window=(0, 32, 0, 32))
+        assert np.array_equal(s.data[0, 0], local[1, 3, :32, :32])
+    assert all(r is not None and r.startswith("bytes=") for _, r in log)
+    # collection index over HTTP
+    weft.write_collection_index(d / "c.weftc", [d / "m0.weft"])
+    with weft.open_collection(url + "c.weftc") as c:
+        assert np.array_equal(c["elev"].read(run=12).data[0], local[2])
+
+
+def test_coalesce():
+    groups = C.coalesce([(100, 10), (0, 10), (12, 5), (500, 1)], gap=2)
+    assert [(o, n, sorted(m)) for o, n, m in groups] == [(0, 17, [1, 2]), (100, 10, [0]), (500, 1, [3])]

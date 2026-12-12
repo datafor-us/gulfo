@@ -1,0 +1,86 @@
+"""A static file server that honours single HTTP Range requests (http.server doesn't),
+with optional added latency per request to imitate a remote object store.
+
+    uv run python tests/range_server.py DIR [--port 8765] [--latency-ms 20]
+"""
+
+import argparse
+import functools
+import http.server
+import os
+import re
+import threading
+import time
+
+
+class RangeHandler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # keep-alive
+    latency = 0.0
+    log = None  # list to append (path, range) to, for tests
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        if self.latency:
+            time.sleep(self.latency)
+        path = self.translate_path(self.path)
+        if not os.path.isfile(path):
+            self.send_error(404)
+            return
+        size = os.path.getsize(path)
+        rng = self.headers.get("Range")
+        if self.log is not None:
+            self.log.append((self.path, rng))
+        start, end = 0, size - 1
+        status = 200
+        if rng:
+            m = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip())
+            if not m or (not m[1] and not m[2]):
+                self.send_error(416)
+                return
+            if m[1]:
+                start = int(m[1])
+                end = min(int(m[2]), size - 1) if m[2] else size - 1
+            else:
+                start = max(0, size - int(m[2]))
+            if start >= size:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        self.send_response(status)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            left = end - start + 1
+            while left:
+                b = fh.read(min(left, 1 << 20))
+                self.wfile.write(b)
+                left -= len(b)
+
+
+def serve(directory, port=0, latency_ms=0.0, log=None):
+    """Start a threaded server in the background; returns (server, base_url)."""
+    handler = type("H", (RangeHandler,), {"latency": latency_ms / 1e3, "log": log})
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(handler, directory=directory))
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/"
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dir")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--latency-ms", type=float, default=0)
+    a = ap.parse_args()
+    srv, url = serve(a.dir, a.port, a.latency_ms)
+    print(f"serving {a.dir} at {url}")
+    threading.Event().wait()

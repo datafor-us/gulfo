@@ -1,0 +1,489 @@
+# weft File Format Specification
+
+**Version 0.1 (draft)**, 2026-12-12
+
+weft is a single-file format for data on a fixed grid. One file holds:
+
+- a **grid**: either regular (a raster, optionally masked) or irregular (polygons or a mesh topology), with overview levels;
+- one or more **arrays** of values on that grid, each with a **catalog** that describes its entries (simulation runs, scenarios, species, …);
+- **chunks** of compressed values, each addressable with one read.
+
+The format is built for workloads that write once and read many times. A typical example is an ensemble of thousands of simulation runs on one grid, read as maps (one run, one time, all cells) and as ensemble time series (all runs, all times, one cell).
+
+The key words MUST, SHOULD and MAY are used as in RFC 2119.
+
+---
+
+## 1. Data model
+
+### 1.1 Grid
+
+A grid defines a fixed, ordered set of **cells**. Every array in a file is stored on the same grid.
+
+| Grid type | Spatial dimensions | Cells defined by |
+|---|---|---|
+| `regular` | `(y, x)` | CRS, affine transform and shape; an optional static **mask** marks which cells exist |
+| `irregular` | `(cell,)` | an arc-node **topology** of a polygon coverage (`topology`, §3.5), or one geometry per cell (`polygons`) |
+
+**Storage order.** The cells of an irregular grid are stored in **storage order**: sorted by the Hilbert index of each cell's representative point (§3.3). Each cell also has a stable integer **id**, which is how users refer to cells. Readers map ids to storage indexes. Storage order puts cells that are close in space close in the file, so a spatial chunk of cells covers a compact area.
+
+**Overview levels.** A grid has levels `0..L`. Level 0 is the native grid, and each level above it is a coarser grid that nests in the level below:
+
+- *Regular:* level `k` has shape `ceil(H / 2^k) × ceil(W / 2^k)`, and each cell covers a 2×2 block of level `k-1` cells, as in COG.
+- *Irregular:* level `k` is itself an irregular cell set, defined in the grid as a **parent** array that maps every level `k-1` cell to one level `k` cell, plus geometry for each level `k` cell. Overview cells are part of the grid definition, so every array on the grid shares them and an external grid file (§1.6) carries them.
+
+### 1.2 Arrays
+
+An array is an N-dimensional block of values with dimensions
+
+```
+(entry, <axes>, <spatial dims of the grid>)
+```
+
+- **entry**: one row of the array's catalog. An entry is one combination of the catalog's columns, such as `run_id=500, scenario_id=7, statistic=mean`. The entry axis grows when data is appended.
+- **axes**: zero or more named dimensions shared by every entry, such as `calendar_day`, `calendar_year` or `asset_type`. Each axis has a list of values, its **coordinate** (§1.4). Axes are normally declared in full when the array is created, and entries are filled in over time (§4.2). Each entry records, per axis, the range of positions written so far (its **extent**). An array with no axes stores one map per entry.
+- **spatial**: `(y, x)` for regular grids and `(cell,)` for irregular grids. **One entry at one position on every axis always covers every cell**, and cells are never listed in the catalog.
+
+Example: flood damage for one run, five asset types and six decades on 126,174 polygons. Its dims are `(entry, asset_type, calendar_year, cell)` with shape `(1, 5, 6, 126174)` and a one-row catalog. Daily model output is `(entry, calendar_day, cell)`; an annual habitat raster is `(entry, calendar_year, y, x)`; a land-cover class map is `(entry, y, x)`.
+
+Each array has one **dtype** (`int8|16|32|64`, `uint8|16|32|64`, `float32|64`, `bool`) and a **fill value**. Cells that are missing, masked out, or in chunks that were never written read back as the fill value.
+
+### 1.3 Catalog
+
+The catalog is a table with exactly one row per entry, where row `i` describes entry `i`. Its columns are the dimensions that identify an entry, of any Arrow type (integer, float, string, date, …). The format does not reserve column names. The catalog is stored as Apache Parquet (§4.5), so any Parquet or Arrow tool can query it. Readers SHOULD load the whole catalog when a file is opened; catalogs are small (one row per entry, not per cell or axis position). Catalog column names MUST differ from the array's axis names, so a selection like `scenario_id=7, calendar_year=2050` is unambiguous.
+
+**Catalog column or axis?** A dimension SHOULD be an axis when (1) its values are shared by the entries and known up front, or extended only at the end; (2) nearly every entry has data for every value, independent of the other catalog columns; (3) the values measure the same quantity in the same units (different variables are separate arrays); and (4) reads slice across it, such as time series or all asset types at one cell. Everything else, such as run identifiers, scenarios and sparse combinations, belongs in the catalog.
+
+> Why not put time in the catalog? Time is a dense axis that is read in ranges and compresses well with delta coding (§5). A catalog row per day would multiply the catalog by tens of thousands of rows. It would also stop chunks from grouping "several runs × a year of days", which balanced reads depend on. The same holds for any dense axis.
+
+### 1.4 Axes
+
+An axis is a name, a one-column Arrow table of **values** (integers, dates, timestamps, strings, …) and a `sorted` flag. Position `i` along the dimension is described by row `i` of the table, just as entry `i` is described by catalog row `i`. Association is purely positional; nothing else links values to data.
+
+- A **sorted** axis has strictly increasing values. Readers can select ranges (`2030 ≤ year ≤ 2050`) by binary search. It can only be extended with values greater than the last.
+- An **unsorted** (categorical) axis has unique values in any order, selected by value. It can be extended with any new values.
+
+Extending an axis appends values at the end and never moves existing positions, so chunks already written stay valid (§2.3, §4.2).
+
+### 1.6 External grids
+
+A grid can be embedded in the data file or stored in a separate **grid file**: a weft file with a grid and no arrays. A data file that uses an external grid records the grid file's `href` (a relative path or URL) and the grid's **fingerprint** (§3.6). Readers MUST check that the referenced grid's fingerprint matches, because storage order and overview definitions have to be identical.
+
+### 1.7 Overviews of arrays
+
+An array MAY store overview levels `1..L` (up to the grid's number of levels). Overview values are computed when the data is written, by aggregating level `k-1` values into level `k` cells with the array's **overview method**:
+
+| Method | Regular grid | Irregular grid |
+|---|---|---|
+| `mean` | mean of valid children | mean of valid children weighted by cell area |
+| `sum`, `min`, `max` | over valid children | over valid children |
+| `mode` | most frequent valid child value (for categorical data) | most frequent, weighted by area |
+| `nearest` | the first valid child in the order upper-left, upper-right, lower-left, lower-right | the valid child with the largest area |
+
+A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer.
+
+---
+
+## 2. File layout
+
+```
++--------------------+  offset 0
+| Header (64 bytes)  |
++--------------------+
+| Record             |  GRID, BLOB, SCHM, CATL, CHNK, ... in any order
+| Record             |
+| ...                |
+| FOOT record        |  manifest: everything needed to read the file
++--------------------+
+| Trailer (24 bytes) |
++--------------------+  EOF
+```
+
+All integers are **little-endian**.
+
+### 2.1 Header
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `57 45 46 54 00 0D 0A 1A` (`"WEFT\0\r\n\x1a"`; the CR-LF and Ctrl-Z bytes detect text-mode corruption, as in PNG) |
+| 8 | 2 | `u16` major version (0) |
+| 10 | 2 | `u16` minor version (1) |
+| 12 | 4 | `u32` flags (bit 0: `STREAMED`, meaning the file was written as a stream and may not end in a footer) |
+| 16 | 8 | `u64` offset of the committed FOOT record (0 = none yet) |
+| 24 | 8 | `u64` length of the committed FOOT record (record header included) |
+| 32 | 4 | `u32` CRC-32 of the FOOT record payload |
+| 36 | 28 | reserved, zero |
+
+The **trailer** is the last 24 bytes of the file: `u64` FOOT record offset, `u64` FOOT record length, and the 8-byte magic `WEFT_END`. The header's footer pointer and the trailer at EOF point to the same footer. A reader with random access SHOULD use the header. A reader that only sees the end of the file, such as an HTTP client using a suffix range, MAY use the trailer. If the two disagree (for example, the writer crashed during an append), the **header wins**, because it is updated last (§6).
+
+### 2.2 Records
+
+Everything after the header is a sequence of records:
+
+| Size | Field |
+|---|---|
+| 4 | record type (ASCII FourCC) |
+| 8 | `u64` payload length `n` |
+| 4 | `u32` CRC-32 of the payload |
+| n | payload |
+
+| Type | Payload | Purpose |
+|---|---|---|
+| `GRID` | UTF-8 JSON grid definition (§3) | grid; refers to earlier BLOBs |
+| `BLOB` | opaque bytes | grid geometry, masks, parent maps, catalogs, chunk indexes |
+| `SCHM` | UTF-8 JSON array definition (§4) | declares an array before any of its chunks |
+| `CATL` | `u16` array id, `u64` first entry, Arrow IPC stream bytes | catalog rows for streaming readers |
+| `CHNK` | chunk key + encoded chunk (§2.3) | data |
+| `FOOT` | zstd-compressed UTF-8 JSON manifest (§2.4) | index of the file |
+
+Readers MUST skip record types they don't recognize. BLOBs and other records are referenced by `{"offset": o, "length": n}`, where `o` is the absolute offset of the record header and `n` is the full record length (16 + payload length). Every referenced item can therefore be fetched with one read.
+
+### 2.3 Chunk records
+
+A `CHNK` payload is:
+
+| Size | Field |
+|---|---|
+| 2 | `u16` array id |
+| 1 | `u8` overview level |
+| 1 | `u8` number of dimensions `d` |
+| 4·d | `u32` chunk coordinates (position in the chunk grid) |
+| 1 | `u8` pipeline index (§5) |
+| … | encoded bytes |
+
+A chunk holds the values of a hyper-rectangle of the array in C order: entry, then the axes in order, then the spatial dimensions. Edge chunks along the spatial axes are **not padded**; their shape is clipped to the array's bounds. Along the **entry axis and the named axes**, which can grow, chunks **always have the full chunk size**. Positions past the current entry count or axis length hold the fill value. A chunk's decoded shape therefore doesn't depend on how many entries or axis values existed when it was written (§4.1).
+
+### 2.4 Footer manifest
+
+The FOOT record payload is a zstd frame containing a JSON object:
+
+```json
+{
+  "format": "weft",
+  "version": [0, 1],
+  "grid": { ... } | {"href": "zones_v001.weft", "fingerprint": "sha256:..."},
+  "arrays": {
+    "sal": {
+      "id": 0,
+      "dtype": "float32",
+      "fill_value": "NaN",
+      "dims": ["entry", "calendar_day", "cell"],
+      "axes": [{"name": "calendar_day", "dtype": "date32[day]", "sorted": true,
+                "values": {"offset": 123, "length": 4400}}],
+      "shape": [4, 1096, 1657],
+      "chunks": [4, 366, 256],
+      "catalog": {"offset": 456, "length": 2048},
+      "extent": {"offset": 500, "length": 40},
+      "pipelines": [[{"name": "decimal", "exponent": 4, "nan": "mask"}, {"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}],
+                    [{"name": "bytes"}, {"name": "zstd", "level": 5}]],
+      "overview": {"method": "mean", "levels": 3},
+      "chunk_index": [{"offset": 789, "length": 912}, ...],
+      "attrs": {}
+    }
+  },
+  "attrs": {}
+}
+```
+
+- `fill_value` is a JSON number, or one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`.
+- `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
+- `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a BLOB holding the axis values as a one-column Arrow IPC stream whose column has the axis name. `dtype` is the Arrow type, for information.
+- `chunk_index[k]` points to the chunk index BLOB for overview level `k` (§4.6).
+- `extent` points to a BLOB of zstd-compressed `int64` values with shape `(entries, max(1, axes), 2)`: for each entry and axis, the half-open range `[first, last + 1)` of positions written, or `(0, 0)` if nothing has been written. It is a hull: positions inside it that were never written read as fill. An array without axes stores `(0, 1)` for written entries.
+
+**Placement.** At each commit, writers SHOULD write every BLOB that opening the file needs immediately before the FOOT record: the axis values, catalog, extent and chunk indexes of every array. This includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Compaction (§4.3) keeps this order. A remote reader can then open a file with one read of its last few hundred kilobytes (§6.1). The grid is the exception: an embedded grid's BLOBs stay where they were written, and an external grid is a separate file.
+
+---
+
+## 3. Grid definition
+
+### 3.1 Regular
+
+```json
+{
+  "type": "regular",
+  "crs": "EPSG:26915",
+  "transform": [480.0, 0.0, 404710.0, 0.0, -480.0, 3374680.0],
+  "shape": [365, 1052],
+  "mask": {"offset": ..., "length": ...} | null,
+  "levels": 3,
+  "fingerprint": "sha256:..."
+}
+```
+
+`transform` is the GDAL-style affine `[a, b, c, d, e, f]`, which maps (col, row) to (x, y) as `x = a·col + b·row + c`, `y = d·col + e·row + f`, at the cell's upper-left corner. `mask` is a BLOB containing zstd-compressed, bit-packed (MSB first, row-major) booleans for level 0, where 1 means the cell exists. Masks for overview levels are derived: a cell exists if any of its children exists.
+
+### 3.2 Irregular
+
+```json
+{
+  "type": "irregular",
+  "crs": "EPSG:26915",
+  "geometry_encoding": "topology",
+  "topology": {"quantum": 0.0001, "origin": [410201.5093, 3205487.1614]},
+  "count": 126174,
+  "cells": {"offset": ..., "length": ...},
+  "arcs": {"offset": ..., "length": ...},
+  "order": {"curve": "hilbert", "bits": 16, "bounds": [x0, y0, x1, y1]},
+  "levels": [
+    {"count": 30641, "parent": {"offset": ..., "length": ...},
+     "cells": {"offset": ..., "length": ...}, "arcs": {"offset": ..., "length": ...}},
+    ...
+  ],
+  "fingerprint": "sha256:..."
+}
+```
+
+`cells` (for level 0 and for each overview level) is a BLOB containing a Parquet table in storage order with these columns:
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | int64 | stable cell id (level 0), or the storage index (overview levels) |
+| `faces` | list<list<list<int32>>> | `topology` only: polygons → rings → signed arc references (§3.5); null for cells with no geometry |
+| `geometry` | binary (WKB) | `polygons` only (the table is then GeoParquet); null for cells with no geometry |
+| `area` | float64 | used for area-weighted aggregation |
+| `x`, `y` | float64 | representative point (inside the polygon) |
+| `xmin`, `ymin`, `xmax`, `ymax` | float64 | bounding box, used for spatial queries |
+
+With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to (§3.5). The `polygons` encoding has no `arcs` and stores each cell's polygon independently; it is for grids that aren't valid coverages.
+
+`parent` is a BLOB of zstd-compressed `int32` values, one per cell of the level below, giving the parent's storage index in this level. A value of `-1` means the cell has no parent; level-0 cells without geometry are like this. Every cell of level 1 or above has a parent at the next level.
+
+### 3.3 Storage order
+
+Writers MUST order irregular cells by the Hilbert index (order `bits`) of each cell's representative point, scaled into the square `bounds`. Ties are broken by id. Cells without geometry go last, ordered by id. Readers rely only on the order as recorded; they never recompute it.
+
+### 3.4 Default overview hierarchy for irregular grids
+
+Writers MAY use any nesting `parent` maps. The reference writer builds a **Hilbert quadtree hierarchy**: the cells of level `k` are the distinct values of `hilbert_index >> (2·s_k)`. Each shift `s_k` is the smallest one larger than `s_{k-1}` that reduces the cell count by at least a factor of 3. This has two useful properties:
+
+- children of a parent are **contiguous** in storage order, so aggregation is a segmented reduction and an overview chunk maps to a contiguous range of level-0 chunks;
+- overview cells are compact quadtree regions, so they form natural display tiles.
+
+The geometry of an overview cell is for **display**; the `area` column always holds the **exact sum of child areas**, so area-weighted aggregation does not depend on how the geometry was generalized.
+
+*Topology grids.* Overview levels are also coverages, so they tile exactly with no gaps or overlaps. For each level, the reference writer:
+
+1. dissolves each parent's children with a coverage union (taken from the previous level's generalized, unsimplified geometry);
+2. drops polygon parts and holes smaller than 1/400 of the level's mean cell area;
+3. runs a coverage clean with gap width `2·tol`, which gives the dropped areas to the neighbour with the longest shared border;
+4. runs a coverage simplification with tolerance `tol = sqrt(mean cell area) / 50`, which simplifies each shared boundary once, so neighbours stay matched.
+
+On a 126,174-polygon test grid this gives valid coverages at all six levels. The top level has 21 cells, 2,745 vertices and 1.1% area displacement. An overview cell whose generalized geometry vanishes (all its parts were slivers) has null geometry but keeps its area.
+
+*Polygon grids.* The reference writer takes the union of its children's geometry, applies a morphological closing (buffer by `+tol` then `-tol`) and simplifies with tolerance `tol = sqrt(mean cell area at that level) / 50`. The closing removes slivers, small parts and holes, which otherwise dominate the vertex count of coarse levels. On the same grid it cut the six overview levels from 20.8 MB to 11.6 MB, and the 21-cell top level from 2.3 MB to 0.04 MB. As a result, polygon-grid overview cells MAY overlap slightly and need not tile exactly.
+
+### 3.5 Topology encoding
+
+A **coverage** is a set of polygons that don't overlap and whose shared boundaries have identical vertices (GEOS `CoverageValidator`). The `topology` encoding stores a coverage's boundaries once each, as in TopoJSON:
+
+- **Quantization.** Coordinates are integers `n` in units of `quantum`, relative to `origin`: `x = (round(origin_x / quantum) + n) · quantum`. When `quantum` is `10^-d`, decoders MUST compute `(round(origin/quantum) + n) / 10^d` in float64. That is the double nearest the decimal value, so coordinates that came from text with `d` decimals round-trip bit for bit. Writers choose `quantum` as the input's decimal precision (for example 0.0001 m), which makes the encoding **lossless**.
+- **Arcs.** The boundary is split into arcs at **nodes**: vertices where three or more boundary edges meet, or where the pair of cells on either side of the boundary changes. A ring with no node is a single closed arc. The `arcs` BLOB is `u64 n_arcs`, `u64 n_vertices`, `u64 len(L)`, then `L` (the vertex count of each arc, as `int64` encoded with the pipeline `[pcodec]`), then `C` (all arc vertices concatenated, as a `(2, n_vertices)` `int64` array, x row then y row, encoded with `[delta(axis 1), pcodec]`). Codec steps are as in §5.
+- **Faces.** A cell's `faces` value lists its polygons, each a list of rings (exterior first, then holes), and each ring a list of arc references. Reference `i ≥ 0` means arc `i` forward; `i < 0` means arc `~i` (`-i-1`) reversed. A ring is the concatenation of its arcs, with each arc's last vertex dropped (it is the next arc's first) and the ring closed at the end. Exteriors are counter-clockwise and holes clockwise.
+
+**Cleaning.** Real grids are often *not* valid coverages: the 126,174-polygon test grid has 560 cells with mismatched edges, and a 1,657-polygon grid has 1,240. Making them valid is a **preprocessing** step done before the dataset is created, and its output becomes the canonical grid. The reference implementation (`clean_coverage`) runs GEOS `CoverageCleaner`, which gives overlaps and narrow gaps to the neighbour with the longest shared border, then snaps to `quantum`. On the larger grid the median boundary change is 0. 88 degenerate cells (areas of 0–1 m²) vanish; they are kept as cells with no geometry, so their ids stay valid.
+
+**Sizes.** Shared boundaries are stored once (about half the vertices of independent polygons), and integer deltas compress well. On the 126,174-cell grid (6 levels) the grid file shrinks from 53.8 MB with `polygons` to 33.4 MB; level-0 arcs are 15.9 MB, about 5 bytes per vertex. The 1,657-cell grid shrinks from 5.8 MB to 2.1 MB. Decoding all of the larger grid's level 0 to shapely takes 0.6 s.
+
+### 3.6 Fingerprint
+
+The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string.
+
+- *Regular:* `"sha256:" + hex(SHA-256(canonical JSON of the definition without fingerprint, with "mask" also given as the hex SHA-256 of the mask BLOB payload))`.
+- *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of hex SHA-256 digests of the BLOB payloads in order: level-0 `cells` (and `arcs` for topology), then each level's `parent`, `cells` (and `arcs`).
+
+Canonical JSON means sorted keys, no whitespace, UTF-8, and non-finite floats as strings. Two grids with the same fingerprint have identical storage order and overview hierarchy.
+
+---
+
+## 4. Arrays
+
+### 4.1 Chunk grid
+
+`chunks` gives the chunk shape for every dimension. Chunk `(c0, c1, …)` covers indexes `[ci·chunks[i], min((ci+1)·chunks[i], shape[i]))` on the spatial axes, and `[ci·chunks[i], (ci+1)·chunks[i])` on the entry axis and the named axes (§2.3). Overview level `k` uses the same chunk shape over that level's spatial shape.
+
+**Guidance:** for an ensemble read both as maps and as time series, choose chunks that hold several entries, a long run of time steps (all of a short categorical axis) and a moderate spatial block. For example, `(4, 366, 256)` for daily data on 1,657 polygons, `(1, 5, 6, 8192)` for five asset types × six decades on 126,174 polygons, or `(1, 13, 256, 256)` for annual rasters. Aim for 0.5–8 MB per uncompressed chunk. The entry chunk size should be no larger than a typical append, because a partly filled last entry-chunk is rewritten on every append. Likewise, when runs are delivered a few time steps at a time, the time chunk should be no longer than a typical delivery, or the file should be compacted once each run is complete (see §4.2, §4.3).
+
+### 4.2 Appending
+
+A file grows in three ways:
+
+- **New entries** are appended along the entry axis.
+- **New positions for existing entries** (the common case: a run's later years arrive later) are written into the declared axes as a region write. Each entry's extent (§2.4) is widened to cover what was written.
+- **Extending an axis** itself (rare; time periods are normally fixed per plan) writes a new axis-values BLOB and, in stream order, a new `SCHM` for the same array id (§7). New values of a sorted axis MUST be greater than the last; new values of an unsorted axis MUST be unique. Existing chunks stay valid because axis chunks are always full size.
+
+In every case the writer:
+
+1. writes new `CHNK` records at the end of the file. A partly filled existing chunk is decoded, merged with the new data and written as a new record (the old record becomes unreferenced). Overview chunks covering the changed region are recomputed;
+2. writes new chunk index, catalog, extent and (if changed) axis BLOBs, then a new `FOOT` record and trailer;
+3. updates the header's footer pointer last.
+
+Unreferenced records are dead space. Filling a chunk a little at a time rewrites it repeatedly: filling a 52-year raster one year per session, with 52-year time chunks, left 28× the compacted size on disk; with 4-year chunks, 2.7×. The dead space is reclaimed by compaction (§4.3), normally once a run is complete.
+
+### 4.3 Compaction
+
+A record is **live** if the current manifest references it (BLOBs, and chunks through the chunk index) or if it is a stream-order `GRID`, `SCHM` or `CATL` record. Everything else (superseded chunks, old footers, old index, catalog and extent BLOBs) is dead. Two ways to compact:
+
+- **Copy.** Write every live record to a new file, then atomically rename it over the original. Readers that have the old file open keep reading it. The cost is the whole file.
+- **Tail rewrite (in place).** Find the first offset `cut` such that the dead bytes before it are within a slack (the reference writer allows 1% of the live bytes). Records before `cut` keep their offsets and are not touched. Live records from `cut` onward are rewritten contiguously starting at `cut`, followed by new chunk indexes and a new `FOOT` and trailer; references to moved records are remapped. The cost is the tail, not the file.
+
+Since appends only add records at the end, dead space accumulates after the point where the oldest still-changing data was written. Compacting after each run completes leaves earlier runs packed, so the next compaction's tail starts near the beginning of the latest run's data. When an entry chunk is shared by several runs, the tail starts at the first such chunk rewritten.
+
+A tail rewrite modifies bytes that readers may be using, so it requires exclusive access. For crash safety, the writer first writes the new tail to a **journal** next to the file (`<file>.weft-journal`): a 48-byte header (`"WEFTJRNL"`, `u64 cut`, `u64` tail length, `u32` CRC-32 of the tail, `u64` footer offset, `u64` footer length, `u32` footer CRC), then the tail bytes. It flushes the journal to stable storage, copies the tail into the file at `cut`, truncates the file to `cut + length`, flushes, updates the header's footer pointer, flushes, and deletes the journal. A writer or reader that finds a journal whose CRC checks MUST replay it before using the file; a journal that doesn't check is incomplete, means the file was never modified, and is deleted.
+
+Rewritten tails keep stream order: a moved `GRID` follows its BLOBs, each array that had a `SCHM` in the tail gets one `SCHM` with its current definition (after its axis BLOBs) in place of the first, `CATL` records keep their order, and chunks follow in chunk-index order.
+
+Writers MAY compact automatically when a session leaves the file larger than a threshold times its live size; the reference writer supports this as an option (`compact_threshold`) but does not do it by default.
+
+### 4.4 Fill and mask
+
+When writing, values at masked-out cells MUST be stored as the fill value, which helps compression. A chunk that is entirely fill MAY be omitted. Its index entry is then `(0, 0)`.
+
+### 4.5 Catalog storage
+
+The catalog BLOB is a Parquet file, with zstd compression recommended. It has one row group per append, or is rewritten as one row group on compaction. Row order is entry order.
+
+### 4.6 Chunk index
+
+For each level there is one BLOB: zstd-compressed `u64` pairs `(offset, length)` in C order over the chunk grid, where `offset` and `length` describe the whole `CHNK` record. `(0, 0)` marks a missing chunk.
+
+The index grows with the number of chunk slots, and every reader of a level loads all of it. For a 9000×19000 raster with chunks `(1, 4, 512, 512)` and 52 years, one entry has 12,090 slots over 8 levels, about 43 KB with zstd. At 300 entries the index is about 11.6 MB, and every commit rewrites it. Files that will hold more than a few dozen entries of a large raster SHOULD be split into one file per entry (or per small group of entries) and read as a collection (§8.1). A paged index is an open question (§9).
+
+---
+
+## 5. Codecs
+
+All codecs are **lossless**. An array declares a list of **pipelines**. Each chunk records which pipeline encoded it (§2.3). A writer MAY try every pipeline and keep the smallest result. A pipeline is a list of steps in three phases:
+
+1. zero or more **array → array** filters;
+2. exactly one **array → bytes** serializer;
+3. zero or more **bytes → bytes** compressors.
+
+Decoding runs the steps in reverse.
+
+| Step | Phase | Parameters | Notes |
+|---|---|---|---|
+| `decimal` | a→a | `exponent` e, `nan` (absent or `"mask"`) | float → int64 as `round(v·10^e)`. **Conditional**: the encoder MUST refuse the chunk unless every value round-trips bit-exactly through the stored int64 (this refuses -0.0) and is finite. With `"nan": "mask"`, NaN is allowed too (see below). The decoder computes `int / 10^e` in float64, then casts to the array dtype. |
+| `delta` | a→a | `axis` | integer difference along a chunk axis (first element kept) |
+| `xor` | a→a | `axis` | XOR of the float bit pattern with the previous element along the axis |
+| `bytes` | a→b | | raw little-endian C-order bytes |
+| `pcodec` | a→b | `level` | [pcodec](https://github.com/pcodec/pcodec) standalone format |
+| `zstd` | b→b | `level` | Zstandard frame |
+| `blosc` | b→b | `cname`, `clevel`, `shuffle` (`byte`, `bit`, `none`), `typesize` | Blosc1 frame |
+
+A conditional step that refuses a chunk makes the writer move on to the next pipeline. The last pipeline MUST NOT contain conditional steps.
+
+**Side data.** A filter step can carry side data alongside its array. The encoded chunk then starts with one `[u32 length][bytes]` block per such step, in pipeline order. The serializer and compressor output follows. Only `decimal` with `"nan": "mask"` has side data in 0.1:
+
+- The side data is a zstd frame holding the NaN positions as a bit array: C order, most significant bit first, padded to a whole byte. It has length 0 when the chunk has no NaN.
+- The encoder writes 0 in place of each NaN before the remaining steps run.
+- The encoder MUST refuse a chunk with a NaN whose bit pattern isn't the canonical quiet NaN (`0x7FC00000` for float32, `0x7FF8000000000000` for float64), because the decoder restores exactly that pattern. Such chunks fall through to another pipeline, so they are still stored losslessly.
+- Infinities are refused as before.
+
+Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a daily dataset (4 runs × 1,096 days × 1,657 cells) the mask takes level 0 from 9.38 MB to 8.24 MB and the file from 11.6 MB to 10.5 MB. Writing the mean of the last valid value instead of 0 saved only 0.01 MB, so 0 is the rule.
+
+---
+
+## 6. Write protocol and integrity
+
+- Records are only ever appended, never modified in place, except for the header's footer pointer (24 bytes) and an in-place tail rewrite with a journal (§4.3).
+- To commit, the writer writes the FOOT record and trailer, flushes them to stable storage, then rewrites the header's footer pointer.
+- A file whose trailer is missing or doesn't match the header is still valid up to the header's footer. Writers resuming such a file MUST truncate it to the end of that footer's trailer first.
+
+### 6.1 Remote reading
+
+Readers over HTTP range requests (or object-store GETs) SHOULD:
+
+- **Read the tail first.** Fetch the last N bytes of the file (a suffix range such as `bytes=-1048576`) instead of the 64-byte header. If the file ends with a trailer whose footer ends exactly at the trailer, a reader MAY use that footer. This sees one more state than the header when a writer died between writing the trailer and updating the header. That state is complete: its records were flushed before the trailer. With the placement rule (§2.4), the same request usually also holds the axis values, catalog, extent and chunk indexes.
+- **Batch chunk reads.** Merge ranges separated by small gaps into one request, and issue independent requests in parallel.
+- **Not read files while they are compacted in place.** The journal that makes an in-place tail rewrite safe (§4.3) is only available to local readers. Publish remote files after compacting them, or use a copy compaction to a new name.
+
+## 7. Streaming
+
+A **stream** is a weft file read or written sequentially, without seeking:
+
+- the header has the `STREAMED` flag set and a zero footer pointer;
+- a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
+- the `SCHM` for an array MUST come before its `CHNK`s; it contains the array definition except `catalog`, `chunk_index` and `shape[0]`;
+- `CATL` records carry catalog rows and MAY come before or after the chunks of those entries.
+- A later `SCHM` with the same array id replaces the earlier one. Only axis values may change, and only by extending them (§4.2).
+- A chunk key (array, level, coordinates) MAY appear more than once, for example after an append rewrites a partly filled entry-chunk or recomputes overviews. The **last** occurrence wins.
+- A `FOOT` record followed by a trailer is a commit point. A stream reader MAY stop at the last commit point, or continue reading records that follow it, such as an append in progress.
+
+A stream that ends with a `FOOT` record and a trailer is also a valid random-access file. The reference writer always writes in stream order, so every file it produces can also be read as a stream.
+
+## 8. Conventions for referencing data
+
+These are not part of the binary format.
+
+- File extension: `.weft`. Media type (proposed): `application/vnd.weft`.
+- A **collection** is a set of weft files on the same grid; §8.1 gives the rules.
+
+### 8.1 Collections
+
+A collection is how a dataset too large for one file is partitioned, for example 171-million-pixel elevation rasters across hundreds of runs. Readers MAY present it as one array per name, whose entries are the members' entries in member order and whose catalog is the union of the members' catalogs.
+
+Members MUST have:
+
+- the same grid fingerprint;
+- for each array name present in several members: the same dtype, fill value, catalog schema (column names, order and types), and axes (names, dtypes, sortedness, in the same order).
+
+Axis values MUST agree. For a **sorted** axis, every member's values MUST be a prefix of the longest member's: a member whose runs haven't reached their last year yet has a shorter axis, and positions past its end read as fill. A **categorical** axis MUST be identical in every member. Chunk shapes, pipelines and overview depth MAY differ; a collection offers the overview levels that every member has.
+
+Choosing the partition (guidance, not normative):
+
+- One file per run (or per group of runs written together) when each run is large. Each member's chunk index then stays small (§4.6), runs can be written concurrently, and compaction after a run finishes touches only that run's file.
+- One file for the whole set when entries are small (for example daily series on a few thousand cells). Fewer files means fewer opens.
+
+### 8.2 Collection index
+
+A **collection index** is an optional weft file (suggested extension `.weftc`) that lets a reader find entries without opening every member. It has a GRID record and a footer like any weft file. Its manifest has no arrays (`"arrays": {}`). It has an extra `"collection"` key:
+
+```jsonc
+"grid": {"href": "dem_grid.weft", "fingerprint": "sha256:..."},
+"arrays": {},
+"collection": {
+  "members": [
+    {"path": "elev_000.weft",                       // relative to the index file
+     "footer": {"offset": 2484012345, "length": 1873, "crc": 305419896},
+     "entries": {"elev": 1}}
+  ],
+  "arrays": {
+    "elev": {
+      "signature": {"dtype": "int32", "fill_value": "-2147483648",
+                    "catalog": [["run_id", "Int64"], ["scenario_id", "Int64"]],
+                    "axes": [["calendar_year", "int16", true]]},
+      "levels": 7,
+      "axes": [{"name": "calendar_year", "sorted": true, "values": {"offset": 64, "length": 600}}],
+      "catalog": {"offset": 680, "length": 2400}   // Parquet: the union catalog + __member, __entry
+    }
+  }
+}
+```
+
+- `catalog` is the union catalog in collection entry order. It has two extra columns: `__member` (index into `members`) and `__entry` (the entry index within that member).
+- `axes` holds the collection's axis values (the longest member's, for sorted axes).
+- `footer` records each member's committed footer pointer and crc (from its header) when the index was written.
+
+The members are authoritative and the index is a cache. A reader opening a member SHOULD compare the member's header footer pointer with the recorded one. If they differ, the member was appended to or compacted since the index was written. The index is still valid for that member if the member's entry counts are unchanged and each of its axes is still a prefix of the index's axis values. Otherwise the reader MUST NOT trust the index for that member and SHOULD report that the index needs rewriting.
+
+A reader MUST NOT read a member through the recorded footer without checking the header. After an append, the old footer is still a valid FOOT record at its old offset, so a crc check passes. That footer describes an older snapshot, which misses the new data. After an in-place compaction (§4.3), the old offset may hold unrelated bytes.
+
+## 9. Planned changes and open questions for 0.2
+
+### Done since the last draft
+
+- NaN-aware `decimal` (`"nan": "mask"`, §5).
+- Collections and the collection index (§8.1, §8.2).
+- Metadata placement for one-request opens, and remote reading (§2.4, §6.1).
+
+### Open questions
+
+- A paged chunk index (one BLOB per entry chunk, or per entry chunk and axis chunk), so that opening a file with hundreds of runs doesn't load every run's chunk offsets, and a flush doesn't rewrite them all. One file per run plus a collection index avoids the problem today (§4.6).
+- Exact (per-position) coverage per entry, if the extent hull proves too coarse.
+- An optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level.
+- A "union" axis whose values only some entries have (filled elsewhere), if dense axes prove too strict.
+- Topology for meshes with non-polygonal elements (UGRID edges and nodes as data locations).
+- Integer bounding-box columns for topology cells: they lie on the quantum grid. The float `area`, `x`, `y` and bbox columns are now about a third of the 126,174-cell grid's level-0 `cells` BLOB.
+- A spatial index finer than per-chunk bounding boxes, for very large irregular grids.
+- Registering `decimal` and `xor` as Zarr v3 codecs so the chunk encoding is interoperable.

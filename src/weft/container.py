@@ -1,0 +1,438 @@
+"""Low-level container: header, typed records, footer, trailer (SPEC §2, §6)."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+import zlib
+
+import zstandard
+
+MAGIC = b"WEFT\x00\r\n\x1a"
+TRAILER_MAGIC = b"WEFT_END"
+VERSION = (0, 1)
+HEADER_SIZE = 64
+RECORD_HEADER = struct.Struct("<4sQI")  # type, payload length, crc32
+TRAILER = struct.Struct("<QQ8s")  # footer offset, footer length, magic
+FLAG_STREAMED = 1
+
+CHUNK_KEY = struct.Struct("<HBB")  # array id, level, ndim
+
+
+class FormatError(Exception):
+    pass
+
+
+def ref(offset: int, length: int) -> dict:
+    return {"offset": offset, "length": length}
+
+
+# --- JSON with non-finite floats --------------------------------------------------------
+
+
+def _jsonable(v):
+    if isinstance(v, float) and not math.isfinite(v):
+        return "NaN" if math.isnan(v) else ("Infinity" if v > 0 else "-Infinity")
+    if isinstance(v, dict):
+        return {k: _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    return v
+
+
+def dumps(obj) -> bytes:
+    return json.dumps(_jsonable(obj), sort_keys=True, separators=(",", ":")).encode()
+
+
+def parse_fill(v):
+    if isinstance(v, str):
+        return {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}[v]
+    return v
+
+
+# --- header -----------------------------------------------------------------------------
+
+
+def pack_header(flags=0, footer_offset=0, footer_length=0, footer_crc=0) -> bytes:
+    h = MAGIC + struct.pack("<HHIQQI", *VERSION, flags, footer_offset, footer_length, footer_crc)
+    return h.ljust(HEADER_SIZE, b"\x00")
+
+
+def unpack_header(b: bytes) -> dict:
+    if len(b) < HEADER_SIZE or b[:8] != MAGIC:
+        raise FormatError("not a weft file (bad magic)")
+    major, minor, flags, fo, fl, fc = struct.unpack_from("<HHIQQI", b, 8)
+    if major != VERSION[0]:
+        raise FormatError(f"unsupported major version {major}")
+    return {"version": (major, minor), "flags": flags, "footer_offset": fo, "footer_length": fl, "footer_crc": fc}
+
+
+# --- records ----------------------------------------------------------------------------
+
+
+def pack_record(rtype: bytes, payload: bytes) -> bytes:
+    return RECORD_HEADER.pack(rtype, len(payload), zlib.crc32(payload)) + payload
+
+
+def unpack_record(b: bytes, verify=True) -> tuple[bytes, bytes]:
+    rtype, n, crc = RECORD_HEADER.unpack_from(b, 0)
+    payload = b[RECORD_HEADER.size : RECORD_HEADER.size + n]
+    if len(payload) != n:
+        raise FormatError("truncated record")
+    if verify and zlib.crc32(payload) != crc:
+        raise FormatError(f"CRC mismatch in {rtype!r} record")
+    return rtype, payload
+
+
+def chunk_payload(array_id: int, level: int, coords, pipeline_index: int, data: bytes) -> bytes:
+    return (
+        CHUNK_KEY.pack(array_id, level, len(coords))
+        + struct.pack(f"<{len(coords)}I", *coords)
+        + bytes([pipeline_index])
+        + data
+    )
+
+
+def parse_chunk_payload(p: bytes):
+    aid, level, nd = CHUNK_KEY.unpack_from(p, 0)
+    o = CHUNK_KEY.size
+    coords = struct.unpack_from(f"<{nd}I", p, o)
+    o += 4 * nd
+    return aid, level, coords, p[o], p[o + 1 :]
+
+
+# --- file access ------------------------------------------------------------------------
+
+
+def is_url(path) -> bool:
+    return isinstance(path, str) and path.startswith(("http://", "https://"))
+
+
+def join(base, href) -> str:
+    """Resolve ``href`` relative to the file ``base`` (a path or a URL)."""
+    if is_url(base):
+        from urllib.parse import urljoin
+        return urljoin(base, href)
+    return os.path.join(os.path.dirname(os.path.abspath(base)), href)
+
+
+def coalesce(ranges, gap: int):
+    """Merge (offset, length) ranges whose gaps are at most ``gap`` bytes. Returns a list of
+    (offset, length, [indexes of the input ranges it covers])."""
+    order = sorted(range(len(ranges)), key=lambda i: ranges[i][0])
+    out = []
+    for i in order:
+        o, n = ranges[i]
+        if out and o <= out[-1][0] + out[-1][1] + gap:
+            lo = out[-1][0]
+            out[-1] = (lo, max(out[-1][1], o + n - lo), out[-1][2] + [i])
+        else:
+            out.append((o, n, [i]))
+    return out
+
+
+class Reader:
+    """Random-access reads from a local file."""
+
+    trust_trailer = False
+
+    def __init__(self, path):
+        self.path = os.fspath(path)
+        self._f = open(self.path, "rb")
+        self.size = os.fstat(self._f.fileno()).st_size
+        self.reads = 0  # read calls, for benchmarking
+        self.requests = 0  # I/O operations actually issued (after caching and coalescing)
+        self.bytes_read = 0
+
+    def _fetch(self, offset, length) -> bytes:
+        self.requests += 1
+        self.bytes_read += length
+        return os.pread(self._f.fileno(), length, offset)
+
+    def read_at(self, offset: int, length: int) -> bytes:
+        self.reads += 1
+        return self._fetch(offset, length)
+
+    def read_many(self, ranges) -> list[bytes]:
+        """Several ranges at once; remote readers coalesce and parallelise them."""
+        return [self.read_at(o, n) for o, n in ranges]
+
+    def record(self, r: dict, verify=True) -> bytes:
+        rtype, payload = unpack_record(self.read_at(r["offset"], r["length"]), verify)
+        return payload
+
+    def close(self):
+        self._f.close()
+
+
+class HTTPReader(Reader):
+    """Random-access reads over HTTP range requests (SPEC §6.1).
+
+    Opening fetches the last ``tail`` bytes in one request. Commits write the catalog, chunk
+    index and extent BLOBs just before the footer, so that request usually holds everything
+    an open needs. Fetched ranges are cached. ``read_many`` merges ranges less than ``gap``
+    bytes apart and issues the merged requests on ``workers`` connections."""
+
+    trust_trailer = True
+
+    def __init__(self, url, *, tail=1 << 20, gap=1 << 16, workers=8, timeout=30):
+        import threading
+        from urllib.parse import urlsplit
+        self.path = url
+        self.gap, self.workers, self.timeout = gap, workers, timeout
+        u = urlsplit(url)
+        self._scheme, self._host, self._target = u.scheme, u.netloc, (u.path or "/") + (f"?{u.query}" if u.query else "")
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._cache: list[tuple[int, bytes]] = []
+        self.reads = self.requests = self.bytes_read = 0
+        self.size = None
+        start, data = self._get(f"bytes=-{tail}")
+        self._cache.append((start, data))
+
+    def _conn(self):
+        import http.client
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            cls = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
+            c = self._local.conn = cls(self._host, timeout=self.timeout)
+        return c
+
+    def _get(self, rng: str) -> tuple[int, bytes]:
+        import http.client
+        for attempt in (0, 1):  # one retry on a dropped keep-alive connection
+            c = self._conn()
+            try:
+                c.request("GET", self._target, headers={"Range": rng})
+                resp = c.getresponse()
+                body = resp.read()
+                break
+            except (http.client.HTTPException, ConnectionError, OSError):
+                c.close()
+                self._local.conn = None
+                if attempt:
+                    raise
+        with self._lock:
+            self.requests += 1
+            self.bytes_read += len(body)
+        if resp.status == 206:
+            cr = resp.getheader("Content-Range", "")  # "bytes a-b/total"
+            span, total = cr.split(" ", 1)[1].split("/")
+            start = int(span.split("-")[0])
+            if self.size is None and total != "*":
+                self.size = int(total)
+            return start, body
+        if resp.status == 200:  # server ignored Range: we got the whole file
+            self.size = len(body)
+            return 0, body
+        if resp.status == 416 and self.size is None:  # file shorter than the tail request
+            return self._get("bytes=0-")
+        raise IOError(f"HTTP {resp.status} for {self.path} range {rng}")
+
+    def _cached(self, offset, length):
+        for start, data in self._cache:
+            if start <= offset and offset + length <= start + len(data):
+                return data[offset - start : offset - start + length]
+        return None
+
+    def _fetch(self, offset, length) -> bytes:
+        start, data = self._get(f"bytes={offset}-{offset + length - 1}")
+        return data[offset - start : offset - start + length]
+
+    def read_at(self, offset: int, length: int) -> bytes:
+        self.reads += 1
+        hit = self._cached(offset, length)
+        return hit if hit is not None else self._fetch(offset, length)
+
+    def read_many(self, ranges) -> list[bytes]:
+        self.reads += len(ranges)
+        out = [self._cached(o, n) for o, n in ranges]
+        todo = [i for i, b in enumerate(out) if b is None]
+        groups = coalesce([ranges[i] for i in todo], self.gap)
+        if len(groups) > 1 and self.workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(min(self.workers, len(groups))) as ex:
+                blobs = list(ex.map(lambda g: self._fetch(g[0], g[1]), groups))
+        else:
+            blobs = [self._fetch(g[0], g[1]) for g in groups]
+        for (o, _, members), blob in zip(groups, blobs):
+            for j in members:
+                ro, rn = ranges[todo[j]]
+                out[todo[j]] = blob[ro - o : ro - o + rn]
+        return out
+
+    def close(self):
+        c = getattr(self._local, "conn", None)
+        if c is not None:
+            c.close()
+        self._cache.clear()
+
+
+def open_reader(path, **kw) -> Reader:
+    return HTTPReader(path, **kw) if is_url(path) else Reader(path)
+
+
+def _footer_from_trailer(reader) -> tuple[int, int] | None:
+    if reader.size < HEADER_SIZE + TRAILER.size:
+        return None
+    fo, fl, magic = TRAILER.unpack(reader.read_at(reader.size - TRAILER.size, TRAILER.size))
+    if magic != TRAILER_MAGIC or fo + fl + TRAILER.size != reader.size:
+        return None
+    return fo, fl
+
+
+def read_manifest(reader: Reader) -> tuple[dict, dict]:
+    h = None
+    loc = _footer_from_trailer(reader) if reader.trust_trailer else None
+    if loc is None:
+        h = unpack_header(reader.read_at(0, HEADER_SIZE))
+        loc = (h["footer_offset"], h["footer_length"])
+        if loc[0] == 0:
+            # fall back to the trailer (e.g. a STREAMED file that was completed)
+            loc = _footer_from_trailer(reader)
+            if loc is None:
+                raise FormatError("file has no committed footer")
+    fo, fl = loc
+    rtype, payload = unpack_record(reader.read_at(fo, fl))
+    if rtype != b"FOOT":
+        raise FormatError("footer pointer does not point at a FOOT record")
+    manifest = json.loads(zstandard.ZstdDecompressor().decompress(payload))
+    return h, {"manifest": manifest, "footer": ref(fo, fl)}
+
+
+class Writer:
+    """Append-only record writer. Commits by writing FOOT + trailer, then the header pointer."""
+
+    def __init__(self, path, mode="w", flags=0):
+        self.path = os.fspath(path)
+        if mode == "w":
+            self._f = open(self.path, "w+b")
+            self._f.write(pack_header(flags))
+            self.pos = HEADER_SIZE
+        elif mode == "a":
+            self._f = open(self.path, "r+b")
+            h = unpack_header(self._f.read(HEADER_SIZE))
+            if h["footer_offset"] == 0:
+                raise FormatError("cannot append: no committed footer")
+            # truncate anything after the committed footer's trailer (SPEC §6)
+            self.pos = h["footer_offset"] + h["footer_length"] + TRAILER.size
+            self._f.truncate(self.pos)
+        else:
+            raise ValueError(mode)
+        self._f.seek(self.pos)
+
+    def write_record(self, rtype: bytes, payload: bytes) -> dict:
+        rec = pack_record(rtype, payload)
+        off = self.pos
+        self._f.write(rec)
+        self.pos += len(rec)
+        return ref(off, len(rec))
+
+    def write_raw(self, rec: bytes) -> dict:
+        """Write an already-packed record (copying between files)."""
+        off = self.pos
+        self._f.write(rec)
+        self.pos += len(rec)
+        return ref(off, len(rec))
+
+    def read_at(self, offset, length) -> bytes:
+        self._f.flush()
+        return os.pread(self._f.fileno(), length, offset)
+
+    def read_many(self, ranges) -> list[bytes]:
+        self._f.flush()
+        return [os.pread(self._f.fileno(), n, o) for o, n in ranges]
+
+    def _write_footer(self, manifest: dict):
+        payload = zstandard.ZstdCompressor(level=9).compress(dumps(manifest))
+        foot = self.write_record(b"FOOT", payload)
+        self._f.write(TRAILER.pack(foot["offset"], foot["length"], TRAILER_MAGIC))
+        self.pos += TRAILER.size
+        self._f.flush()
+        os.fsync(self._f.fileno())
+        return foot, payload
+
+    def commit(self, manifest: dict):
+        foot, payload = self._write_footer(manifest)
+        self._f.seek(16)
+        self._f.write(struct.pack("<QQI", foot["offset"], foot["length"], zlib.crc32(payload)))
+        self._f.flush()
+        os.fsync(self._f.fileno())
+        self._f.seek(self.pos)
+        return foot
+
+    def close(self):
+        self._f.close()
+
+
+# --- in-place tail rewrite with a journal (SPEC §4.3) ----------------------------------------
+
+JOURNAL_MAGIC = b"WEFTJRNL"
+JOURNAL_HEADER = struct.Struct("<8sQQIQQI")  # magic, cut, tail length, tail crc, footer offset/length/crc
+
+
+def journal_path(path) -> str:
+    return os.fspath(path) + ".weft-journal"
+
+
+class TailWriter(Writer):
+    """Writes records that will replace a file from offset ``cut`` onward. The bytes go to a
+    sidecar journal first; ``apply`` copies them into place (see replay_journal)."""
+
+    def __init__(self, path, cut: int):
+        self.path = os.fspath(path)
+        self.cut = cut
+        self._f = open(journal_path(path), "w+b")
+        self._f.write(b"\x00" * JOURNAL_HEADER.size)
+        self.pos = cut  # absolute offsets in the target file
+
+    def commit(self, manifest: dict):
+        foot, payload = self._write_footer(manifest)
+        n = self.pos - self.cut
+        self._f.seek(JOURNAL_HEADER.size)
+        crc = 0
+        while chunk := self._f.read(1 << 22):
+            crc = zlib.crc32(chunk, crc)
+        self._f.seek(0)
+        self._f.write(JOURNAL_HEADER.pack(JOURNAL_MAGIC, self.cut, n, crc, foot["offset"], foot["length"],
+                                          zlib.crc32(payload)))
+        self._f.flush()
+        os.fsync(self._f.fileno())
+        self._f.close()
+        return foot
+
+
+def replay_journal(path) -> bool:
+    """Finish an interrupted in-place compaction. A journal is only trusted once complete
+    (its CRC checks); an incomplete journal means the target file was never touched."""
+    jp = journal_path(path)
+    if not os.path.exists(jp):
+        return False
+    with open(jp, "rb") as j:
+        h = j.read(JOURNAL_HEADER.size)
+        ok = len(h) == JOURNAL_HEADER.size
+        if ok:
+            magic, cut, n, crc, fo, fl, fc = JOURNAL_HEADER.unpack(h)
+            ok = magic == JOURNAL_MAGIC
+        if ok:
+            c = 0
+            while chunk := j.read(1 << 22):
+                c = zlib.crc32(chunk, c)
+            ok = c == crc and j.tell() == JOURNAL_HEADER.size + n
+        if ok:
+            j.seek(JOURNAL_HEADER.size)
+            with open(path, "r+b") as f:
+                f.seek(cut)
+                while chunk := j.read(1 << 22):
+                    f.write(chunk)
+                f.truncate(cut + n)
+                f.flush()
+                os.fsync(f.fileno())
+                f.seek(16)
+                f.write(struct.pack("<QQI", fo, fl, fc))
+                f.flush()
+                os.fsync(f.fileno())
+    os.remove(jp)
+    return ok

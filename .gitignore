@@ -1,0 +1,22 @@
+# Notes and drafts kept out of the repo
+/scratch/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+
+# Data written by tests and benchmarks
+*.weft
+*.weftc
+*.weft-journal
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

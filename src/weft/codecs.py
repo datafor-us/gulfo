@@ -1,0 +1,324 @@
+"""Lossless codec pipelines (SPEC §5).
+
+A pipeline is a list of step dicts. Phases: array->array filters, one array->bytes
+serializer, then bytes->bytes compressors. An array declares several pipelines; each
+chunk records which one encoded it. ``encode_best`` tries them all and keeps the smallest.
+"""
+
+from __future__ import annotations
+
+import struct
+
+import numpy as np
+import zstandard
+from numcodecs import Blosc, PCodec
+
+
+class NotApplicable(Exception):
+    """A conditional step refused the chunk; the writer falls back to the next pipeline."""
+
+
+# --- array -> array filters ---------------------------------------------------------------
+
+
+def _uint_view(a: np.ndarray) -> np.ndarray:
+    return a.view({4: np.uint32, 8: np.uint64, 2: np.uint16, 1: np.uint8}[a.dtype.itemsize])
+
+
+_CANONICAL_NAN = {4: np.uint32(0x7FC00000), 8: np.uint64(0x7FF8000000000000)}
+
+
+def _nan_mask(a, step):
+    """For ``"nan": "mask"``: the NaN positions, or None. Refuses any NaN that isn't the
+    canonical quiet NaN, since the decoder restores that bit pattern only."""
+    nan = np.isnan(a)
+    if not nan.any():
+        return None, nan
+    if step.get("nan") != "mask":
+        raise NotApplicable("non-finite values")
+    if a.dtype.itemsize not in _CANONICAL_NAN or \
+            (_uint_view(np.ascontiguousarray(a))[nan] != _CANONICAL_NAN[a.dtype.itemsize]).any():
+        raise NotApplicable("non-canonical NaN payload")
+    return nan, nan
+
+
+def _decimal_enc(a, step):
+    if a.dtype.kind != "f":
+        raise NotApplicable("decimal applies to floats only")
+    mask, nan = _nan_mask(a, step)
+    if np.isinf(a).any():
+        raise NotApplicable("infinite values")
+    if mask is not None:
+        a = np.where(nan, a.dtype.type(0), a)  # placeholder 0 under the mask
+    scale = 10.0 ** step["exponent"]
+    ints = np.round(a.astype(np.float64) * scale)
+    if ints.size and np.abs(ints).max() >= 2**53:
+        raise NotApplicable("out of exact integer range")
+    ints = ints.astype(np.int64)
+    # check through the stored int64, as the decoder sees it (this also refuses -0.0)
+    back = (ints.astype(np.float64) / scale).astype(a.dtype)
+    if not np.array_equal(_uint_view(back), _uint_view(np.ascontiguousarray(a))):
+        raise NotApplicable("not exactly representable")
+    if step.get("nan") == "mask":
+        side = b"" if mask is None else zstandard.ZstdCompressor(level=5).compress(
+            np.packbits(mask, axis=None, bitorder="big").tobytes())
+        return ints, side
+    return ints
+
+
+def _decimal_dec(a, step, dtype, side=None):
+    out = (a.astype(np.float64) / 10.0 ** step["exponent"]).astype(dtype)
+    if side:
+        bits = np.frombuffer(zstandard.ZstdDecompressor().decompress(side), np.uint8)
+        mask = np.unpackbits(bits, count=out.size, bitorder="big").astype(bool).reshape(out.shape)
+        out[mask] = np.nan
+    return out
+
+
+SIDE_DATA = {"decimal": lambda step: step.get("nan") == "mask"}  # steps that carry side data
+
+
+def _delta_enc(a, step):
+    if a.dtype.kind not in "iu":
+        raise NotApplicable("delta applies to integers only")
+    ax = step["axis"]
+    if a.shape[ax] < 2:
+        return a.copy()
+    out = a.copy()
+    sl = [slice(None)] * a.ndim
+    sl[ax] = slice(1, None)
+    out[tuple(sl)] = np.diff(a, axis=ax)
+    return out
+
+
+def _delta_dec(a, step, dtype):
+    return np.cumsum(a, axis=step["axis"], dtype=a.dtype)
+
+
+def _xor_enc(a, step):
+    if a.dtype.kind != "f":
+        raise NotApplicable("xor applies to floats only")
+    ax = step["axis"]
+    u = _uint_view(np.ascontiguousarray(a))
+    out = u.copy()
+    if a.shape[ax] >= 2:
+        s1 = [slice(None)] * a.ndim
+        s0 = list(s1)
+        s1[ax] = slice(1, None)
+        s0[ax] = slice(None, -1)
+        out[tuple(s1)] ^= u[tuple(s0)]
+    return out
+
+
+def _xor_dec(a, step, dtype):
+    return np.bitwise_xor.accumulate(a, axis=step["axis"]).view(dtype)
+
+
+FILTERS = {
+    "decimal": (_decimal_enc, _decimal_dec),
+    "delta": (_delta_enc, _delta_dec),
+    "xor": (_xor_enc, _xor_dec),
+}
+
+# --- array -> bytes serializers -----------------------------------------------------------
+
+
+def _bytes_enc(a, step):
+    return np.ascontiguousarray(a).astype(a.dtype.newbyteorder("<"), copy=False).tobytes()
+
+
+def _bytes_dec(b, step, dtype, shape):
+    return np.frombuffer(b, dtype=np.dtype(dtype).newbyteorder("<")).reshape(shape)
+
+
+def _pcodec_enc(a, step):
+    if a.dtype.itemsize < 2:
+        raise NotApplicable("pcodec supports 16-, 32- and 64-bit numbers only")
+    return PCodec(level=step.get("level", 8)).encode(np.ascontiguousarray(a))
+
+
+def _pcodec_dec(b, step, dtype, shape):
+    return np.frombuffer(PCodec().decode(b), dtype=dtype).reshape(shape)
+
+
+SERIALIZERS = {"bytes": (_bytes_enc, _bytes_dec), "pcodec": (_pcodec_enc, _pcodec_dec)}
+
+# --- bytes -> bytes compressors -----------------------------------------------------------
+
+_SHUFFLE = {"byte": Blosc.SHUFFLE, "bit": Blosc.BITSHUFFLE, "none": Blosc.NOSHUFFLE}
+
+
+def _zstd_enc(b, step):
+    return zstandard.ZstdCompressor(level=step.get("level", 5)).compress(b)
+
+
+def _zstd_dec(b, step):
+    return zstandard.ZstdDecompressor().decompress(b)
+
+
+def _blosc(step):
+    return Blosc(
+        cname=step.get("cname", "zstd"),
+        clevel=step.get("clevel", 5),
+        shuffle=_SHUFFLE[step.get("shuffle", "byte")],
+        typesize=step.get("typesize", 4),
+    )
+
+
+def _blosc_enc(b, step):
+    # numcodecs Blosc takes the typesize from the buffer's itemsize, so view accordingly
+    ts = step.get("typesize", 4)
+    arr = np.frombuffer(b, dtype=f"u{ts}") if len(b) % ts == 0 and ts in (1, 2, 4, 8) else np.frombuffer(b, "u1")
+    return bytes(_blosc(step).encode(arr))
+
+
+def _blosc_dec(b, step):
+    return bytes(_blosc(step).decode(b))
+
+
+COMPRESSORS = {"zstd": (_zstd_enc, _zstd_dec), "blosc": (_blosc_enc, _blosc_dec)}
+
+
+# --- pipeline -----------------------------------------------------------------------------
+
+
+def _split(pipeline):
+    for i, step in enumerate(pipeline):
+        if step["name"] in SERIALIZERS:
+            return pipeline[:i], step, pipeline[i + 1 :]
+    raise ValueError(f"pipeline has no serializer: {pipeline}")
+
+
+def validate(pipeline):
+    filters, ser, comps = _split(pipeline)
+    for s in filters:
+        if s["name"] not in FILTERS:
+            raise ValueError(f"unknown or misplaced filter {s['name']!r}")
+        if s["name"] == "decimal":
+            if not isinstance(s.get("exponent"), int):
+                raise ValueError("decimal needs an integer exponent")
+            if s.get("nan") not in (None, "mask"):
+                raise ValueError("decimal nan must be absent or 'mask'")
+    for s in comps:
+        if s["name"] not in COMPRESSORS:
+            raise ValueError(f"unknown or misplaced compressor {s['name']!r}")
+
+
+def _has_side(step) -> bool:
+    f = SIDE_DATA.get(step["name"])
+    return bool(f and f(step))
+
+
+def encode(a: np.ndarray, pipeline) -> bytes:
+    filters, ser, comps = _split(pipeline)
+    sides = []
+    for s in filters:
+        a = FILTERS[s["name"]][0](a, s)
+        if _has_side(s):
+            a, side = a
+            sides.append(struct.pack("<I", len(side)) + side)
+    b = SERIALIZERS[ser["name"]][0](a, ser)
+    for s in comps:
+        b = COMPRESSORS[s["name"]][0](b, s)
+    return b"".join(sides) + b
+
+
+def decode(b: bytes, pipeline, dtype, shape) -> np.ndarray:
+    filters, ser, comps = _split(pipeline)
+    sides = {}
+    pos = 0
+    for i, s in enumerate(filters):  # side data comes first, in filter order (SPEC §5)
+        if _has_side(s):
+            (n,) = struct.unpack_from("<I", b, pos)
+            sides[i] = bytes(b[pos + 4 : pos + 4 + n])
+            pos += 4 + n
+    b = b[pos:]
+    for s in reversed(comps):
+        b = COMPRESSORS[s["name"]][1](b, s)
+    # dtype after the filters: walk them forward on a 0-size array to discover it
+    probe = np.zeros((0,) * len(shape), dtype=dtype)
+    dtypes = [np.dtype(dtype)]
+    for s in filters:
+        probe = _probe(probe, s)
+        dtypes.append(probe.dtype)
+    a = SERIALIZERS[ser["name"]][1](b, ser, dtypes[-1], shape)
+    for i, s, dt in zip(reversed(range(len(filters))), reversed(filters), reversed(dtypes[:-1])):
+        if i in sides:
+            a = FILTERS[s["name"]][1](a, s, dt, sides[i])
+        else:
+            a = FILTERS[s["name"]][1](a, s, dt)
+    return np.asarray(a, dtype=dtype).reshape(shape)
+
+
+def _probe(probe, step):
+    name = step["name"]
+    if name == "decimal":
+        return probe.astype(np.int64)
+    if name == "xor":
+        return _uint_view(probe)
+    return probe
+
+
+def encode_best(a: np.ndarray, pipelines, mode="smallest") -> tuple[int, bytes]:
+    """Encode with every pipeline (``smallest``) or the first that applies (``first``)."""
+    best = None
+    for i, p in enumerate(pipelines):
+        try:
+            b = encode(a, p)
+        except NotApplicable:
+            continue
+        if best is None or len(b) < len(best[1]):
+            best = (i, b)
+        if mode == "first":
+            break
+    if best is None:
+        raise ValueError("no pipeline could encode the chunk (last pipeline must be unconditional)")
+    return best
+
+
+# --- defaults -----------------------------------------------------------------------------
+
+
+def detect_decimal_exponent(sample: np.ndarray, max_exponent=6):
+    """Smallest e such that every finite value round-trips through round(v*10^e)."""
+    if sample.dtype.kind != "f":
+        return None
+    v = sample[np.isfinite(sample)]
+    if v.size == 0:
+        return None
+    for e in range(max_exponent + 1):
+        try:
+            _decimal_enc(v, {"exponent": e})
+            return e
+        except NotApplicable:
+            continue
+    return None
+
+
+def default_pipelines(dtype, axis: int | None, sample: np.ndarray | None = None):
+    """Candidate pipelines for an array; the writer keeps the smallest per chunk. ``axis`` is
+    the dimension to try delta/xor along (a sorted axis such as time), or None."""
+    dtype = np.dtype(dtype)
+    ts = dtype.itemsize
+    out = []
+    if dtype.kind == "f":
+        e = detect_decimal_exponent(sample) if sample is not None else None
+        if e is not None:
+            p = [{"name": "decimal", "exponent": e, "nan": "mask"}]
+            if axis is not None:
+                p.append({"name": "delta", "axis": axis})
+            out.append(p + [{"name": "pcodec", "level": 8}])
+        if axis is not None:
+            out.append([{"name": "xor", "axis": axis}, {"name": "bytes"},
+                        {"name": "blosc", "cname": "zstd", "clevel": 5, "shuffle": "byte", "typesize": ts}])
+        out.append([{"name": "pcodec", "level": 8}])
+    elif dtype.kind in "iu":
+        if axis is not None:
+            out.append([{"name": "delta", "axis": axis}, {"name": "bytes"},
+                        {"name": "blosc", "cname": "zstd", "clevel": 5, "shuffle": "bit", "typesize": ts}])
+            if ts >= 2:
+                out.append([{"name": "delta", "axis": axis}, {"name": "pcodec", "level": 8}])
+        out.append([{"name": "bytes"}, {"name": "blosc", "cname": "zstd", "clevel": 5, "shuffle": "bit", "typesize": ts}])
+    # unconditional fallback, always last
+    out.append([{"name": "bytes"}, {"name": "zstd", "level": 5}])
+    return out
