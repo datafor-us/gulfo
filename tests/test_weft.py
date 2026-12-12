@@ -641,3 +641,21 @@ def test_http_reader_matches_local(http_dir):
 def test_coalesce():
     groups = C.coalesce([(100, 10), (0, 10), (12, 5), (500, 1)], gap=2)
     assert [(o, n, sorted(m)) for o, n, m in groups] == [(0, 17, [1, 2]), (100, 10, [0]), (500, 1, [3])]
+
+
+@pytest.mark.parametrize("size", [2, 4, 8])
+def test_shuffle_roundtrip(size):
+    from weft import codecs
+    rng = np.random.default_rng(size)
+    step = {"name": "shuffle", "element_size": size}
+    for n in (0, 1, 7, 8, 9, 63, 1000, 1003):  # includes lengths that aren't whole elements
+        b = rng.integers(0, 256, n, dtype=np.uint8).tobytes()
+        enc = codecs._shuffle_enc(b, step)
+        assert len(enc) == len(b)
+        assert codecs._shuffle_dec(enc, step) == b
+
+
+def test_shuffle_layout():
+    from weft import codecs
+    b = np.array([0x0201, 0x0403], "<u2").tobytes() + b"\x09"
+    assert codecs._shuffle_enc(b, {"element_size": 2}) == bytes([1, 3, 2, 4, 9])

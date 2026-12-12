@@ -11,7 +11,7 @@ import struct
 
 import numpy as np
 import zstandard
-from numcodecs import Blosc, PCodec
+from numcodecs import PCodec
 
 
 class NotApplicable(Exception):
@@ -145,7 +145,18 @@ SERIALIZERS = {"bytes": (_bytes_enc, _bytes_dec), "pcodec": (_pcodec_enc, _pcode
 
 # --- bytes -> bytes compressors -----------------------------------------------------------
 
-_SHUFFLE = {"byte": Blosc.SHUFFLE, "bit": Blosc.BITSHUFFLE, "none": Blosc.NOSHUFFLE}
+def _shuffle_enc(b, step):
+    """Byte shuffle: byte k of every element, for k = 0..s-1. Trailing bytes that don't make a
+    whole element are copied unchanged, so the output has the input's length."""
+    s = step["element_size"]
+    n = len(b) // s
+    return np.ascontiguousarray(np.frombuffer(b, np.uint8, n * s).reshape(n, s).T).tobytes() + bytes(b[n * s :])
+
+
+def _shuffle_dec(b, step):
+    s = step["element_size"]
+    n = len(b) // s
+    return np.ascontiguousarray(np.frombuffer(b, np.uint8, n * s).reshape(s, n).T).tobytes() + bytes(b[n * s :])
 
 
 def _zstd_enc(b, step):
@@ -156,27 +167,7 @@ def _zstd_dec(b, step):
     return zstandard.ZstdDecompressor().decompress(b)
 
 
-def _blosc(step):
-    return Blosc(
-        cname=step.get("cname", "zstd"),
-        clevel=step.get("clevel", 5),
-        shuffle=_SHUFFLE[step.get("shuffle", "byte")],
-        typesize=step.get("typesize", 4),
-    )
-
-
-def _blosc_enc(b, step):
-    # numcodecs Blosc takes the typesize from the buffer's itemsize, so view accordingly
-    ts = step.get("typesize", 4)
-    arr = np.frombuffer(b, dtype=f"u{ts}") if len(b) % ts == 0 and ts in (1, 2, 4, 8) else np.frombuffer(b, "u1")
-    return bytes(_blosc(step).encode(arr))
-
-
-def _blosc_dec(b, step):
-    return bytes(_blosc(step).decode(b))
-
-
-COMPRESSORS = {"zstd": (_zstd_enc, _zstd_dec), "blosc": (_blosc_enc, _blosc_dec)}
+COMPRESSORS = {"shuffle": (_shuffle_enc, _shuffle_dec), "zstd": (_zstd_enc, _zstd_dec)}
 
 
 # --- pipeline -----------------------------------------------------------------------------
@@ -202,6 +193,8 @@ def validate(pipeline):
     for s in comps:
         if s["name"] not in COMPRESSORS:
             raise ValueError(f"unknown or misplaced compressor {s['name']!r}")
+        if s["name"] == "shuffle" and s.get("element_size") not in (2, 4, 8):
+            raise ValueError("shuffle needs element_size 2, 4 or 8")
 
 
 def _has_side(step) -> bool:
@@ -310,15 +303,16 @@ def default_pipelines(dtype, axis: int | None, sample: np.ndarray | None = None)
             out.append(p + [{"name": "pcodec", "level": 8}])
         if axis is not None:
             out.append([{"name": "xor", "axis": axis}, {"name": "bytes"},
-                        {"name": "blosc", "cname": "zstd", "clevel": 5, "shuffle": "byte", "typesize": ts}])
+                        {"name": "shuffle", "element_size": ts}, {"name": "zstd", "level": 5}])
         out.append([{"name": "pcodec", "level": 8}])
     elif dtype.kind in "iu":
+        shuf = [{"name": "shuffle", "element_size": ts}] if ts >= 2 else []
         if axis is not None:
-            out.append([{"name": "delta", "axis": axis}, {"name": "bytes"},
-                        {"name": "blosc", "cname": "zstd", "clevel": 5, "shuffle": "bit", "typesize": ts}])
+            out.append([{"name": "delta", "axis": axis}, {"name": "bytes"}, *shuf, {"name": "zstd", "level": 5}])
             if ts >= 2:
                 out.append([{"name": "delta", "axis": axis}, {"name": "pcodec", "level": 8}])
-        out.append([{"name": "bytes"}, {"name": "blosc", "cname": "zstd", "clevel": 5, "shuffle": "bit", "typesize": ts}])
+        if shuf:
+            out.append([{"name": "bytes"}, *shuf, {"name": "zstd", "level": 5}])
     # unconditional fallback, always last
     out.append([{"name": "bytes"}, {"name": "zstd", "level": 5}])
     return out

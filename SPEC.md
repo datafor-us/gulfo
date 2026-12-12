@@ -369,7 +369,9 @@ Decoding runs the steps in reverse.
 | `bytes` | a→b | | raw little-endian C-order bytes |
 | `pcodec` | a→b | `level` | [pcodec](https://github.com/pcodec/pcodec) standalone format |
 | `zstd` | b→b | `level` | Zstandard frame |
-| `blosc` | b→b | `cname`, `clevel`, `shuffle` (`byte`, `bit`, `none`), `typesize` | Blosc1 frame |
+| `shuffle` | b→b | `element_size` (2, 4 or 8) | Byte shuffle: with n = ⌊len / s⌋ elements of s bytes, output byte k·n + i is byte k of element i. Trailing bytes that don't make a whole element are copied unchanged, so the output has the input's length. |
+
+There is no Blosc step. Blosc frames carry their own block size, thread and codec settings, which every reader would have to implement or link. On test data, `shuffle` followed by `zstd` came within 0.7% of Blosc's byte shuffle with zstd. Bit shuffle was dropped as well. On the elevation chunks where a shuffle pipeline won, it was 0.5% smaller than byte shuffle, and on categorical data after `delta` it was larger.
 
 A conditional step that refuses a chunk makes the writer move on to the next pipeline. The last pipeline MUST NOT contain conditional steps.
 
