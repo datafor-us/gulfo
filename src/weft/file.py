@@ -496,6 +496,11 @@ def _pair(r) -> tuple:
     return (r["offset"], r["length"]) if r else (0, 0)
 
 
+def _wants_decimals(dtype, overview) -> bool:
+    """Whether an overview's ``decimals`` applies: float mean or sum overviews (SPEC §1.6)."""
+    return np.dtype(dtype).kind == "f" and overview.get("method") in ("mean", "sum") and bool(overview.get("levels"))
+
+
 class Array:
     def __init__(self, file: File, name: str, meta: dict):
         self.file = file
@@ -514,6 +519,7 @@ class Array:
         self._levels: dict[int, _LevelIndex] = {}
         self._schema_written = bool(meta.get("_schema_written", False))
         self._provisional = False  # default pipelines chosen without a sample (see _ensure_schema)
+        self._auto_decimals = False  # overview decimals still to be detected from the first data
         # chunk key (entry and axis chunk coords) -> hull [[lo, hi), ...] of positions written this session
         self._dirty: dict[tuple, list] = {}
         self._sliced: set[tuple] = set()  # (level, chunk coords) given slices this session
@@ -882,23 +888,33 @@ class Array:
         return best
 
     def _ensure_schema(self, sample):
-        # Default float pipelines depend on the data (decimal's exponent). If they were chosen
-        # without a sample (catalog rows appended first), the first data re-chooses them and a
-        # new SCHM replaces the old one, which SPEC §7 allows until the array has chunks.
-        repick = (self._provisional and sample is not None and sample.size > 0
-                  and not self._extent[: self.n_entries, :, 1].any())
-        if self._schema_written and not repick:
+        # Default float pipelines and overview decimals depend on the data (its decimal
+        # exponent). If they were chosen without a sample (catalog rows appended first), the
+        # first data re-chooses them and a new SCHM replaces the old one, which SPEC §7 allows
+        # until the array has chunks.
+        fresh = sample is not None and sample.size > 0 and not self._extent[: self.n_entries, :, 1].any()
+        repick = self._provisional and fresh
+        redecimals = self._auto_decimals and fresh
+        if self._schema_written and not (repick or redecimals):
             return
+        s = None
+        if sample is not None and sample.dtype.kind == "f":
+            flat = np.asarray(sample).ravel()
+            s = flat[:: max(1, flat.size // 200_000)]
+        changed = not self._schema_written
         if self.pipelines is None or repick:
-            s = None
-            if sample is not None and sample.dtype.kind == "f":
-                flat = np.asarray(sample).ravel()
-                s = flat[:: max(1, flat.size // 200_000)]
             chosen = codecs.default_pipelines(self.dtype, axis=self._delta_axis(), sample=s)
             self._provisional = s is None and self.dtype.kind == "f"
-            if self._schema_written and chosen == self.pipelines:
-                return
+            changed |= chosen != self.pipelines
             self.pipelines = chosen
+        if self._auto_decimals and s is not None and s.size:
+            self._auto_decimals = False
+            e = codecs.detect_decimal_exponent(s)
+            if e is not None:
+                self.overview = {**self.overview, "decimals": e}
+                changed = True
+        if not changed:
+            return
         for p in self.pipelines:
             codecs.validate(p)
         for a in self.axes:
@@ -1048,18 +1064,19 @@ class Array:
             agg = np.full((*lead, *size), fill, self.dtype)
             return [self._encode_block(b) for b in self._blocks(agg, (*starts, *origin), level)]
         prev = self._gather([*rngs, *below], level - 1)
+        decimals = self.overview.get("decimals")
         if isinstance(g, RegularGrid):
             valid = self._valid_mask(prev, (*starts, *(2 * o for o in origin)), level - 1)
 
             def agg_of(p, v):
-                return aggregate_regular(p, v, method, self.fill_value, size)[0]
+                return aggregate_regular(p, v, method, self.fill_value, size, decimals)[0]
         else:
             cells = below[0]
             valid = self._valid_mask(prev, (*starts, 0), level - 1)
             parent, area = g.parent(level)[cells] - origin[0], g.area(level - 1)[cells]
 
             def agg_of(p, v):
-                return aggregate_irregular(p, v, parent, area, size[0], method, self.fill_value)[0]
+                return aggregate_irregular(p, v, parent, area, size[0], method, self.fill_value, decimals)[0]
         # each output value depends on its own leading position only: aggregating a slab of
         # positions at a time keeps the float64 temporaries small, with the same result
         p2, v2 = prev.reshape(-1, *prev.shape[len(lead):]), valid.reshape(-1, *prev.shape[len(lead):])
@@ -1156,10 +1173,15 @@ class File:
 
     # creation -----------------------------------------------------------------------------
     def create_array(self, name, dtype, *, axes=None, chunks, fill_value=None, overview=None,
-                     overview_levels=None, pipelines=None, codec_selection="ranked", attrs=None) -> Array:
+                     overview_levels=None, overview_decimals="auto", pipelines=None, codec_selection="ranked",
+                     attrs=None) -> Array:
         """Define a new array with dims (entry, *axes, *spatial). ``axes`` maps axis names to
         values (or ``Axis``), in dimension order; omit it for one map per entry. ``overview``
         is an aggregation method (mean, sum, min, max, mode, nearest) or None.
+
+        For float arrays, ``mean`` and ``sum`` overviews are rounded to ``overview_decimals``
+        decimal places (SPEC §1.6). "auto" (the default) uses the decimal places of the first
+        data written, if every value has at most 6; None keeps the unrounded results.
 
         ``pipelines`` overrides the candidate codec pipelines (default: chosen from the dtype
         and the first data written); slices use the first that applies. ``codec_selection``
@@ -1188,10 +1210,19 @@ class File:
             spec = spec if isinstance(spec, Axis) else Axis(spec)
             vals, is_sorted = _AxisState.check(aname, spec.values, spec.sorted)
             ax_meta.append({"name": aname, "sorted": is_sorted, "values": None, "array": vals})
+        ov = {"method": overview, "levels": levels}
+        auto = isinstance(overview_decimals, str)
+        if auto and overview_decimals != "auto":
+            raise ValueError(f"overview_decimals must be 'auto', None or an int, not {overview_decimals!r}")
+        if not auto and overview_decimals is not None and _wants_decimals(dtype, ov):
+            if isinstance(overview_decimals, bool) or not isinstance(overview_decimals, int) or overview_decimals < 0:
+                raise ValueError("overview_decimals must be a non-negative int")
+            ov["decimals"] = overview_decimals
         meta = {"id": len(self.arrays), "dtype": np.dtype(dtype).name, "fill_value": fill_value, "chunks": list(chunks),
                 "axes": ax_meta, "pipelines": pipelines, "codec_selection": codec_selection,
-                "overview": {"method": overview, "levels": levels}, "attrs": attrs or {}, "shape": [0]}
+                "overview": ov, "attrs": attrs or {}, "shape": [0]}
         a = Array(self, name, meta)
+        a._auto_decimals = auto and _wants_decimals(dtype, ov)
         self.arrays[name] = a
         return a
 
@@ -1383,8 +1414,10 @@ def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reade
         # pipelines are chosen from the first data written; until then the schema is pending
         a = Array(f, name, {**meta, "_schema_written": meta.get("pipelines") is not None})
         # default float pipelines committed before any data was written were chosen without a sample
-        a._provisional = (a.dtype.kind == "f" and not a._extent[: a.n_entries, :, 1].any()
+        nothing = not a._extent[: a.n_entries, :, 1].any()
+        a._provisional = (a.dtype.kind == "f" and nothing
                           and a.pipelines == codecs.default_pipelines(a.dtype, axis=a._delta_axis()))
+        a._auto_decimals = nothing and _wants_decimals(a.dtype, a.overview) and "decimals" not in a.overview
         f.arrays[name] = a
     if mode == "a":
         for a in f.arrays.values():

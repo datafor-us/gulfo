@@ -82,6 +82,8 @@ An array MAY store overview levels `1..L` (up to the grid's number of levels). O
 
 A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer, ties to even.
 
+Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data; the reference writer uses the `decimal` exponent (§5) it detects in the first data written. Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 8.6 MB, because `decimal` then applies to them as it does to level 0.
+
 ---
 
 ## 2. File layout
@@ -194,7 +196,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
       "extent": {"offset": 500, "length": 40},
       "pipelines": [[{"name": "decimal", "exponent": 4, "nan": "mask"}, {"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}],
                     [{"name": "bytes"}, {"name": "zstd", "level": 5}]],
-      "overview": {"method": "mean", "levels": 3},
+      "overview": {"method": "mean", "levels": 3, "decimals": 4},
       "index": [{"offset": 789, "length": 61}, ...],
       "attrs": {}
     }
@@ -206,6 +208,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 - `fill_value` is a JSON number, one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`, or `null` for no fill value. Without a fill value, positions never written read as zero (`false` for `bool`), values at masked-out cells of a regular grid are stored as written, and overviews treat every value at an existing cell as valid.
 - `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
 - `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information.
+- `overview` gives the overview method and number of levels (§1.6). For float arrays with `mean` or `sum`, it MAY have `decimals`, the decimal places the results are rounded to (§1.6); without it they are not rounded. Readers don't need it, since overview values are stored.
 - `codec_selection` is how writers choose among `pipelines` for new and merged chunks: `"ranked"`, `"smallest"` or `"first"` (§5). It only matters to writers; readers MAY ignore it.
 - `index[k]` points to the page directory BLOB of overview level `k`, which locates its chunk and slice indexes (§4.6).
 - `extent` points to a BLOB of zstd-compressed `int64` values with shape `(entries, max(1, axes), 2)`: for each entry and axis, the half-open range `[first, last + 1)` of positions written, or `(0, 0)` if nothing has been written. It is a hull: positions inside it that were never written read as fill. An array without axes stores `(0, 1)` for written entries.
@@ -364,7 +367,7 @@ Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), appl
 
 **Chunk depth.** Deeper chunks (more entries or time steps per chunk) compress somewhat better and need fewer records per time-series read. They cost more in other ways:
 
-- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 2% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
+- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk made the final file about 5% larger, not smaller, and the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
 - *Long time chunks.* Writes that fill part of a chunk are stored as slices until compaction (§4.2), so the time chunk can be much longer than a typical delivery. Until then, reading the chunk costs one more record per slice, and the file is larger, because slices use a fast pipeline. Compaction decodes and re-encodes each chunk with slices, so its cost grows with the chunk size.
 
 Compact a file (with merging) before publishing it.
@@ -470,7 +473,7 @@ A conditional step that refuses a chunk makes the writer move on to the next pip
 - The encoder MUST refuse a chunk with a NaN whose bit pattern isn't the canonical quiet NaN (`0x7FC00000` for float32, `0x7FF8000000000000` for float64), because the decoder restores exactly that pattern. Such chunks fall through to another pipeline, so they are still stored losslessly.
 - Infinities are refused as before.
 
-Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 17.0 MB to 14.9 MB.
+Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 11.1 MB to 8.2 MB.
 
 ---
 
@@ -500,7 +503,7 @@ A **stream** is a weft file read or written sequentially, without seeking. A wri
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
 - the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `extent` and `index`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
 - `CATL` records carry catalog rows and MAY come before or after the chunks of those entries.
-- A later `SCHM` with the same array id replaces the earlier one. Axis values may change only by extending them (§4.2). `pipelines` may change only while no `CHNK` or `SLCE` of the array precedes the new `SCHM`, so every chunk's pipeline index refers to the pipelines of the latest `SCHM` before it. Writers use this to choose pipelines from the first data when catalog rows were appended before it: the reference writer picks the `decimal` exponent (§5) from a sample. Other keys MUST NOT change.
+- A later `SCHM` with the same array id replaces the earlier one. Axis values may change only by extending them (§4.2). `pipelines` and the overview's `decimals` may change only while no `CHNK` or `SLCE` of the array precedes the new `SCHM`, so every chunk's pipeline index refers to the pipelines of the latest `SCHM` before it. Writers use this to choose them from the first data when catalog rows were appended before it: the reference writer picks the `decimal` exponent (§5) from a sample. Other keys MUST NOT change.
 - A chunk key (array, level, coordinates) MAY appear more than once, for example after a merge or after overviews are recomputed, and `SLCE` records write parts of chunks. A reader applies `CHNK` and `SLCE` records in stream order: a `CHNK` replaces the whole chunk, a `SLCE` its box. Writers keep a chunk's live slices after its live `CHNK`, including through compaction (§4.3).
 - A `FOOT` record followed by a trailer that points at it is a commit point. A stream reader MAY stop at the last commit point, or continue reading records that follow it, such as an append in progress.
 

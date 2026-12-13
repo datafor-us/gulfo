@@ -163,6 +163,17 @@ def test_negative_zero_and_specials_lossless():
 
 
 # ---------------------------------------------------------------- fixtures
+def assert_rounded_mean(got, exact, decimals):
+    """Overview values are the exact mean rounded to ``decimals`` places (SPEC §1.6): on that
+    grid of values and within half a unit of the exact mean (float32 rounding aside)."""
+    got, exact = np.asarray(got, np.float64), np.asarray(exact, np.float64)
+    assert np.array_equal(np.isnan(got), np.isnan(exact))
+    ok = ~np.isnan(got)
+    g, x = got[ok], exact[ok]
+    assert np.allclose(g, np.round(g, decimals), rtol=0, atol=1e-6 * np.abs(g).max(initial=1))
+    assert (np.abs(g - x) <= 0.5 * 10.0**-decimals + 1e-6 * np.abs(x).max(initial=1)).all()
+
+
 def regular_grid():
     mask = np.zeros((70, 90), bool)
     mask[10:60, 5:85] = True
@@ -197,7 +208,8 @@ def test_regular_roundtrip_overviews_append_compact(tmp_path):
         # level 1 = nanmean over 2x2 blocks (70x90 divides evenly)
         with np.errstate(all="ignore"), pytest.warns(RuntimeWarning):
             ref = np.nanmean(masked.reshape(5, 4, 35, 2, 45, 2), axis=(3, 5))
-        assert np.allclose(a.read(level=1).data, ref, equal_nan=True)
+        assert a.overview["decimals"] == 3  # from the data
+        assert_rounded_mean(a.read(level=1).data, ref, 3)
         assert a.read(level=2).data.shape == (5, 4, 18, 23)
         # bbox
         s = a.read(bbox=(500, 5000, 900, 5500))
@@ -298,7 +310,7 @@ def test_irregular_hierarchy_and_overviews(tmp_path):
         j = 3
         ch = np.flatnonzero(par == j)
         exp = (vals[..., ch] * area[ch]).sum(-1) / area[ch].sum()
-        assert np.allclose(lv1[..., j], exp, rtol=1e-5)
+        assert_rounded_mean(lv1[..., j], exp, a.overview["decimals"])
         # parent maps chain: every level-1 cell has a level-2 parent
         assert (gr.parent(2) >= 0).all() and len(gr.parent(2)) == gr.counts[1]
         # bbox
@@ -499,7 +511,8 @@ def test_runs_fill_time_incrementally(tmp_path):
         par, area = f.grid.parent(1), f.grid.area(0)
         ch = np.flatnonzero(par == 0)
         exp = (full[0, :, ch].T * area[ch]).sum(-1) / area[ch].sum()
-        assert np.allclose(a.read(entries=0, level=1).data[0, :, 0], exp, rtol=1e-5)
+        assert a.overview["decimals"] == 2  # from the first data, after the catalog
+        assert_rounded_mean(a.read(entries=0, level=1).data[0, :, 0], exp, 2)
     # dead space from rewritten partial chunks is reclaimed by compact
     q = tmp_path / "tc.weft"
     weft.compact(p, q)
@@ -1012,3 +1025,41 @@ def test_compact_cut_reclaims_dead_records_before_it(tmp_path):
             s.close()
         before = [live for (off, ln, _), live in zip(plan["recs"], plan["live"]) if off + ln <= cut]
         assert not before or before[-1], r
+
+
+def test_overview_decimals(tmp_path):
+    """Float mean and sum overviews are rounded to the overview's decimals (SPEC §1.6):
+    detected from the first data by default, given explicitly, or None for exact results."""
+    g = weft.RegularGrid("EPSG:32615", [100, 0, 500000, 0, -100, 3260000], (8, 8), levels=1)
+    d = np.round(RNG.random((1, 8, 8)) * 10, 2).astype("float32")
+    d[0, 0, :2] = -9.5  # one parent whose children are all fill: it stays -9.5, unrounded
+    d[0, 1, :2] = -9.5
+    blocks = d.astype(np.float64).reshape(1, 4, 2, 4, 2)
+    mean, total = blocks.mean(axis=(2, 4)), blocks.sum(axis=(2, 4))
+    valid = d != -9.5
+    mean[0, 0, 0] = total[0, 0, 0] = -9.5
+    p = tmp_path / "o.weft"
+    with weft.create(p, g) as f:
+        f.create_array("auto", "float32", chunks=(1, 8, 8), overview="mean", fill_value=-9.5).append({"k": [1]}, d)
+        f.create_array("one", "float32", chunks=(1, 8, 8), overview="mean", fill_value=-9.5,
+                       overview_decimals=1).append({"k": [1]}, d)
+        f.create_array("exact", "float32", chunks=(1, 8, 8), overview="mean", fill_value=-9.5,
+                       overview_decimals=None).append({"k": [1]}, d)
+        f.create_array("sum", "float32", chunks=(1, 8, 8), overview="sum", fill_value=-9.5).append({"k": [1]}, d)
+        f.create_array("max", "float32", chunks=(1, 8, 8), overview="max", fill_value=-9.5).append({"k": [1]}, d)
+        f.create_array("int", "int32", chunks=(1, 8, 8), overview="mean").append({"k": [1]}, (d * 100).astype("int32"))
+    assert valid[0, 2:].all()
+    with weft.open(p) as f:
+        assert f["auto"].overview["decimals"] == 2 and f["one"].overview["decimals"] == 1
+        assert f["sum"].overview["decimals"] == 2
+        for name in ("exact", "max", "int"):
+            assert "decimals" not in f[name].overview, name
+        assert_rounded_mean(f["auto"].read(level=1).data, mean, 2)
+        assert_rounded_mean(f["one"].read(level=1).data, mean, 1)
+        assert_rounded_mean(f["sum"].read(level=1).data, total, 2)
+        assert np.array_equal(f["exact"].read(level=1).data, mean.astype("float32"))
+        assert f["auto"].read(level=1).data[0, 0, 0] == -9.5
+    with weft.create(tmp_path / "bad.weft", g) as f:
+        for bad in ("yes", -1, 1.5, True):
+            with pytest.raises(ValueError, match="overview_decimals"):
+                f.create_array(f"b{bad}", "float32", chunks=(1, 8, 8), overview="mean", overview_decimals=bad)

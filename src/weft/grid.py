@@ -73,15 +73,18 @@ def _valid(values, fill, mask=None):
     return v
 
 
-def _finish(out, has, fill, dtype):
+def _finish(out, has, fill, dtype, decimals=None):
+    if decimals is not None and np.dtype(dtype).kind == "f":
+        out = np.round(out, decimals)  # rint(v * 10^d) / 10^d in float64, half to even (SPEC §1.6)
     out = np.where(has, out, fill if fill is not None else 0)
     if np.dtype(dtype).kind in "iu":
         out = np.rint(out) if np.dtype(dtype).kind != "b" else out
     return out.astype(dtype)
 
 
-def aggregate_regular(values: np.ndarray, valid: np.ndarray, method: str, fill, out_shape):
-    """2x2 reduction over the last two axes; invalid children are ignored."""
+def aggregate_regular(values: np.ndarray, valid: np.ndarray, method: str, fill, out_shape, decimals=None):
+    """2x2 reduction over the last two axes; invalid children are ignored. ``decimals`` rounds
+    float mean and sum results (the overview's ``decimals``)."""
     *lead, h, w = values.shape
     H2, W2 = out_shape
     if (h, w) != (2 * H2, 2 * W2):
@@ -119,11 +122,12 @@ def aggregate_regular(values: np.ndarray, valid: np.ndarray, method: str, fill, 
             out = np.where(ok, v, out)
     else:
         raise ValueError(method)
-    return _finish(out, has, fill, values.dtype), has
+    return _finish(out, has, fill, values.dtype, decimals if method in ("mean", "sum") else None), has
 
 
-def aggregate_irregular(values, valid, parent, weights, n_out, method, fill):
-    """Aggregate the last axis from child cells to parent cells (parent=-1: no parent)."""
+def aggregate_irregular(values, valid, parent, weights, n_out, method, fill, decimals=None):
+    """Aggregate the last axis from child cells to parent cells (parent=-1: no parent).
+    ``decimals`` rounds float mean and sum results (the overview's ``decimals``)."""
     keep = parent >= 0
     order = np.argsort(np.where(keep, parent, n_out), kind="stable")
     order = order[keep[order]]
@@ -169,7 +173,7 @@ def aggregate_irregular(values, valid, parent, weights, n_out, method, fill):
         raise ValueError(method)
     out[..., present] = seg
     has[..., present] = has_seg
-    return _finish(out, has, fill, values.dtype), has
+    return _finish(out, has, fill, values.dtype, decimals if method in ("mean", "sum") else None), has
 
 
 # --------------------------------------------------------------------------------------
@@ -256,8 +260,8 @@ class RegularGrid:
         a, _, c, _, e, f = self.level_transform(level)
         return math.floor((y - f) / e), math.floor((x - c) / a)
 
-    def aggregate(self, values, valid, level_from, method, fill):
-        return aggregate_regular(values, valid, method, fill, self.spatial_shape(level_from + 1))
+    def aggregate(self, values, valid, level_from, method, fill, decimals=None):
+        return aggregate_regular(values, valid, method, fill, self.spatial_shape(level_from + 1), decimals)
 
     # serialization ---------------------------------------------------------------------
     def write(self, w: C.Writer) -> dict:
@@ -690,9 +694,9 @@ class IrregularGrid:
         hit = shapely.contains_xy(geoms, x, y)
         return int(cand[np.argmax(hit)]) if hit.any() else None
 
-    def aggregate(self, values, valid, level_from, method, fill):
+    def aggregate(self, values, valid, level_from, method, fill, decimals=None):
         return aggregate_irregular(values, valid, self.parent(level_from + 1), self.area(level_from),
-                                   self.counts[level_from + 1], method, fill)
+                                   self.counts[level_from + 1], method, fill, decimals)
 
     def __repr__(self):
         return f"IrregularGrid({self.counts[0]} cells, {self.crs}, overview counts={self.counts[1:]})"
