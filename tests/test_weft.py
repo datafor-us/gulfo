@@ -733,6 +733,34 @@ def test_http_reader_matches_local(http_dir):
 def test_coalesce():
     groups = C.coalesce([(100, 10), (0, 10), (12, 5), (500, 1)], gap=2)
     assert [(o, n, sorted(m)) for o, n, m in groups] == [(0, 17, [1, 2]), (100, 10, [0]), (500, 1, [3])]
+    # max_len splits a run of adjacent ranges; a single range larger than max_len stays whole
+    groups = C.coalesce([(0, 10), (10, 10), (20, 10), (30, 50), (80, 5)], gap=0, max_len=20)
+    assert [(o, n, sorted(m)) for o, n, m in groups] == [(0, 20, [0, 1]), (20, 10, [2]), (30, 50, [3]),
+                                                         (80, 5, [4])]
+
+
+def test_http_reader_caches_and_splits_requests(http_dir):
+    d, url, log = http_dir
+    g, _ = regular_grid()
+    gp = d / "grid.weft"
+    weft.write_grid(gp, g).close()
+    data = RNG.integers(0, 1000, (3, 6, 70, 90)).astype("int32")
+    _member(d / "m0.weft", gp, [10, 11, 12], np.arange(2020, 2026), data)
+    with weft.open(d / "m0.weft") as f:
+        local = f["elev"].read().data
+    opts = {"tail": 64, "gap": 1 << 16, "max_request": 4096}
+    with weft.open(url + "m0.weft", reader_options=opts) as f:
+        log.clear()
+        assert np.array_equal(f["elev"].read().data, local)
+        n = len(log)
+        assert n > 1  # a whole read is split into requests of at most max_request bytes
+        assert np.array_equal(f["elev"].read().data, local)
+        assert len(log) == n  # and read again from the cache
+    with weft.open(url + "m0.weft", reader_options={**opts, "cache": 0}) as f:
+        f["elev"].read()  # loads the index pages, which are kept regardless
+        log.clear()
+        f["elev"].read()
+        assert len(log) > 0
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])

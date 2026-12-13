@@ -138,14 +138,16 @@ def join(base, href) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(base)), href)
 
 
-def coalesce(ranges, gap: int):
-    """Merge (offset, length) ranges whose gaps are at most ``gap`` bytes. Returns a list of
+def coalesce(ranges, gap: int, max_len: int | None = None):
+    """Merge (offset, length) ranges whose gaps are at most ``gap`` bytes, into merged ranges
+    of at most ``max_len`` bytes (a single larger range stays whole). Returns a list of
     (offset, length, [indexes of the input ranges it covers])."""
     order = sorted(range(len(ranges)), key=lambda i: ranges[i][0])
     out = []
     for i in order:
         o, n = ranges[i]
-        if out and o <= out[-1][0] + out[-1][1] + gap:
+        if out and o <= out[-1][0] + out[-1][1] + gap and \
+                (max_len is None or max(out[-1][1], o + n - out[-1][0]) <= max_len):
             lo = out[-1][0]
             out[-1] = (lo, max(out[-1][1], o + n - lo), out[-1][2] + [i])
         else:
@@ -192,16 +194,23 @@ class HTTPReader(Reader):
 
     Opening fetches the last ``tail`` bytes in one request. Commits write the catalog, chunk
     index and extent BLOBs just before the footer, so that request usually holds everything
-    an open needs. Fetched ranges are cached. ``read_many`` merges ranges less than ``gap``
-    bytes apart and issues the merged requests on ``workers`` connections."""
+    an open needs. ``read_many`` merges ranges less than ``gap`` bytes apart into requests of
+    up to ``max_request`` bytes (so a large read is spread over connections) and issues them
+    on ``workers`` connections. The ranges read are kept in an LRU cache of up to ``cache``
+    bytes, so reading the same chunks again (the next time step of a chunk, say) is free."""
 
     trust_trailer = True
 
-    def __init__(self, url, *, tail=1 << 20, gap=1 << 16, workers=8, timeout=30):
+    def __init__(self, url, *, tail=1 << 20, gap=1 << 16, workers=8, max_request=8 << 20, cache=128 << 20,
+                 timeout=30):
+        import collections
         import threading
         from urllib.parse import urlsplit
         self.path = url
         self.gap, self.workers, self.timeout = gap, workers, timeout
+        self.max_request, self.cache = max_request, cache
+        self._lru: collections.OrderedDict = collections.OrderedDict()
+        self._lru_bytes = 0
         u = urlsplit(url)
         self._scheme, self._host, self._target = u.scheme, u.netloc, (u.path or "/") + (f"?{u.query}" if u.query else "")
         self._local = threading.local()
@@ -255,7 +264,24 @@ class HTTPReader(Reader):
         for start, data in self._cache:
             if start <= offset and offset + length <= start + len(data):
                 return data[offset - start : offset - start + length]
-        return None
+        with self._lock:
+            hit = self._lru.get((offset, length))
+            if hit is not None:
+                self._lru.move_to_end((offset, length))
+            return hit
+
+    def _remember(self, offset, data):
+        if len(data) > self.cache:
+            return
+        with self._lock:
+            key = (offset, len(data))
+            if key in self._lru:
+                return
+            self._lru[key] = data
+            self._lru_bytes += len(data)
+            while self._lru_bytes > self.cache:
+                _, old = self._lru.popitem(last=False)
+                self._lru_bytes -= len(old)
 
     def _fetch(self, offset, length) -> bytes:
         start, data = self._get(f"bytes={offset}-{offset + length - 1}")
@@ -264,13 +290,16 @@ class HTTPReader(Reader):
     def read_at(self, offset: int, length: int) -> bytes:
         self.reads += 1
         hit = self._cached(offset, length)
-        return hit if hit is not None else self._fetch(offset, length)
+        if hit is None:
+            hit = self._fetch(offset, length)
+            self._remember(offset, hit)
+        return hit
 
     def read_many(self, ranges) -> list[bytes]:
         self.reads += len(ranges)
         out = [self._cached(o, n) for o, n in ranges]
         todo = [i for i, b in enumerate(out) if b is None]
-        groups = coalesce([ranges[i] for i in todo], self.gap)
+        groups = coalesce([ranges[i] for i in todo], self.gap, self.max_request)
         if len(groups) > 1 and self.workers > 1:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(min(self.workers, len(groups))) as ex:
@@ -281,6 +310,7 @@ class HTTPReader(Reader):
             for j in members:
                 ro, rn = ranges[todo[j]]
                 out[todo[j]] = blob[ro - o : ro - o + rn]
+                self._remember(ro, out[todo[j]])
         return out
 
     def close(self):
@@ -288,6 +318,8 @@ class HTTPReader(Reader):
         if c is not None:
             c.close()
         self._cache.clear()
+        self._lru.clear()
+        self._lru_bytes = 0
 
 
 def open_reader(path, **kw) -> Reader:

@@ -16,6 +16,7 @@ import time
 class RangeHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive
     latency = 0.0
+    rate = 0.0  # bytes per second per request (0: unlimited)
     log = None  # list to append (path, range) to, for tests
 
     def log_message(self, *a):
@@ -60,15 +61,20 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
         with open(path, "rb") as fh:
             fh.seek(start)
             left = end - start + 1
+            t0, sent = time.perf_counter(), 0
             while left:
                 b = fh.read(min(left, 1 << 20))
                 self.wfile.write(b)
                 left -= len(b)
+                sent += len(b)
+                if self.rate:
+                    time.sleep(max(0.0, t0 + sent / self.rate - time.perf_counter()))
 
 
-def serve(directory, port=0, latency_ms=0.0, log=None):
-    """Start a threaded server in the background; returns (server, base_url)."""
-    handler = type("H", (RangeHandler,), {"latency": latency_ms / 1e3, "log": log})
+def serve(directory, port=0, latency_ms=0.0, log=None, mb_per_s=0.0):
+    """Start a threaded server in the background; returns (server, base_url). ``mb_per_s``
+    limits each response's throughput, like one connection to an object store."""
+    handler = type("H", (RangeHandler,), {"latency": latency_ms / 1e3, "log": log, "rate": mb_per_s * 1e6})
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(handler, directory=directory))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -80,7 +86,8 @@ if __name__ == "__main__":
     ap.add_argument("dir")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--latency-ms", type=float, default=0)
+    ap.add_argument("--mb-per-s", type=float, default=0, help="throughput per response")
     a = ap.parse_args()
-    srv, url = serve(a.dir, a.port, a.latency_ms)
+    srv, url = serve(a.dir, a.port, a.latency_ms, mb_per_s=a.mb_per_s)
     print(f"serving {a.dir} at {url}")
     threading.Event().wait()

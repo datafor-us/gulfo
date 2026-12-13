@@ -480,7 +480,8 @@ Why it matters: full-size axis chunks pad the last time chunk with NaN, which us
 Readers over HTTP range requests (or object-store GETs) SHOULD:
 
 - **Read the tail first.** Fetch the last N bytes of the file (a suffix range such as `bytes=-1048576`) instead of the 64-byte header. If the file ends with a trailer whose footer ends exactly at the trailer, a reader MAY use that footer. This sees one more state than the header when a writer died between writing the trailer and updating the header. That state is complete: its records were flushed before the trailer. With the placement rule (§2.4), the same request usually also holds the axis values, catalog, extent, page directories and recently written index pages; older pages are fetched when a read needs them.
-- **Batch chunk reads.** Merge ranges separated by small gaps into one request, and issue independent requests in parallel.
+- **Batch chunk reads.** Merge ranges separated by small gaps into one request, and issue independent requests in parallel. Cap the size of a merged request, so that a large read is spread over parallel requests.
+- **Cache chunk ranges.** A chunk usually covers several steps of the entry axes, so successive reads along them hit the same ranges.
 - **Not read files while they are compacted in place.** The journal that makes an in-place tail rewrite safe (§4.3) is only available to local readers. Publish remote files after compacting them, or use a copy compaction to a new name.
 
 ## 7. Streaming

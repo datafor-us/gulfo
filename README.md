@@ -96,11 +96,13 @@ Members must share the grid, dtype, fill value, catalog schema and axes. A sorte
 
 ```python
 f = weft.open("https://example.org/elev/elev_000.weft",
-              reader_options={"tail": 1 << 20, "gap": 1 << 16, "workers": 8})
+              reader_options={"tail": 1 << 20, "gap": 1 << 16, "workers": 8,
+                              "max_request": 8 << 20, "cache": 128 << 20})
 ```
 
 - The first request fetches the last `tail` bytes. Writers and compaction place all the metadata needed to open a file just before the footer, so this one request usually holds everything.
-- Chunk reads whose ranges are less than `gap` apart are merged into one request, and up to `workers` requests run in parallel.
+- Chunk reads whose ranges are less than `gap` apart are merged into requests of up to `max_request` bytes, and up to `workers` requests run in parallel. The cap spreads a large read (a whole map at full resolution) over the connections instead of sending it as one long response.
+- Chunk ranges read are kept in an LRU cache of up to `cache` bytes. A chunk spans several steps of the entry axes, so stepping through them (the next year of the same window) usually needs no requests.
 - `f.io_stats()` reports requests and bytes.
 
 Remote files are read-only. Don't compact a file in place while it is being served (§6.1 in SPEC.md); compact it to a new name and swap.
