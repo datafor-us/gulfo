@@ -494,6 +494,22 @@ def streams(out: Out, rng):
              about="stream.weft cut off inside its last trailer, so its third FOOT has no trailer: "
                    "readers find the second commit point by walking the records (§7)")
 
+    # catalog rows before any data: the first data re-chooses the pipelines in a second SCHM (§7)
+    p = out.file("stream_pipelines.weft")
+    with weft.create(p, g, stream=True) as f:
+        a = f.create_array("v", "float32", axes={"t": [1, 2, 3]}, chunks=(1, 3, 16, 16), overview="mean")
+        a.append({"run": [1, 2]})
+        f.flush()
+        a.write(np.round(rng.random((2, 3, 24, 40)) * 40, 2).astype("float32"))
+    sb = read_bytes(p)
+    schm = [json.loads(sb[o + 16 : o + 16 + n]) for o, t, n in records(sb) if t == b"SCHM"]
+    assert len(schm) == 2 and schm[0]["pipelines"] != schm[1]["pipelines"]
+    out.case(name="stream_pipelines", kind="file", path="files/stream_pipelines.weft",
+             about="catalog rows committed before any data, then float data: a second SCHM replaces the "
+                   "pipelines (adding decimal) before the array's first chunk, so stream readers must decode "
+                   "chunks with the latest SCHM (§7)",
+             expect=out.json("stream_pipelines.json", file_json(out, "stream_pipelines", p)))
+
     first_foot = next(o for o, t, _ in records(b) if t == b"FOOT")
     write_bytes(out.file("stream_uncommitted.weft"), b[:first_foot])
     out.case(name="stream_uncommitted", kind="error", path="files/stream_uncommitted.weft", stage="open",

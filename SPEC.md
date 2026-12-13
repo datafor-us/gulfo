@@ -364,7 +364,7 @@ Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), appl
 
 **Chunk depth.** Deeper chunks (more entries or time steps per chunk) compress somewhat better and need fewer records per time-series read. They cost more in other ways:
 
-- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 2% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
+- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 3% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
 - *Long time chunks.* Writes that fill part of a chunk are stored as slices until compaction (§4.2), so the time chunk can be much longer than a typical delivery. Until then, reading the chunk costs one more record per slice, and the file is larger, because slices use a fast pipeline. Compaction decodes and re-encodes each chunk with slices, so its cost grows with the chunk size.
 
 Compact a file (with merging) before publishing it.
@@ -500,7 +500,7 @@ A **stream** is a weft file read or written sequentially, without seeking. A wri
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
 - the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `extent` and `index`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
 - `CATL` records carry catalog rows and MAY come before or after the chunks of those entries.
-- A later `SCHM` with the same array id replaces the earlier one. Only axis values may change, and only by extending them (§4.2).
+- A later `SCHM` with the same array id replaces the earlier one. Axis values may change only by extending them (§4.2). `pipelines` may change only while no `CHNK` or `SLCE` of the array precedes the new `SCHM`, so every chunk's pipeline index refers to the pipelines of the latest `SCHM` before it. Writers use this to choose pipelines from the first data when catalog rows were appended before it: the reference writer picks the `decimal` exponent (§5) from a sample. Other keys MUST NOT change.
 - A chunk key (array, level, coordinates) MAY appear more than once, for example after a merge or after overviews are recomputed, and `SLCE` records write parts of chunks. A reader applies `CHNK` and `SLCE` records in stream order: a `CHNK` replaces the whole chunk, a `SLCE` its box. Writers keep a chunk's live slices after its live `CHNK`, including through compaction (§4.3).
 - A `FOOT` record followed by a trailer that points at it is a commit point. A stream reader MAY stop at the last commit point, or continue reading records that follow it, such as an append in progress.
 

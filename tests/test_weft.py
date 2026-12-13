@@ -945,3 +945,46 @@ def test_clean_coverage_drops_vanished_cell_on_reclean(monkeypatch):
     out = clean_coverage(geoms, quantum=0.01)
     assert len(calls) == 2 and out[2] is None
     assert real(out[:2]) and shapely.area(out[:2]).sum() == 200
+
+
+def test_pipelines_chosen_from_first_data_after_catalog(tmp_path):
+    """Catalog rows appended before any data fix no pipelines: the first data re-chooses them
+    (decimal for 2-decimal floats) in a new SCHM, which stream readers follow (SPEC §7)."""
+    from weft.stream import SchemaEvent, iter_stream
+    g, mask = regular_grid()
+    d = np.round(RNG.random((2, 3, 70, 90)) * 50, 2).astype("float32")
+    p = tmp_path / "s.weft"
+    with weft.create(p, g, stream=True) as f:
+        a = f.create_array("v", "float32", axes={"t": [0, 1, 2]}, chunks=(1, 3, 32, 32), overview="mean")
+        a.append({"k": [1, 2]})
+        f.flush()  # a commit before any data lists the provisional pipelines
+        assert a.pipelines[0][0]["name"] != "decimal"
+        a.write(d)
+        assert a.pipelines[0][0] == {"name": "decimal", "exponent": 2, "nan": "mask"}
+        a.write(d[:1], entry=0)  # data already written: pipelines stay as they are
+    with open(p, "rb") as fh:
+        schemas = [ev.meta["pipelines"] for ev in iter_stream(fh, decode=False) if isinstance(ev, SchemaEvent)]
+    assert len(schemas) == 2 and schemas[1][0][0]["name"] == "decimal"
+    _grid, res = read_stream(io.BytesIO(p.read_bytes()))
+    with weft.open(p) as f:
+        assert f["v"].pipelines == schemas[1]
+        assert np.array_equal(f["v"].read().data, np.where(mask, d, np.nan), equal_nan=True)
+        for lv in range(f["v"].levels + 1):
+            assert np.array_equal(res["v"]["levels"][lv], f["v"].read(level=lv).data, equal_nan=True), lv
+
+
+def test_pipelines_chosen_from_first_data_after_reopen(tmp_path):
+    g, mask = regular_grid()
+    d = np.round(RNG.random((1, 2, 70, 90)), 3).astype("float64")
+    p, q = tmp_path / "a.weft", tmp_path / "b.weft"
+    explicit = [[{"name": "bytes"}, {"name": "zstd", "level": 5}]]
+    for path, pipes in ((p, None), (q, explicit)):
+        with weft.create(path, g) as f:
+            f.create_array("v", "float64", axes={"t": [0, 1]}, chunks=(1, 2, 32, 32), pipelines=pipes).append({"k": [1]})
+        with weft.open(path, "a") as f:
+            f["v"].write(d)
+    with weft.open(p) as f:
+        assert f["v"].pipelines[0][0] == {"name": "decimal", "exponent": 3, "nan": "mask"}
+        assert np.array_equal(f["v"].read().data, np.where(mask, d, np.nan), equal_nan=True)
+    with weft.open(q) as f:  # pipelines given by the caller are kept
+        assert f["v"].pipelines == explicit

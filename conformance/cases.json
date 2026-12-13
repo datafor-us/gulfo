@@ -152,7 +152,7 @@
    "journal": "files/journal_truncated.weft.weft-journal",
    "about": "an in-place compaction that crashed after truncating the file, before copying the journal's tail back. A reader must replay the journal (work on a copy): afterwards the journal is gone and the file has the given SHA-256",
    "journal_valid": true,
-   "sha256_after": "93ebf91e02b8f479f0532770dce25e2ec28d956026a758a9e88fdf74f403a56d",
+   "sha256_after": "c65d701e6e4abecd8a703b43a7b623a3e97780c1e52929e1729817a05c86e965",
    "data": "expected/journal.v.L0.npy"
   },
   {
@@ -162,7 +162,7 @@
    "journal": "files/journal_corrupt.weft.weft-journal",
    "about": "a journal whose CRC doesn't check, so the compaction never modified the file. A reader must delete the journal (work on a copy) and read the file as it is",
    "journal_valid": false,
-   "sha256_after": "51e09cc55fcb69324bd1b59415cdb284f9945242e94d9b07df2ce3432b2d6698",
+   "sha256_after": "c7721518e04c2bb03cb602ac394e3c32719b7941ae32e5939a2969583480dd4a",
    "data": "expected/journal.v.L0.npy"
   },
   {
@@ -178,6 +178,13 @@
    "path": "files/stream_cut.weft",
    "expect": "expected/stream_cut.json",
    "about": "stream.weft cut off inside its last trailer, so its third FOOT has no trailer: readers find the second commit point by walking the records (§7)"
+  },
+  {
+   "name": "stream_pipelines",
+   "kind": "file",
+   "path": "files/stream_pipelines.weft",
+   "about": "catalog rows committed before any data, then float data: a second SCHM replaces the pipelines (adding decimal) before the array's first chunk, so stream readers must decode chunks with the latest SCHM (§7)",
+   "expect": "expected/stream_pipelines.json"
   },
   {
    "name": "stream_uncommitted",

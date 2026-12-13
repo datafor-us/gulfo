@@ -51,7 +51,7 @@ for ec in (1, 4):
           f"({time.perf_counter() - t0:.0f} s)")
 
 # --- SPEC §5: NaN mask. 3 years = 1,096 days, so the last 366-day chunk is padded with NaN.
-# The data is passed to append, so the pipelines are chosen from it (decimal applies).
+# Both files get the default pipelines chosen from the data, with and without decimal's "nan".
 days, data = S.daily(N, years=3, runs=RUNS, seed=1)
 cube = np.stack(data)
 for nan in ("mask", None):

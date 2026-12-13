@@ -513,6 +513,7 @@ class Array:
         self._index_refs = meta.get("index") or []  # one page directory per level
         self._levels: dict[int, _LevelIndex] = {}
         self._schema_written = bool(meta.get("_schema_written", False))
+        self._provisional = False  # default pipelines chosen without a sample (see _ensure_schema)
         # chunk key (entry and axis chunk coords) -> hull [[lo, hi), ...] of positions written this session
         self._dirty: dict[tuple, list] = {}
         self._sliced: set[tuple] = set()  # (level, chunk coords) given slices this session
@@ -881,14 +882,23 @@ class Array:
         return best
 
     def _ensure_schema(self, sample):
-        if self._schema_written:
+        # Default float pipelines depend on the data (decimal's exponent). If they were chosen
+        # without a sample (catalog rows appended first), the first data re-chooses them and a
+        # new SCHM replaces the old one, which SPEC §7 allows until the array has chunks.
+        repick = (self._provisional and sample is not None and sample.size > 0
+                  and not self._extent[: self.n_entries, :, 1].any())
+        if self._schema_written and not repick:
             return
-        if self.pipelines is None:
+        if self.pipelines is None or repick:
             s = None
             if sample is not None and sample.dtype.kind == "f":
                 flat = np.asarray(sample).ravel()
                 s = flat[:: max(1, flat.size // 200_000)]
-            self.pipelines = codecs.default_pipelines(self.dtype, axis=self._delta_axis(), sample=s)
+            chosen = codecs.default_pipelines(self.dtype, axis=self._delta_axis(), sample=s)
+            self._provisional = s is None and self.dtype.kind == "f"
+            if self._schema_written and chosen == self.pipelines:
+                return
+            self.pipelines = chosen
         for p in self.pipelines:
             codecs.validate(p)
         for a in self.axes:
@@ -1372,6 +1382,9 @@ def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reade
     for name, meta in man["arrays"].items():
         # pipelines are chosen from the first data written; until then the schema is pending
         a = Array(f, name, {**meta, "_schema_written": meta.get("pipelines") is not None})
+        # default float pipelines committed before any data was written were chosen without a sample
+        a._provisional = (a.dtype.kind == "f" and not a._extent[: a.n_entries, :, 1].any()
+                          and a.pipelines == codecs.default_pipelines(a.dtype, axis=a._delta_axis()))
         f.arrays[name] = a
     if mode == "a":
         for a in f.arrays.values():
