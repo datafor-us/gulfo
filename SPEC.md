@@ -201,7 +201,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 }
 ```
 
-- `fill_value` is a JSON number, or one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`.
+- `fill_value` is a JSON number, one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`, or `null` for no fill value. Without a fill value, positions never written read as zero (`false` for `bool`), values at masked-out cells of a regular grid are stored as written, and overviews treat every value at an existing cell as valid.
 - `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
 - `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information.
 - `codec_selection` is how writers choose among `pipelines` for new and merged chunks: `"ranked"`, `"smallest"` or `"first"` (§5). It only matters to writers; readers MAY ignore it.
@@ -449,7 +449,7 @@ Decoding runs the steps in reverse.
 |---|---|---|---|
 | `decimal` | a→a | `exponent` e, `nan` (absent or `"mask"`) | float → int64 as `round(v·10^e)`. **Conditional**: the encoder MUST refuse the chunk unless every value round-trips bit-exactly through the stored int64 (this refuses -0.0) and is finite. With `"nan": "mask"`, NaN is allowed too (see below). The decoder computes `int / 10^e` in float64, then casts to the array dtype. |
 | `delta` | a→a | `axis` | integer difference along a chunk axis (first element kept) |
-| `xor` | a→a | `axis` | XOR of the float bit pattern with the previous element along the axis |
+| `xor` | a→a | `axis` | float → unsigned integer of the same width: XOR of the float bit pattern with the previous element's along the axis (first element kept). The serializer receives the unsigned integers. |
 | `bytes` | a→b | | raw little-endian C-order bytes |
 | `pcodec` | a→b | `level` | [pcodec](https://github.com/pcodec/pcodec) standalone format |
 | `zstd` | b→b | `level` | Zstandard frame |
@@ -548,7 +548,7 @@ A **collection index** is an optional weft file (suggested extension `.weftc`) t
 }
 ```
 
-- `signature` is what members must share (§8.1): the array's dtype, its fill value as JSON text, the catalog's column names and table types (§2.5), and each axis as `[name, dtype, sorted]`.
+- `signature` is what members must share (§8.1): the array's dtype, its `fill_value` (§2.4) as JSON text (`"-2147483648"`, `"\"NaN\""` or `"null"`), the catalog's column names and table types (§2.5), and each axis as `[name, dtype, sorted]`.
 - `catalog` is the union catalog in collection entry order. It has two extra columns: `__member` (index into `members`) and `__entry` (the entry index within that member).
 - `axes` holds the collection's axis values (the longest member's, for sorted axes).
 - `footer` records each member's committed footer pointer and crc (from its header) when the index was written.
