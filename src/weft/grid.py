@@ -253,8 +253,8 @@ class RegularGrid:
         return (r0, max(r0, r1), c0, max(c0, c1))
 
     def xy_to_cell(self, x, y, level=0):
-        a, b, c, d, e, f = self.level_transform(level)
-        return int(math.floor((y - f) / e)), int(math.floor((x - c) / a))
+        a, _, c, _, e, f = self.level_transform(level)
+        return math.floor((y - f) / e), math.floor((x - c) / a)
 
     def aggregate(self, values, valid, level_from, method, fill):
         return aggregate_regular(values, valid, method, fill, self.spatial_shape(level_from + 1))
@@ -274,7 +274,7 @@ class RegularGrid:
         return d
 
     @classmethod
-    def read(cls, d: dict, reader: C.Reader) -> "RegularGrid":
+    def read(cls, d: dict, reader: C.Reader) -> RegularGrid:
         g = cls(d["crs"], d["transform"], d["shape"], levels=d["levels"])
         if d.get("mask"):
             h, w = d["shape"]
@@ -318,7 +318,7 @@ def detect_quantum(geoms, max_decimals=9) -> float:
     if len(c) == 0:
         return 1.0
     scale = max(np.abs(c).max(), 1.0)
-    max_decimals = min(max_decimals, int(math.floor(-math.log10(scale * 2.0**-52 * 64))))
+    max_decimals = min(max_decimals, math.floor(-math.log10(scale * 2.0**-52 * 64)))
     for d in range(-3, max_decimals + 1):
         q = 10.0 ** -d
         if np.all(np.abs(c - np.rint(c / q) * q) <= max(scale * 4e-16, q * 1e-6)):
@@ -596,7 +596,7 @@ class IrregularGrid:
         return d
 
     @classmethod
-    def read(cls, d: dict, reader: C.Reader) -> "IrregularGrid":
+    def read(cls, d: dict, reader: C.Reader) -> IrregularGrid:
         g = cls()
         g.crs = d["crs"]
         g.geometry_encoding = d.get("geometry_encoding", "polygons")

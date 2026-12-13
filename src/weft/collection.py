@@ -23,7 +23,7 @@ import pyarrow as pa
 
 from . import container as C
 from . import table
-from .file import Array, File, Selection, _AxisState, _axis_bytes, _axis_values, _spatial_selection, open_file
+from .file import Array, File, Selection, _axis_bytes, _axis_values, _AxisState, _spatial_selection, open_file
 
 INDEX_KEY = "collection"
 
@@ -66,7 +66,7 @@ class _Member:
 class CollectionArray:
     """One array across the members, with the same read API as ``Array``."""
 
-    def __init__(self, coll: "Collection", name: str, axes: list[_AxisState], catalog: pl.DataFrame,
+    def __init__(self, coll: Collection, name: str, axes: list[_AxisState], catalog: pl.DataFrame,
                  member: np.ndarray, local: np.ndarray, sig: dict, levels: int):
         self.collection = coll
         self.name = name

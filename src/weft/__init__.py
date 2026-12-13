@@ -5,7 +5,7 @@ from .container import FormatError
 from .file import Array, Axis, File, Selection, compact, create, open_file, write_grid
 from .grid import IrregularGrid, RegularGrid
 
-open = open_file  # noqa: A001  (weft.open(path))
+open = open_file  # weft.open(path), shadowing the builtin on purpose
 
-__all__ = ["Array", "Axis", "Collection", "CollectionError", "open_collection", "write_collection_index", "File", "FormatError", "IrregularGrid", "RegularGrid", "Selection", "compact", "create",
-           "open", "open_file", "write_grid"]
+__all__ = ["Array", "Axis", "Collection", "CollectionError", "File", "FormatError", "IrregularGrid", "RegularGrid", "Selection",
+           "compact", "create", "open", "open_collection", "open_file", "write_collection_index", "write_grid"]

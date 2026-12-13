@@ -1,6 +1,7 @@
 import io
 import math
 import os
+import pathlib
 import struct
 
 import numpy as np
@@ -250,7 +251,7 @@ def test_region_writes(tmp_path):
 
 
 def test_crash_after_uncommitted_append_is_ignored(tmp_path):
-    g, mask = regular_grid()
+    g, _mask = regular_grid()
     p = tmp_path / "x.weft"
     with weft.create(p, g) as f:
         f.create_array("v", "float32", chunks=(1, 64, 64)).append({"k": [1]}, np.ones((1, 70, 90), "float32"))
@@ -268,7 +269,7 @@ def test_crash_after_uncommitted_append_is_ignored(tmp_path):
 
 # ---------------------------------------------------------------- irregular
 def test_irregular_hierarchy_and_overviews(tmp_path):
-    g, ids, geoms = irregular_grid()
+    g, ids, _geoms = irregular_grid()
     assert g.levels >= 2
     p = tmp_path / "irr.weft"
     T = 10
@@ -308,8 +309,8 @@ def test_irregular_hierarchy_and_overviews(tmp_path):
 
 
 def test_topology_encoding(tmp_path):
-    from weft.grid import clean_coverage
     from weft import topology as TP
+    from weft.grid import clean_coverage
     pts = shapely.points(RNG.random((600, 2)) * 5000)
     vor = shapely.get_parts(shapely.voronoi_polygons(shapely.multipoints(pts), extend_to=shapely.box(0, 0, 5000, 5000)))
     vor = shapely.intersection(vor, shapely.box(0, 0, 5000, 5000))
@@ -350,7 +351,7 @@ def test_topology_encoding(tmp_path):
 
 
 def test_external_grid_and_fingerprint(tmp_path):
-    g, ids, _ = irregular_grid(300)
+    g, _ids, _ = irregular_grid(300)
     gp = tmp_path / "grid.weft"
     weft.write_grid(gp, g).close()
     p = tmp_path / "d.weft"
@@ -372,7 +373,7 @@ def test_external_grid_and_fingerprint(tmp_path):
 
 # ---------------------------------------------------------------- streaming
 def test_stream_read_matches_random_access(tmp_path):
-    g, mask = regular_grid()
+    g, _mask = regular_grid()
     p = tmp_path / "s.weft"
     d1 = np.round(RNG.random((3, 2, 70, 90)), 2).astype("float32")
     d2 = np.round(RNG.random((2, 2, 70, 90)), 2).astype("float32")
@@ -392,7 +393,7 @@ def test_stream_read_matches_random_access(tmp_path):
             buf[: len(data)] = data
             return len(data)
 
-    grid, res = read_stream(io.BufferedReader(NoSeek(p.read_bytes())))
+    _grid, res = read_stream(io.BufferedReader(NoSeek(p.read_bytes())))
     with weft.open(p) as f:
         a = f["v"]
         assert res["v"]["catalog"]["k"].to_list() == [1, 2, 3, 4, 5]
@@ -403,7 +404,7 @@ def test_stream_read_matches_random_access(tmp_path):
 # ---------------------------------------------------------------- axis growth
 def test_runs_fill_time_incrementally(tmp_path):
     """Fixed plan period declared up front; runs write later years over several sessions."""
-    g, ids, _ = irregular_grid(300)
+    g, _ids, _ = irregular_grid(300)
     p = tmp_path / "t.weft"
     years = np.arange(2019, 2071)
     full = np.round(RNG.random((3, len(years), 300)) * 10, 2).astype("float32")
@@ -459,7 +460,8 @@ def test_extend_sorted_axis(tmp_path):
         assert a.axis("year").tolist() == list(range(2020, 2028))
         assert np.array_equal(a.read().data, exp, equal_nan=True)
         lv1 = a.read(level=1).data
-    grid, res = read_stream(open(p, "rb"))
+    with open(p, "rb") as fh:
+        _grid, res = read_stream(fh)
     assert res["v"]["axes"]["year"].tolist() == list(range(2020, 2028))
     assert np.array_equal(res["v"]["levels"][0], exp, equal_nan=True)
     assert np.array_equal(res["v"]["levels"][1], lv1, equal_nan=True)
@@ -467,7 +469,7 @@ def test_extend_sorted_axis(tmp_path):
 
 def test_multiple_axes_categorical(tmp_path):
     """One catalog row per run, a categorical asset_type axis and a year axis."""
-    g, ids, _ = irregular_grid(300)
+    g, _ids, _ = irregular_grid(300)
     p = tmp_path / "m.weft"
     types, years = [3, 1, 2], np.arange(2020, 2080, 10)
     d = np.round(RNG.random((2, 3, 6, 300)) * 100, 1).astype("float32")
@@ -498,7 +500,8 @@ def test_multiple_axes_categorical(tmp_path):
         assert (a.read(asset_type=0).data == 1).all()
         ext = a.extent()
         assert ext["asset_type_first"].to_list() == [3, 3] and ext["asset_type_last"].to_list() == [0, 0]
-    _, res = read_stream(open(p, "rb"))
+    with open(p, "rb") as fh:
+        _, res = read_stream(fh)
     assert res["dmg"]["axes"]["asset_type"].tolist() == [3, 1, 2, 0]
     with weft.open(p) as f:
         assert np.array_equal(res["dmg"]["levels"][1], f["dmg"].read(level=1).data)
@@ -546,7 +549,8 @@ def test_space_and_explicit_compaction(tmp_path):
         assert np.array_equal(f["v"].read().data, exp, equal_nan=True)
         assert np.array_equal(f["v"].read(level=1).data, lv1, equal_nan=True)
         assert f.space()["dead"] < 0.05 * p.stat().st_size
-    _, res = read_stream(open(p, "rb"))  # stream order survives in-place compaction
+    with open(p, "rb") as fh:  # stream order survives in-place compaction
+        _, res = read_stream(fh)
     assert np.array_equal(res["v"]["levels"][0], exp, equal_nan=True)
     assert np.array_equal(res["v"]["levels"][1], lv1, equal_nan=True)
     with weft.open(p, "a", compact_threshold=1.01) as f:  # opt-in compaction on close
@@ -567,7 +571,7 @@ def test_interrupted_compaction_is_replayed(tmp_path):
     orig = p.read_bytes()
     # a crash before the journal is complete leaves the file untouched
     jp = C.journal_path(p)
-    open(jp, "wb").write(b"WEFTJRNL" + b"\0" * 20)
+    pathlib.Path(jp).write_bytes(b"WEFTJRNL" + b"\0" * 20)
     with weft.open(p) as f:
         assert np.array_equal(f["v"].read().data, np.where(mask, d, np.nan), equal_nan=True)
     assert p.read_bytes() == orig and not (tmp_path / "j.weft.weft-journal").exists()
@@ -607,7 +611,7 @@ def test_journal_tail_is_block_aligned_and_checked(tmp_path, monkeypatch):
         monkeypatch.setattr(C, "replay_journal", lambda path, verify=True: False)
         weft.compact(p)
         monkeypatch.undo()
-        jb = open(C.journal_path(p), "rb").read()
+        jb = pathlib.Path(C.journal_path(p)).read_bytes()
         _, cut, n, *_ = C.JOURNAL_HEADER.unpack(jb[: C.JOURNAL_HEADER.size])
         off = C.journal_data_offset(cut)
         assert off % 4096 == cut % 4096 and len(jb) == off + n
@@ -628,9 +632,9 @@ def test_journal_tail_is_block_aligned_and_checked(tmp_path, monkeypatch):
 
     p, orig, cut = journaled("c.weft")
     jp = C.journal_path(p)
-    jb = bytearray(open(jp, "rb").read())
+    jb = bytearray(pathlib.Path(jp).read_bytes())
     jb[-100] ^= 0xFF  # a journal that doesn't check is discarded, the file untouched
-    open(jp, "wb").write(jb)
+    pathlib.Path(jp).write_bytes(jb)
     with weft.open(p) as f:
         assert np.array_equal(f["v"].read().data, exp, equal_nan=True)
     assert p.read_bytes() == orig and not os.path.exists(jp)
@@ -691,9 +695,8 @@ def test_collection_union_read_and_index(tmp_path):
     # ... one that gained entries makes the index stale
     with weft.open(members[1], "a") as f:
         f["elev"].append({"run": [15]}, d[:1])
-    with weft.open_collection(idx) as c:
-        with pytest.raises(weft.CollectionError):
-            c["elev"].read(run=12)
+    with weft.open_collection(idx) as c, pytest.raises(weft.CollectionError):
+        c["elev"].read(run=12)
 
 
 def test_collection_rejects_mismatches(tmp_path):
@@ -733,7 +736,7 @@ def http_dir(tmp_path):
 
 def test_http_reader_matches_local(http_dir):
     d, url, log = http_dir
-    g, mask = regular_grid()
+    g, _mask = regular_grid()
     gp = d / "grid.weft"
     weft.write_grid(gp, g).close()
     data = RNG.integers(0, 1000, (3, 6, 70, 90)).astype("int32")

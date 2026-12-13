@@ -7,8 +7,8 @@ import itertools
 import json
 import math
 import os
-import threading
 import struct
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
@@ -17,9 +17,8 @@ import polars as pl
 import pyarrow as pa
 import zstandard
 
-from . import codecs
+from . import codecs, table
 from . import container as C
-from . import table
 from .grid import IrregularGrid, RegularGrid, aggregate_regular, read_grid
 
 DEFAULT_WORKERS = min(8, os.cpu_count() or 1)  # encoding scales ~2.5-3x on threads, flat past 8
@@ -342,7 +341,7 @@ class _LevelIndex:
     (chunk page ref, slice page ref, named-axis chunk counts) and the pages it points to,
     loaded on demand (SPEC §4.6)."""
 
-    def __init__(self, arr: "Array", level: int, ref):
+    def __init__(self, arr: Array, level: int, ref):
         self.a, self.level, self.ref = arr, level, ref
         self._dir = None
         self.pages: dict[int, _Page] = {}
@@ -461,7 +460,7 @@ def _pair(r) -> tuple:
 
 
 class Array:
-    def __init__(self, file: "File", name: str, meta: dict):
+    def __init__(self, file: File, name: str, meta: dict):
         self.file = file
         self.name = name
         self.id = meta["id"]
@@ -729,7 +728,7 @@ class Array:
     # writing ------------------------------------------------------------------------------
     def _require_writable(self):
         if self.file._writer is None:
-            raise IOError("file is not open for writing")
+            raise OSError("file is not open for writing")
 
     def append(self, catalog, data: np.ndarray | None = None):
         """Append entries: ``catalog`` rows (DataFrame or dict) and optionally their data
@@ -1086,7 +1085,7 @@ class File:
         is how each chunk picks one: "ranked" (default), "smallest" or "first". A single
         pipeline, or "first", makes compaction faster at some cost in size."""
         if self._writer is None:
-            raise IOError("file is not open for writing")
+            raise OSError("file is not open for writing")
         if name in self.arrays:
             raise ValueError(f"array {name!r} exists")
         axes = dict(axes or {})
@@ -1329,7 +1328,7 @@ def _covers(starts, shapes, ext, limit=1 << 20) -> bool:
     return bool(cov.all())
 
 
-def _merge_keys(a: "Array", level, e, p: _Page, shape, merge) -> np.ndarray:
+def _merge_keys(a: Array, level, e, p: _Page, shape, merge) -> np.ndarray:
     """Page-local keys of the chunks in settled page ``p`` whose slices compaction merges: all
     of them (``merge=True``), none (``False``), or those whose slices cover the whole chunk
     (``"full"``), which normally get no more writes."""
@@ -1384,7 +1383,7 @@ def _plan(s: File, merge) -> dict:
 HINT_SLACK = 1.25  # a hinted pipeline is kept unless its bytes per value exceed the hint's by this factor
 
 
-def _hint(s: File, a: "Array", level, p: _Page, coords, merged, shape):
+def _hint(s: File, a: Array, level, p: _Page, coords, merged, shape):
     """For a chunk merged with "ranked" selection: (pipeline index, bytes per value) of the
     chunk before it along the array's time-like axis (``_delta_axis``), if that one is stored
     and not being merged too. Neighbours along time are encoded best by the same pipeline
@@ -1463,7 +1462,9 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
                     r = copy(off, by_off[off])
                     flat[i] = (r["offset"], r["length"])
                 if len(merged):
-                    def reads(e=e, p=p, c=c, merged=merged, shape=lvi.shape(), lv=lv, a=a):  # this thread, file order per chunk
+                    shape = lvi.shape()
+
+                    def reads(e=e, p=p, c=c, merged=merged, shape=shape, lv=lv, a=a):  # this thread, file order per chunk
                         now = set(merged.tolist())
                         for k in merged.tolist():
                             loc = np.unravel_index(k, shape)

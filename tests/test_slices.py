@@ -70,7 +70,8 @@ def test_year_by_year_slices_until_compaction(tmp_path, dtype):
             got = a.read(year=slice(0, y + 1)).data
             assert np.array_equal(got, ref[0][:, : y + 1], equal_nan=True)
     assert same(levels(p), ref)  # unmerged slices read correctly at every level
-    _, res = read_stream(open(p, "rb"))  # stream readers apply CHNK and SLCE in order
+    with open(p, "rb") as fh:  # stream readers apply CHNK and SLCE in order
+        _, res = read_stream(fh)
     assert same([res["v"]["levels"][lv] for lv in range(3)], ref)
     weft.compact(p)
     with weft.open(p) as f:
@@ -138,7 +139,8 @@ def test_compact_without_merge_keeps_slices_then_base_plus_slices(tmp_path):
     with weft.open(p) as f:
         assert {c[1] for c in f["v"].slices(0)} == {0, 1}
         assert np.array_equal(f["v"].read(year=slice(0, 6)).data, ref[0][:, :6])
-    _, res = read_stream(open(p, "rb"))
+    with open(p, "rb") as fh:
+        _, res = read_stream(fh)
     assert np.array_equal(res["v"]["levels"][0][:, :6], ref[0][:, :6])
     weft.compact(p)  # merges block 0 and the partly filled block 1 into a chunk (years 6, 7 are fill)
     with weft.open(p) as f:
@@ -227,7 +229,9 @@ def test_merge_full_compacts_on_close_when_a_chunk_fills(tmp_path):
 def test_merges_reuse_the_previous_time_blocks_pipeline(tmp_path, monkeypatch, slack):
     """A chunk merged after the one before it along time takes that chunk's pipeline without
     ranking, unless the result is much larger per value (here forced with HINT_SLACK=0)."""
-    from weft import codecs, container as C, file as F
+    from weft import codecs
+    from weft import container as C
+    from weft import file as F
 
     d = data("int32")
     ref = levels(reference(tmp_path, d, "int32"))

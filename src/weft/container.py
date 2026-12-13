@@ -162,7 +162,7 @@ class Reader:
 
     def __init__(self, path):
         self.path = os.fspath(path)
-        self._f = open(self.path, "rb")
+        self._f = open(self.path, "rb")  # noqa: SIM115 (held until close())
         self.size = os.fstat(self._f.fileno()).st_size
         self.reads = 0  # read calls, for benchmarking
         self.requests = 0  # I/O operations actually issued (after caching and coalescing)
@@ -182,7 +182,7 @@ class Reader:
         return [self.read_at(o, n) for o, n in ranges]
 
     def record(self, r: dict, verify=True) -> bytes:
-        rtype, payload = unpack_record(self.read_at(r["offset"], r["length"]), verify)
+        _rtype, payload = unpack_record(self.read_at(r["offset"], r["length"]), verify)
         return payload
 
     def close(self):
@@ -258,7 +258,7 @@ class HTTPReader(Reader):
             return 0, body
         if resp.status == 416 and self.size is None:  # file shorter than the tail request
             return self._get("bytes=0-")
-        raise IOError(f"HTTP {resp.status} for {self.path} range {rng}")
+        raise OSError(f"HTTP {resp.status} for {self.path} range {rng}")
 
     def _cached(self, offset, length):
         for start, data in self._cache:
@@ -360,11 +360,11 @@ class Writer:
     def __init__(self, path, mode="w", flags=0):
         self.path = os.fspath(path)
         if mode == "w":
-            self._f = open(self.path, "w+b")
+            self._f = open(self.path, "w+b")  # noqa: SIM115 (held until close())
             self._f.write(pack_header(flags))
             self.pos = HEADER_SIZE
         elif mode == "a":
-            self._f = open(self.path, "r+b")
+            self._f = open(self.path, "r+b")  # noqa: SIM115 (held until close())
             h = unpack_header(self._f.read(HEADER_SIZE))
             if h["footer_offset"] == 0:
                 raise FormatError("cannot append: no committed footer")
@@ -445,7 +445,7 @@ class TailWriter(Writer):
     def __init__(self, path, cut: int):
         self.path = os.fspath(path)
         self.cut = cut
-        self._f = open(journal_path(path), "w+b")
+        self._f = open(journal_path(path), "w+b")  # noqa: SIM115 (held until close())
         self._f.write(b"\x00" * journal_data_offset(cut))
         self.pos = cut  # absolute offsets in the target file
         self._crc = 0

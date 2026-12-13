@@ -14,9 +14,8 @@ import numpy as np
 import polars as pl
 import zstandard
 
-from . import codecs
+from . import codecs, table
 from . import container as C
-from . import table
 from .file import _axis_values
 from .grid import read_grid
 

@@ -213,7 +213,7 @@ def _split(pipeline):
 
 
 def validate(pipeline):
-    filters, ser, comps = _split(pipeline)
+    filters, _ser, comps = _split(pipeline)
     for s in filters:
         if s["name"] not in FILTERS:
             raise ValueError(f"unknown or misplaced filter {s['name']!r}")
