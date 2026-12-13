@@ -36,6 +36,30 @@ def test_codecs_roundtrip(dtype):
     assert codecs.decode(b, pipes[i], a.dtype, a.shape).tobytes() == a.tobytes()
 
 
+@pytest.mark.parametrize("shape", [(3, 5, 7), (1, 4, 6), (4, 1, 3), (2, 0, 3)])
+def test_delta_and_xor_round_trip_on_every_axis(shape):
+    rng = np.random.default_rng(0)
+    ints = rng.integers(-2**31, 2**31, shape, dtype=np.int32)  # wraps on purpose
+    floats = rng.normal(size=shape).astype(np.float64)
+    for ax in range(len(shape)):
+        for a, step in ((ints, "delta"), (floats, "xor")):
+            p = [{"name": step, "axis": ax}, {"name": "bytes"}, {"name": "zstd", "level": 1}]
+            assert np.array_equal(codecs.decode(codecs.encode(a, p), p, a.dtype, a.shape), a)
+            if step == "delta":  # the stored values are the first slab, then differences
+                d = codecs.encode(a, [{"name": "delta", "axis": ax}, {"name": "bytes"}])
+                ref = np.concatenate([a.take(range(min(1, a.shape[ax])), axis=ax), np.diff(a, axis=ax)], axis=ax)
+                assert d == ref.astype("<i4").tobytes()
+
+
+def test_shared_steps_are_cached_without_changing_results():
+    a = np.random.default_rng(1).integers(0, 50, (2, 6, 300)).cumsum(1).astype(np.int32)
+    pipes = codecs.default_pipelines(a.dtype, axis=1)
+    cache = {}
+    for p in pipes:
+        assert codecs.encode(a, p, cache) == codecs.encode(a, p)
+    assert codecs.default_pipelines("int32", axis=1)[0] == [{"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}]
+
+
 @pytest.mark.parametrize("dtype", ["float32", "int32", "uint8"])
 def test_ranked_selection(dtype):
     """``ranked`` encodes only the likely winners, and stays close to an exhaustive search."""

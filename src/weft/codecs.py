@@ -78,21 +78,33 @@ def _decimal_dec(a, step, dtype, side=None):
 SIDE_DATA = {"decimal": lambda step: step.get("nan") == "mask"}  # steps that carry side data
 
 
+def _accumulate(ufunc, a, ax):
+    """``ufunc.accumulate`` along ``ax``. Along any axis but the last, a loop of whole-slab
+    operations: numpy's accumulate there walks memory with a stride and is ~10x slower."""
+    if ax == a.ndim - 1 or a.ndim == 0:
+        return ufunc.accumulate(a, axis=ax, dtype=a.dtype)
+    out = np.empty_like(a)
+    lead = (slice(None),) * ax
+    if a.shape[ax]:
+        out[lead + (0,)] = a[lead + (0,)]
+    for i in range(1, a.shape[ax]):
+        ufunc(out[lead + (i - 1,)], a[lead + (i,)], out=out[lead + (i,)])
+    return out
+
+
 def _delta_enc(a, step):
     if a.dtype.kind not in "iu":
         raise NotApplicable("delta applies to integers only")
     ax = step["axis"]
-    if a.shape[ax] < 2:
-        return a.copy()
-    out = a.copy()
-    sl = [slice(None)] * a.ndim
-    sl[ax] = slice(1, None)
-    out[tuple(sl)] = np.diff(a, axis=ax)
+    out = np.empty_like(a)
+    lead = (slice(None),) * ax
+    out[lead + (slice(0, 1),)] = a[lead + (slice(0, 1),)]
+    np.subtract(a[lead + (slice(1, None),)], a[lead + (slice(None, -1),)], out=out[lead + (slice(1, None),)])
     return out
 
 
 def _delta_dec(a, step, dtype):
-    return np.cumsum(a, axis=step["axis"], dtype=a.dtype)
+    return _accumulate(np.add, a, step["axis"])
 
 
 def _xor_enc(a, step):
@@ -111,7 +123,7 @@ def _xor_enc(a, step):
 
 
 def _xor_dec(a, step, dtype):
-    return np.bitwise_xor.accumulate(a, axis=step["axis"]).view(dtype)
+    return _accumulate(np.bitwise_xor, a, step["axis"]).view(dtype)
 
 
 FILTERS = {
@@ -222,17 +234,31 @@ def _has_side(step) -> bool:
     return bool(f and f(step))
 
 
-def encode(a: np.ndarray, pipeline) -> bytes:
+def encode(a: np.ndarray, pipeline, cache: dict | None = None) -> bytes:
+    """Encode ``a`` with ``pipeline``. ``cache`` (a dict, one per array) keeps intermediate
+    results keyed by the steps that produced them, so pipelines that share leading steps
+    (``encode_best``) compute them once."""
     filters, ser, comps = _split(pipeline)
+    key = ()
+
+    def step(s, fn, x):
+        nonlocal key
+        key += (repr(sorted(s.items())),)
+        if cache is None:
+            return fn(x)
+        if key not in cache:
+            cache[key] = fn(x)
+        return cache[key]
+
     sides = []
     for s in filters:
-        a = FILTERS[s["name"]][0](a, s)
+        a = step(s, lambda x, s=s: FILTERS[s["name"]][0](x, s), a)
         if _has_side(s):
             a, side = a
             sides.append(struct.pack("<I", len(side)) + side)
-    b = SERIALIZERS[ser["name"]][0](a, ser)
+    b = step(ser, lambda x: SERIALIZERS[ser["name"]][0](x, ser), a)
     for s in comps:
-        b = COMPRESSORS[s["name"]][0](b, s)
+        b = step(s, lambda x, s=s: COMPRESSORS[s["name"]][0](x, s), b)
     return b"".join([*sides, b])  # b may be a memoryview
 
 
@@ -286,11 +312,11 @@ def encode_best(a: np.ndarray, pipelines, mode="ranked") -> tuple[int, bytes]:
       other applies. About 3x faster than ``smallest`` and within ~0.01% of its size;
     - ``first``: the first pipeline that applies."""
     if mode == "ranked":
-        est = {}
+        cache, est = {}, {}
         for i, p in enumerate(pipelines[:-1]):
             q = [{**s, "level": min(s.get("level", 5), RANK_ZSTD_LEVEL)} if s["name"] == "zstd" else s for s in p]
             try:
-                est[i] = (q == p, encode(a, q))
+                est[i] = (q == p, encode(a, q, cache))
             except NotApplicable:
                 continue
         if not est:
@@ -299,7 +325,7 @@ def encode_best(a: np.ndarray, pipelines, mode="ranked") -> tuple[int, bytes]:
         best = None
         for i, (exact, b) in est.items():
             if len(b) <= low * (1 + RANK_MARGIN):
-                b = b if exact else encode(a, pipelines[i])
+                b = b if exact else encode(a, pipelines[i], cache)
                 if best is None or len(b) < len(best[1]):
                     best = (i, b)
         return best
@@ -357,9 +383,10 @@ def default_pipelines(dtype, axis: int | None, sample: np.ndarray | None = None)
     elif dtype.kind in "iu":
         shuf = [{"name": "shuffle", "element_size": ts}] if ts >= 2 else []
         if axis is not None:
-            out.append([{"name": "delta", "axis": axis}, {"name": "bytes"}, *shuf, {"name": "zstd", "level": 5}])
+            # delta + pcodec first: it is usually smallest, and slices use the first pipeline
             if ts >= 2:
                 out.append([{"name": "delta", "axis": axis}, {"name": "pcodec", "level": 8}])
+            out.append([{"name": "delta", "axis": axis}, {"name": "bytes"}, *shuf, {"name": "zstd", "level": 5}])
         if shuf:
             out.append([{"name": "bytes"}, *shuf, {"name": "zstd", "level": 5}])
     # unconditional fallback, always last

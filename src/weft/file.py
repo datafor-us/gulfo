@@ -864,7 +864,12 @@ class File:
                      overview_levels=None, pipelines=None, codec_selection="ranked", attrs=None) -> Array:
         """Define a new array with dims (entry, *axes, *spatial). ``axes`` maps axis names to
         values (or ``Axis``), in dimension order; omit it for one map per entry. ``overview``
-        is an aggregation method (mean, sum, min, max, mode, nearest) or None."""
+        is an aggregation method (mean, sum, min, max, mode, nearest) or None.
+
+        ``pipelines`` overrides the candidate codec pipelines (default: chosen from the dtype
+        and the first data written); slices use the first that applies. ``codec_selection``
+        is how each chunk picks one: "ranked" (default), "smallest" or "first". A single
+        pipeline, or "first", makes compaction faster at some cost in size."""
         if self._writer is None:
             raise IOError("file is not open for writing")
         if name in self.arrays:

@@ -68,6 +68,8 @@ Compaction rewrites the tail from the first chunk that changed, so its cost depe
 
 So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs saved only about 1% here.
 
+Most of compaction's time goes into encoding the merged chunks. By default each chunk ranks the array's codec pipelines and keeps the smallest result. When you know which pipeline suits your data, declaring just that one makes compaction faster for a small cost in size. On a 55-year integer raster (1.3 GB compacted), `pipelines=[[{"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}]]` compacted in 42 s instead of 57 s, and the file was 0.5% larger. For integer arrays with a time axis, `codec_selection="first"` gives the same result with the default list, which puts that pipeline first.
+
 Compact before publishing a file. Until then, each partly written chunk is a set of slices encoded with a fast codec: with an entry chunk of 1 run, the file was 52.9 MB just before the last compaction and 47.4 MB after it, and reading a chunk costs one record per slice.
 
 ### Collections
