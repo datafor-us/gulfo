@@ -18,6 +18,7 @@ from . import table as WT
 from . import topology as T
 
 HILBERT_BITS = 16
+GROUP_ROWS = 8192  # cells per row group of a cells table (SPEC §3.2)
 EMPTY_POLY = shapely.Polygon()
 
 # --------------------------------------------------------------------------------------
@@ -324,7 +325,17 @@ def _rep_points(geoms, quantum=None) -> np.ndarray:
     return pts
 
 
-def _cells_table(ids, area, pts, bounds, faces) -> bytes:
+def _group_bounds(bounds: np.ndarray, group_rows: int) -> np.ndarray:
+    """Bounding box of each group of ``group_rows`` cells; NaN for groups with no geometry."""
+    out = np.full(((len(bounds) + group_rows - 1) // group_rows, 4), np.nan)
+    for g in range(len(out)):
+        b = bounds[g * group_rows : (g + 1) * group_rows]
+        if not np.isnan(b[:, 0]).all():
+            out[g] = [np.nanmin(b[:, 0]), np.nanmin(b[:, 1]), np.nanmax(b[:, 2]), np.nanmax(b[:, 3])]
+    return out + 0.0
+
+
+def _cells_table(ids, area, pts, bounds, faces, group_rows=None) -> bytes:
     tbl = pa.table({
         "id": pa.array(ids, pa.int64()),
         "faces": T.faces_array(faces),
@@ -333,7 +344,7 @@ def _cells_table(ids, area, pts, bounds, faces) -> bytes:
         "y": pa.array(pts[:, 1], pa.float64()),
         "xmin": bounds[:, 0], "ymin": bounds[:, 1], "xmax": bounds[:, 2], "ymax": bounds[:, 3],
     })
-    return WT.encode(tbl)
+    return WT.encode(tbl, group_rows)
 
 
 def detect_quantum(geoms, max_decimals=9) -> float:
@@ -379,7 +390,7 @@ def snap(geoms, quantum):
     return shapely.transform(geoms, lambda c: T.to_float(np.rint(c / quantum).astype(np.int64), (0.0, 0.0), quantum))
 
 
-def _wkb_cells_table(ids, geoms, area, pts, bounds) -> bytes:
+def _wkb_cells_table(ids, geoms, area, pts, bounds, group_rows=None) -> bytes:
     wkb = shapely.to_wkb(geoms, include_srid=False)
     return WT.encode(pa.table({
         "id": pa.array(ids, pa.int64()),
@@ -388,7 +399,7 @@ def _wkb_cells_table(ids, geoms, area, pts, bounds) -> bytes:
         "x": pa.array(pts[:, 0], pa.float64()),
         "y": pa.array(pts[:, 1], pa.float64()),
         "xmin": bounds[:, 0], "ymin": bounds[:, 1], "xmax": bounds[:, 2], "ymax": bounds[:, 3],
-    }))
+    }), group_rows)
 
 
 def _union(geoms):
@@ -411,6 +422,10 @@ class IrregularGrid:
         self._cells: dict[int, pa.Table] = {}
         self._cols: dict[tuple, np.ndarray] = {}
         self._parents: dict[int, np.ndarray] = {}
+        self._headers: dict[int, WT.Header] = {}
+        self._index: dict[int, np.ndarray] = {}
+        self._lock = threading.Lock()
+        self.group_rows = GROUP_ROWS
         self.counts: list[int] = []
         self.order: dict = {}
 
@@ -431,14 +446,17 @@ class IrregularGrid:
     # construction ----------------------------------------------------------------------
     @classmethod
     def from_geometries(cls, ids, geometries, crs: str, levels="auto", min_cells=64, reduction=3.0,
-                        simplify=True, geometry_encoding="auto", quantum=None):
+                        simplify=True, geometry_encoding="auto", quantum=None, group_rows=GROUP_ROWS):
         """Build a grid from cell ids and shapely geometries (None allowed).
         Cells are put in Hilbert storage order and a quadtree overview hierarchy is built.
 
         ``geometry_encoding``: "topology" (arc-node; requires a valid coverage, see
         :func:`clean_coverage`), "polygons" (WKB per cell), or "auto" (topology if the input is
         a valid coverage). Topology coordinates are stored as integers in units of ``quantum``
-        (default: the input's decimal precision, so the encoding is lossless)."""
+        (default: the input's decimal precision, so the encoding is lossless).
+
+        Cells tables with more than ``group_rows`` cells are stored in row groups of that many
+        cells, with a bounding box per group, so bbox queries read only the groups they hit."""
         ids = np.asarray(ids, dtype=np.int64)
         geoms = np.asarray(geometries, dtype=object)
         if len(np.unique(ids)) != len(ids):
@@ -484,6 +502,7 @@ class IrregularGrid:
         g.crs = crs
         g.geometry_encoding = geometry_encoding
         g.topology = topo
+        g.group_rows = int(group_rows)
         g.order = {"curve": "hilbert", "bits": HILBERT_BITS, "bounds": [x0, y0, x0 + side, y0 + side]}
         ids, geoms, pts, bounds, area, h, missing = (a[order] for a in (ids, geoms, pts, bounds, area, h, missing))
         g._build = {"ids": ids, "geoms": geoms, "pts": pts, "bounds": bounds, "area": area}
@@ -578,18 +597,24 @@ class IrregularGrid:
         hashes = []
         topo = self.geometry_encoding == "topology"
 
+        gr = self.group_rows
+
         def cells(lv):
-            if not topo:
-                return [_wkb_cells_table(lv["ids"], lv["geoms"], lv["area"], lv["pts"], lv["bounds"])]
-            arcs, faces, _ = T.encode(lv["geoms"], self.topology["quantum"], self.topology["origin"])
-            return [_cells_table(lv["ids"], lv["area"], lv["pts"], lv["bounds"], faces),
-                    T.arcs_blob(arcs)]
+            blobs = {}
+            if topo:
+                arcs, faces, _ = T.encode(lv["geoms"], self.topology["quantum"], self.topology["origin"])
+                blobs["cells"] = _cells_table(lv["ids"], lv["area"], lv["pts"], lv["bounds"], faces, gr)
+                blobs["arcs"] = T.arcs_blob(arcs)
+            else:
+                blobs["cells"] = _wkb_cells_table(lv["ids"], lv["geoms"], lv["area"], lv["pts"], lv["bounds"], gr)
+            if len(lv["ids"]) > gr:
+                blobs["index"] = _zstd(_group_bounds(lv["bounds"], gr).astype("<f8").tobytes())
+            return blobs
 
         def put(entry, blobs):
-            entry["cells"] = w.write_record(b"BLOB", blobs[0])
-            if topo:
-                entry["arcs"] = w.write_record(b"BLOB", blobs[1])
-            hashes.extend(_sha(x) for x in blobs)
+            for k, b in blobs.items():
+                entry[k] = w.write_record(b"BLOB", b)
+                hashes.append(_sha(b))
 
         d = {"type": "irregular", "crs": self.crs, "geometry_encoding": self.geometry_encoding,
              "count": self.counts[0], "order": self.order}
@@ -603,7 +628,7 @@ class IrregularGrid:
             hashes.append(_sha(pp))
             put(e, cells(lv))
             d["levels"].append(e)
-        canon = {k: v for k, v in d.items() if k not in ("cells", "arcs", "levels")}
+        canon = {k: v for k, v in d.items() if k not in ("cells", "arcs", "index", "levels")}
         canon["counts"] = self.counts
         self.fingerprint = "sha256:" + _sha(C.canonical_json({"def": canon, "blobs": hashes}))
         d["fingerprint"] = self.fingerprint
@@ -634,14 +659,52 @@ class IrregularGrid:
 
     # access ------------------------------------------------------------------------------
     def _cells_ref(self, level, key="cells"):
-        return self._def[key] if level == 0 else self._def["levels"][level - 1][key]
+        return (self._def if level == 0 else self._def["levels"][level - 1]).get(key)
 
     def column(self, name, level=0) -> np.ndarray:
         key = (level, name)
         if key not in self._cols:
-            t = WT.read(self._reader, self._cells_ref(level), [name])
+            t = WT.read(self._reader, self._cells_ref(level), [name], header=self._header(level))
             self._cols[key] = t.column(name).to_numpy(zero_copy_only=False)
         return self._cols[key]
+
+    def _header(self, level) -> WT.Header:
+        with self._lock:
+            if level not in self._headers:
+                self._headers[level] = WT.read_header(self._reader, self._cells_ref(level))
+            return self._headers[level]
+
+    def _rows(self, columns, groups, level) -> tuple[np.ndarray, pa.Table]:
+        """Storage indexes of the cells in row ``groups`` (sorted), and those rows of ``columns``."""
+        h = self._header(level)
+        t = WT.read(self._reader, self._cells_ref(level), columns, groups=groups, header=h)
+        g = h.group_rows or h.rows
+        rows = np.concatenate([np.arange(k * g, k * g + h.sizes[k]) for k in groups]) if len(groups) else \
+            np.zeros(0, np.int64)
+        return rows, t
+
+    def column_at(self, name, rows, level=0) -> np.ndarray:
+        """Values of a cells-table column at storage indexes ``rows``, reading only the row
+        groups that hold them unless the whole column is already loaded."""
+        rows = np.asarray(rows, np.int64)
+        if (level, name) in self._cols or self._reader is None:
+            return self.column(name, level)[rows]
+        h = self._header(level)
+        if h.n_groups == 1:
+            return self.column(name, level)[rows]
+        groups = np.unique(h.group_of(rows))
+        have, t = self._rows([name], groups, level)
+        return t.column(name).to_numpy(zero_copy_only=False)[np.searchsorted(have, rows)]
+
+    def group_bounds(self, level=0) -> np.ndarray | None:
+        """Bounding box of each row group of the level's cells table, or None if it has one group."""
+        ref = self._cells_ref(level, "index") if self._def is not None else None
+        if ref is None:
+            return None
+        if level not in self._index:
+            n = -(-self.counts[level] // self._header(level).group_rows)
+            self._index[level] = np.frombuffer(_unzstd(self._reader.record(ref)), "<f8").reshape(n, 4)
+        return self._index[level]
 
     def ids(self, level=0) -> np.ndarray:
         return self.column("id", level)
@@ -684,10 +747,21 @@ class IrregularGrid:
         return idx
 
     def cells_in_bbox(self, bbox, level=0) -> np.ndarray:
+        """Storage indexes of the cells whose bounding boxes intersect ``bbox``. Uses the row
+        group boxes, when the level has them, to read only the groups that can hold a hit."""
         xmin, ymin, xmax, ymax = bbox
-        b = [self.column(c, level) for c in ("xmin", "ymin", "xmax", "ymax")]
-        hit = (b[0] <= xmax) & (b[2] >= xmin) & (b[1] <= ymax) & (b[3] >= ymin)
-        return np.flatnonzero(hit)
+        cols = ("xmin", "ymin", "xmax", "ymax")
+        gb = None if self._reader is None or all((level, c) in self._cols for c in cols) else \
+            self.group_bounds(level)
+        if gb is None:
+            b = [self.column(c, level) for c in cols]
+            rows = None
+        else:
+            groups = np.flatnonzero((gb[:, 0] <= xmax) & (gb[:, 2] >= xmin) & (gb[:, 1] <= ymax) & (gb[:, 3] >= ymin))
+            rows, t = self._rows(list(cols), groups, level)
+            b = [t.column(c).to_numpy(zero_copy_only=False) for c in cols]
+        hit = np.flatnonzero((b[0] <= xmax) & (b[2] >= xmin) & (b[1] <= ymax) & (b[3] >= ymin))
+        return hit if rows is None else rows[hit]
 
     def cell_at(self, x, y, level=0) -> int | None:
         cand = self.cells_in_bbox((x, y, x, y), level)

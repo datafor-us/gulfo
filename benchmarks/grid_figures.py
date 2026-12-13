@@ -1,5 +1,5 @@
-"""Irregular-grid figures in SPEC.md §2.5 (tables), §3.3 (cells), §3.4 (overviews) and §3.5
-(topology), on a synthetic 100,000-polygon coverage (see synthetic.py).
+"""Irregular-grid figures in SPEC.md §2.5 (tables), §3.2 (row groups and the spatial index), §3.3
+(cells), §3.4 (overviews) and §3.5 (topology), on a synthetic 100,000-polygon coverage (see synthetic.py).
 
     uv run python benchmarks/grid_figures.py [OUT_DIR]
 
@@ -173,3 +173,21 @@ for lv in range(ft.levels + 1):
         as_float += col(c, v)
         as_int += len(WT.encode(pa.table({c: pa.array(n)})))
 print(f"bounds and points, all levels: {mb(as_float)} as float64, {mb(as_int)} as integers")
+
+# --- §3.2 row groups and the spatial index: a 2 km box query on a freshly opened grid
+x0, y0 = S.X0 + S.W * 0.4, S.Y0 + S.H * 0.4
+box = (x0, y0, x0 + 2000, y0 + 2000)
+for gr in (None, 4096, G.GROUP_ROWS, 16384):
+    path = f"{OUT}/groups_{gr}.grid.weft"
+    gt.group_rows = gr or 10**9
+    weft.write_grid(path, gt).close()
+    with weft.open(path) as f:
+        g = f.grid
+        tables = sum(len(rec(g, lv)) for lv in range(g.levels + 1))
+        r = g._reader
+        before, reqs = r.bytes_read, r.requests
+        hits = g.cells_in_bbox(box)
+        cells = g.column_at("id", hits)
+        print(f"groups of {gr or 'all'} cells: cells tables {mb(tables)}; box query ({len(cells)} cells, with "
+              f"their ids) reads {(r.bytes_read - before) / 1e3:.0f} kB in {r.requests - reqs} reads")
+gt.group_rows = G.GROUP_ROWS

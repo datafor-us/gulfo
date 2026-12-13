@@ -23,7 +23,7 @@
    "name": "topology_grid",
    "kind": "file",
    "path": "files/topo.grid.weft",
-   "about": "grid-only file: irregular grid with arc-node topology, holes, islands, a cell without geometry, and overview levels",
+   "about": "grid-only file: irregular grid with arc-node topology, holes, islands, a cell without geometry, and overview levels; cells tables in row groups of 64 with a bbox index",
    "expect": "expected/topo.grid.json"
   },
   {
@@ -37,7 +37,7 @@
    "name": "polygons",
    "kind": "file",
    "path": "files/polygons.weft",
-   "about": "embedded irregular grid with overlapping cells stored as WKB; int32 array without axes; sum overviews",
+   "about": "embedded irregular grid with overlapping cells stored as WKB, in row groups of 32 with a bbox index; int32 array without axes; sum overviews",
    "expect": "expected/polygons.json"
   },
   {

@@ -200,6 +200,44 @@ def irregular_grid(n=800, missing=5):
     return weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915", min_cells=16), ids, geoms
 
 
+@pytest.mark.parametrize("encoding", ["polygons", "topology"])
+def test_row_groups_and_bbox_index(tmp_path, encoding):
+    n = 800
+    side = int(math.sqrt(n * 1.25))
+    boxes = [shapely.box(i % side * 10, i // side * 10, i % side * 10 + 10, i // side * 10 + 10) for i in range(n)]
+    geoms = np.array(boxes, dtype=object)
+    geoms[:3] = None
+    ids = RNG.permutation(np.arange(n)) + 50
+    kw = {"crs": "EPSG:26915", "min_cells": 16, "geometry_encoding": encoding}
+    p, q = tmp_path / "g.weft", tmp_path / "one.weft"
+    weft.write_grid(p, weft.IrregularGrid.from_geometries(ids, geoms, group_rows=100, **kw)).close()
+    weft.write_grid(q, weft.IrregularGrid.from_geometries(ids, geoms, group_rows=10**6, **kw)).close()
+    with weft.open(p) as f, weft.open(q) as f1:
+        g, g1 = f.grid, f1.grid
+        assert "index" in g._def and "index" not in g1._def and "index" not in g._def["levels"][-1]
+        assert g._header(0).n_groups == 8 and g1._header(0).n_groups == 1
+        gb = g.group_bounds(0)
+        assert gb.shape == (8, 4) and not np.isnan(gb[:7]).any()
+        r = g._reader
+        calls = []
+        orig = r.read_many
+        r.read_many = lambda ranges: (calls.append(list(ranges)), orig(ranges))[1]
+        for bbox in [(0, 0, 25, 25), (100, 50, 180, 130), (-50, -50, -1, -1), (0, 0, 1e4, 1e4)]:
+            calls.clear()
+            hit = g.cells_in_bbox(bbox)
+            assert np.array_equal(hit, g1.cells_in_bbox(bbox))
+            if bbox[2] < 1000:  # small boxes read only the groups they hit
+                assert all(len(c) < 4 * 8 for c in calls)
+        sel = g.cells_in_bbox((100, 50, 180, 130))
+        assert np.array_equal(g.column_at("id", sel), g1.ids(0)[sel])
+        assert (0, "xmin") not in g._cols  # nothing above read whole columns
+        assert np.array_equal(g.ids(0), g1.ids(0))
+        assert shapely.equals(g.geometries(0)[:-3], g1.geometries(0)[:-3]).all()  # no-geometry cells go last
+        for lv in range(g.levels + 1):
+            for c in ("id", "area", "x", "y", "xmin", "ymax"):
+                assert np.array_equal(g.column(c, lv), g1.column(c, lv), equal_nan=True)
+
+
 # ---------------------------------------------------------------- regular
 def test_regular_roundtrip_overviews_append_compact(tmp_path):
     g, mask = regular_grid()

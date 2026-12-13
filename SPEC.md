@@ -232,9 +232,13 @@ Catalogs, axis values, `CATL` rows, grid cell tables and the collection index ar
               "parts": [[9, [{"name": "bytes"}, {"name": "zstd", "level": 9}]], [14, ...], [20, ...]]}]}
 ```
 
-Each part is a 1-D array encoded with a pipeline (§5) and stored as `[byte length, pipeline]`. Its element count isn't stored; it follows from `rows` and the parts before it. A part with 0 elements has length 0 and pipeline `[bytes]`. A column's parts are, in order:
+Each part is a 1-D array encoded with a pipeline (§5) and stored as `[byte length, pipeline]`. Its element count isn't stored; it follows from the group's row count and the parts before it. A part with 0 elements has length 0 and pipeline `[bytes]`.
 
-1. **validity**, only when `"nulls": true`: a `uint8` bit array of `rows` bits, 1 = valid, most significant bit first, padded to a whole byte (like the mask of `decimal` in §5);
+**Row groups.** A header MAY have `"group_rows": B`, an integer with `0 < B < rows`. The rows are then split into groups of `B` (the last one holds the rest), and each column's `parts` list holds the parts of group 0, then those of group 1, and so on, each group's parts encoding just its rows. Every group has the same parts (a column with `"nulls": true` has a validity part in every group). Without `group_rows` the table is one group of `rows` rows. A column's bytes are still contiguous, and so are each group's within it, so a reader can fetch some groups of some columns. Writers use groups only for large tables that readers query in parts, such as the cells tables of large grids (§3.2).
+
+The parts of a group are, in order:
+
+1. **validity**, only when `"nulls": true`: a `uint8` bit array of one bit per row of the group, 1 = valid, most significant bit first, padded to a whole byte (like the mask of `decimal` in §5);
 2. the **values** for the column's type:
    - `bool`: `uint8` 0 or 1, one per row;
    - `int8` … `int64`, `uint8` … `uint64`, `float32`, `float64`: one value per row;
@@ -248,9 +252,9 @@ Null rows still have a value slot, which holds 0, an empty string or an empty li
 
 Writers choose each part's pipeline; the reference writer tries `[delta(axis 0), pcodec]`, `[pcodec]`, `[decimal, pcodec]` (floats with a decimal exponent), `[bytes, shuffle, zstd]` and `[bytes, zstd]` and keeps the smallest, and uses `[bytes, zstd]` for 1-byte parts. Writers SHOULD normalize types with the same content onto these: dictionary-encoded columns to their value type, large or view strings, binaries and lists to `string`, `binary` and `list`.
 
-Because column sizes are in the header, a reader can fetch a subset of columns with two range reads: the start of the payload (header), then those columns' byte ranges. Such a partial read doesn't check the record's CRC, which covers the whole payload.
+Because part sizes are in the header, a reader can fetch a subset of columns (and of row groups) with two range reads: the start of the payload (header), then those byte ranges. Such a partial read doesn't check the record's CRC, which covers the whole payload.
 
-**Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.67 MB in this encoding against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 7 ms against 10–12 ms. All six levels take 2.99 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
+**Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.69 MB in this encoding (in row groups of 8,192 cells) against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 12 ms against 11 ms (7 ms as one group). All six levels take 3.01 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
 
 ---
 
@@ -283,10 +287,12 @@ Because column sizes are in the header, a reader can fetch a subset of columns w
   "count": 100000,
   "cells": {"offset": ..., "length": ...},
   "arcs": {"offset": ..., "length": ...},
+  "index": {"offset": ..., "length": ...},
   "order": {"curve": "hilbert", "bits": 16, "bounds": [x0, y0, x1, y1]},
   "levels": [
     {"count": 9267, "parent": {"offset": ..., "length": ...},
-     "cells": {"offset": ..., "length": ...}, "arcs": {"offset": ..., "length": ...}},
+     "cells": {"offset": ..., "length": ...}, "arcs": {"offset": ..., "length": ...},
+     "index": {"offset": ..., "length": ...}},
     ...
   ],
   "fingerprint": "sha256:..."
@@ -304,9 +310,11 @@ Because column sizes are in the header, a reader can fetch a subset of columns w
 | `x`, `y` | float64 | representative point (inside the polygon); with `topology`, writers SHOULD put it on the quantum grid where that keeps it inside |
 | `xmin`, `ymin`, `xmax`, `ymax` | float64 | bounding box, used for spatial queries |
 
-With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers. On the synthetic 100,000-cell grid, snapping the representative point took `x` and `y` from 0.80 MB to 0.41 MB, and the level-0 table from 3.06 MB to 2.67 MB. Integer columns would save under 0.1% more, so the columns stay float64.
+With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers. On the synthetic 100,000-cell grid, snapping the representative point took `x` and `y` from 0.80 MB to 0.41 MB, and the level-0 table from 3.08 MB to 2.69 MB. Integer columns would save under 0.1% more, so the columns stay float64.
 
 With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to (§3.5). The `polygons` encoding has no `arcs` and stores each cell's polygon independently; it is for grids that aren't valid coverages.
+
+**Spatial index.** A level whose `cells` table has row groups (§2.5) MUST have an `index`, and other levels MUST NOT. `index` is a BLOB of zstd-compressed little-endian `float64` values with shape `(groups, 4)`: for each row group, `xmin`, `ymin`, `xmax`, `ymax` over the boxes of its cells. A group whose cells all lack geometry has four NaNs. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The reference writer uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB, against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms. The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
 
 `parent` is a BLOB of zstd-compressed `int32` values, one per cell of the level below, giving the parent's storage index in this level. A value of `-1` means the cell has no parent; level-0 cells without geometry are like this. Every cell of level 1 or above has a parent at the next level.
 
@@ -344,14 +352,14 @@ A **coverage** is a set of polygons that don't overlap and whose shared boundari
 
 **Cleaning.** Polygon layers are often *not* valid coverages: editing leaves cells slightly out of line with their neighbours, and slivers overlapping them. Making them valid is a **preprocessing** step done before the dataset is created, and its output becomes the canonical grid. The reference implementation (`clean_coverage`) runs GEOS `CoverageCleaner`, which gives overlaps and narrow gaps to the neighbour with the longest shared border, then snaps to `quantum`. In a synthetic test, the 100,000-polygon grid with 0.5% of its cells shifted by 5–50 cm and 100 slivers of under 1 m² added has 2,224 cells with mismatched edges. Cleaning leaves the boundaries of over 95% of the cells unchanged. The 100 slivers (0.04–0.92 m²) vanish; vanished cells are kept as cells with no geometry, so their ids stay valid.
 
-**Sizes.** Shared boundaries are stored once (here 2.23 million vertices against 3.95 million in independent polygons), and integer deltas compress well. On the synthetic 100,000-cell grid (6 levels) the grid file shrinks from 23.7 MB with `polygons` to 11.4 MB; level-0 arcs are 7.1 MB, about 3.2 bytes per vertex. A synthetic 2,000-cell grid shrinks from 2.85 MB to 0.92 MB. Decoding all of the larger grid's level 0 to shapely takes about 0.44 s.
+**Sizes.** Shared boundaries are stored once (here 2.23 million vertices against 3.95 million in independent polygons), and integer deltas compress well. On the synthetic 100,000-cell grid (6 levels) the grid file shrinks from 23.8 MB with `polygons` to 11.4 MB; level-0 arcs are 7.1 MB, about 3.2 bytes per vertex. A synthetic 2,000-cell grid shrinks from 2.85 MB to 0.92 MB. Decoding all of the larger grid's level 0 to shapely takes about 0.44 s.
 
 ### 3.6 Fingerprint
 
 The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string.
 
 - *Regular:* `"sha256:" + hex(SHA-256(canonical JSON of the definition without fingerprint, with "mask" also given as the hex SHA-256 of the mask BLOB payload))`.
-- *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of hex SHA-256 digests of the BLOB payloads in order: level-0 `cells` (and `arcs` for topology), then each level's `parent`, `cells` (and `arcs`).
+- *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `index`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of hex SHA-256 digests of the BLOB payloads in order: level-0 `cells` (then `arcs` for topology, then `index` if present), then each level's `parent`, `cells` (`arcs`, `index`).
 
 Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), applied after replacing non-finite floats with the strings `"NaN"`, `"Infinity"` and `"-Infinity"`: keys sorted by UTF-16 code units, no whitespace, UTF-8, strings escaping only `"`, `\` and control characters, and numbers as ECMAScript writes them (`1e-7`, `500000`, `0.25`, `1e+21`). Integers in a definition MUST be at most 2^53 in magnitude. Two grids with the same fingerprint have identical storage order and overview hierarchy.
 
@@ -571,6 +579,7 @@ A reader MUST NOT read a member through the recorded footer without checking the
 
 ### Done since the last draft
 
+- Row groups in tables (§2.5) and a spatial index of group bounding boxes for irregular grids (§3.2).
 - `decimal` with a mask for NaN and -0.0 (`"mask": true`, §5).
 - Collections and the collection index (§8.1, §8.2).
 - Metadata placement for one-request opens, and remote reading (§2.4, §6.1).
@@ -578,12 +587,14 @@ A reader MUST NOT read a member through the recorded footer without checking the
 - Slices (`SLCE`, §2.3, §4.2, §4.6): writes that fill part of a chunk no longer rewrite it; compaction merges them into chunks.
 - Paged chunk and slice indexes (§4.6): one page per entry chunk, located by a page directory per level, so a commit rewrites only the pages it changed and a read loads only the pages it needs.
 
+### Planned
+
+- A **library** (§8.3): a JSON file listing the datasets under a directory or URL prefix (files, collection indexes, grids) so a client can browse them without opening each one. Each record has an `href`, a kind, a human-readable `title` and `description` (copied from the file's manifest `attrs`, which stay authoritative), the grid (fingerprint, CRS, cell count, levels, bounding box in its CRS and in WGS84), each array (dtype, units, axes with first and last values, entry count, catalog columns, and the distinct values of small categorical columns), and the footer pointer, size and update time, so a stale record can be detected. Libraries can link to child libraries. Field names follow STAC where they overlap, so a STAC export is mechanical. Proposed name: `weft-library.json` at the prefix, so a client can find it without a listing.
+
 ### Open questions
 
-- Row blocks for very large tables, so a reader can fetch some rows of a column without decoding all of it. Today a column is one part per array, which is fine for catalogs and grids up to a few hundred thousand cells.
 - Exact (per-position) coverage per entry, if the extent hull proves too coarse.
 - An optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level.
 - A "union" axis whose values only some entries have (filled elsewhere), if dense axes prove too strict.
 - Topology for meshes with non-polygonal elements (UGRID edges and nodes as data locations).
-- A spatial index finer than per-chunk bounding boxes, for very large irregular grids.
 - Registering `decimal` and `xor` as Zarr v3 codecs so the chunk encoding is interoperable.

@@ -279,7 +279,7 @@ def _spatial_selection(g, level, cells, bbox, window):
         s = g.cells_in_bbox(bbox, level)
     else:
         s = np.arange(g.counts[level])
-    cell_ids = g.ids(level)[s] if level == 0 else s
+    cell_ids = g.column_at("id", s) if level == 0 else s
     return [s], None, cell_ids
 
 

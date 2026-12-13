@@ -2,7 +2,7 @@
  "arrays": {},
  "grid": {
   "type": "irregular",
-  "fingerprint": "sha256:b88bfbb95ce91dc634af8f1ddd23eb30541d8ae0e1994479d8de6b5ee3d1a52b",
+  "fingerprint": "sha256:6882010b64fbd539d97579545e32c72b3279c215177ddfe0fe2b806b2c3f5fec",
   "levels": [
    {
     "count": 152,
@@ -3031,6 +3031,26 @@
       ]
      }
     },
+    "group_bounds": [
+     [
+      0.0,
+      0.0,
+      2859.72,
+      5000.0
+     ],
+     [
+      1866.14,
+      870.34,
+      5000.0,
+      5000.0
+     ],
+     [
+      2175.93,
+      0.0,
+      5000.0,
+      2180.17
+     ]
+    ],
     "geometry": [
      [
       [

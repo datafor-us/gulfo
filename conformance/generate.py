@@ -118,6 +118,9 @@ def grid_json(out: Out, stem: str, reader: C.Reader, gdef: dict, g) -> dict:
         e = {"count": d["count"], "cells": table_json(reader.record(d["cells"]))}
         if lv:
             e["parent"] = np.frombuffer(unzstd(reader.record(d["parent"])), "<i4").tolist()
+        if "index" in d:
+            gb = np.frombuffer(unzstd(reader.record(d["index"])), "<f8").reshape(-1, 4)
+            e["group_bounds"] = [[None if np.isnan(v) else float(v) for v in r] for r in gb]
         if gdef["geometry_encoding"] == "topology":
             e["geometry"] = [None if gm is None else
                              [[shapely.get_coordinates(r).tolist() for r in (p.exterior, *p.interiors)]
@@ -297,12 +300,13 @@ def topology(out: Out, rng):
     geoms[5] = shapely.union(geoms[5], geoms[7]) if shapely.intersects(geoms[5], geoms[7]) else geoms[5]
     clean = clean_coverage(geoms, quantum=0.01)
     ids = rng.permutation(np.arange(100, 100 + 3 * len(clean)))[: len(clean)]
-    g = weft.IrregularGrid.from_geometries(ids, clean, "EPSG:26915", min_cells=12, geometry_encoding="topology")
+    g = weft.IrregularGrid.from_geometries(ids, clean, "EPSG:26915", min_cells=12, geometry_encoding="topology",
+                                           group_rows=64)  # row groups and a bbox index at level 0
     gp = out.file("topo.grid.weft")
     weft.write_grid(gp, g).close()
     out.case(name="topology_grid", kind="file", path="files/topo.grid.weft",
              about="grid-only file: irregular grid with arc-node topology, holes, islands, a cell without "
-                   "geometry, and overview levels",
+                   "geometry, and overview levels; cells tables in row groups of 64 with a bbox index",
              expect=out.json("topo.grid.json", file_json(out, "topo.grid", gp)))
 
     days = np.arange("2021-01-01", "2021-01-31", dtype="datetime64[D]")
@@ -333,15 +337,16 @@ def polygons(out: Out, rng):
     geoms = shapely.buffer(shapely.points(pts), 150, quad_segs=3)
     geoms[[4, 40]] = None
     ids = np.arange(90) * 3 + 7
-    g = weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915", min_cells=10, geometry_encoding="polygons")
+    g = weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915", min_cells=10, geometry_encoding="polygons",
+                                           group_rows=32)
     data = rng.integers(0, 100, (2, 90)).astype("int32")
     p = out.file("polygons.weft")
     with weft.create(p, g) as f:
         f.create_array("count", "int32", chunks=(1, 40), fill_value=-1, overview="sum").append(
             {"site": ["a", "b"]}, data[:, np.argsort(np.argsort(f.grid.index_of(ids)))])
     out.case(name="polygons", kind="file", path="files/polygons.weft",
-             about="embedded irregular grid with overlapping cells stored as WKB; int32 array without "
-                   "axes; sum overviews",
+             about="embedded irregular grid with overlapping cells stored as WKB, in row groups of 32 "
+                   "with a bbox index; int32 array without axes; sum overviews",
              expect=out.json("polygons.json", file_json(out, "polygons", p)))
 
 

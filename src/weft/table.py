@@ -170,27 +170,41 @@ def _encode_values(arr: pa.Array, tname: str, parts, data, top: bool):
         _part(v, parts, data)
 
 
-def encode(table) -> bytes:
-    """Encode a pyarrow Table or polars DataFrame as a table BLOB payload."""
+def _encode_column(arr: pa.Array, tname: str, nulls: bool, parts: list, data: list):
+    if nulls:  # every group has a validity part when the column has nulls anywhere
+        _part(np.packbits(_valid(arr), bitorder="big"), parts, data)
+    _encode_values(arr, tname, parts, data, True)
+
+
+def encode(table, group_rows: int | None = None) -> bytes:
+    """Encode a pyarrow Table or polars DataFrame as a table BLOB payload. With ``group_rows``
+    (and more rows than that), each column's parts are repeated per group of that many rows,
+    so a reader can fetch some groups of a column (SPEC §2.5)."""
     if not isinstance(table, pa.Table):
         table = table.to_arrow()
+    n = table.num_rows
+    if group_rows is not None and group_rows < 1:
+        raise ValueError("group_rows must be positive")
+    grouped = group_rows is not None and n > group_rows
+    starts = range(0, n, group_rows) if grouped else [0]
     cols, data = [], []
     for field, col in zip(table.schema, table.columns):
         arr = _normalize(col.combine_chunks() if col.num_chunks != 1 else col.chunk(0))
         tname = type_name(arr.type)
         parts = []
-        if arr.null_count and tname != "null":
-            valid = _valid(arr)
-            _part(np.packbits(valid, bitorder="big"), parts, data)
-        _encode_values(arr, tname, parts, data, True)
+        nulls = bool(arr.null_count) and tname != "null"
+        for s in starts:
+            _encode_column(arr.slice(s, group_rows) if grouped else arr, tname, nulls, parts, data)
         c = {"name": field.name, "type": tname, "parts": parts}
-        if arr.null_count and tname != "null":
+        if nulls:
             c["nulls"] = True
         if pa.types.is_timestamp(arr.type) and arr.type.tz:
             c["tz"] = arr.type.tz
         cols.append(c)
-    header = zstandard.ZstdCompressor(level=_ZLEVEL).compress(
-        json.dumps({"rows": table.num_rows, "columns": cols}, separators=(",", ":")).encode())
+    h = {"rows": n, "columns": cols}
+    if grouped:
+        h["group_rows"] = group_rows
+    header = zstandard.ZstdCompressor(level=_ZLEVEL).compress(json.dumps(h, separators=(",", ":")).encode())
     return _U32.pack(len(header)) + header + b"".join(data)
 
 
@@ -205,6 +219,13 @@ def _parse_header(b: bytes) -> tuple[dict, int]:
     return h, 4 + n
 
 
+def _group_sizes(h: dict) -> list[int]:
+    n, g = h["rows"], h.get("group_rows")
+    if g is None:
+        return [n]
+    return [min(g, n - s) for s in range(0, n, g)]
+
+
 def _column_spans(h: dict, start: int) -> dict:
     spans, pos = {}, start
     for c in h["columns"]:
@@ -214,9 +235,23 @@ def _column_spans(h: dict, start: int) -> dict:
     return spans
 
 
+def _group_spans(c: dict, start: int, n_groups: int) -> list[tuple[int, int, list]]:
+    """(offset, size, parts) of each group of column ``c`` whose bytes start at ``start``."""
+    k, rem = divmod(len(c["parts"]), n_groups)
+    if rem:
+        raise C.FormatError(f"column {c['name']!r}: {len(c['parts'])} parts in {n_groups} groups")
+    out, pos = [], start
+    for g in range(n_groups):
+        ps = c["parts"][g * k : (g + 1) * k]
+        size = sum(p[0] for p in ps)
+        out.append((pos, size, ps))
+        pos += size
+    return out
+
+
 class _Parts:
-    def __init__(self, c: dict, buf: bytes):
-        self.parts, self.buf, self.i, self.pos = c["parts"], buf, 0, 0
+    def __init__(self, parts: list, buf: bytes):
+        self.parts, self.buf, self.i, self.pos = parts, buf, 0, 0
 
     def take(self, dtype, count) -> np.ndarray:
         length, pipeline = self.parts[self.i]
@@ -251,48 +286,90 @@ def _decode_values(p: _Parts, tname: str, n: int, validity, tz=None) -> pa.Array
     return pa.Array.from_buffers(t, n, [validity, pa.py_buffer(np.ascontiguousarray(v))])
 
 
-def _decode_column(c: dict, buf: bytes, n: int) -> pa.Array:
-    p = _Parts(c, buf)
+def _decode_group(c: dict, parts: list, buf: bytes, n: int) -> pa.Array:
+    p = _Parts(parts, buf)
     validity = None
     if c.get("nulls"):
         valid = np.unpackbits(p.take(np.uint8, (n + 7) // 8), count=n, bitorder="big").astype(bool)
         validity = pa.py_buffer(np.packbits(valid, bitorder="little"))  # Arrow bitmaps are LSB first
-    return _decode_values(p, c["type"], n, validity, c.get("tz"))
+    out = _decode_values(p, c["type"], n, validity, c.get("tz"))
+    if p.i != len(parts):
+        raise C.FormatError(f"column {c['name']!r}: {len(parts)} parts, {p.i} used")
+    return out
+
+
+def _decode_groups(c: dict, groups: list, bufs: list) -> pa.Array:
+    """Decode the given groups ``(rows, parts)`` of column ``c`` from their bytes."""
+    arrays = [_decode_group(c, parts, b, n) for (n, parts), b in zip(groups, bufs)]
+    return arrays[0] if len(arrays) == 1 else pa.concat_arrays(arrays)
+
+
+class Header:
+    """A table's parsed header, with the byte span of every group of every column relative to
+    the start of the payload."""
+
+    def __init__(self, h: dict, start: int):
+        self.rows, self.group_rows = h["rows"], h.get("group_rows")
+        self.sizes = _group_sizes(h)
+        self.columns = {c["name"]: c for c in h["columns"]}
+        self.names = [c["name"] for c in h["columns"]]
+        spans = _column_spans(h, start)
+        self.groups = {c["name"]: _group_spans(c, spans[c["name"]][0], len(self.sizes)) for c in h["columns"]}
+
+    @property
+    def n_groups(self) -> int:
+        return len(self.sizes)
+
+    def group_of(self, rows) -> np.ndarray:
+        return np.asarray(rows, np.int64) // (self.group_rows or max(self.rows, 1))
+
+    def decode(self, name: str, groups, bufs) -> pa.Array:
+        c = self.columns[name]
+        return _decode_groups(c, [(self.sizes[g], self.groups[name][g][2]) for g in groups], bufs)
 
 
 def decode(b: bytes, columns=None) -> pa.Table:
     """Decode a table BLOB payload (all columns, or the named ones in that order)."""
-    h, start = _parse_header(b)
-    spans = _column_spans(h, start)
-    by_name = {c["name"]: c for c in h["columns"]}
-    names = [c["name"] for c in h["columns"]] if columns is None else list(columns)
-    arrays = []
-    for name in names:
-        off, size = spans[name]
-        arrays.append(_decode_column(by_name[name], b[off : off + size], h["rows"]))
+    h = Header(*_parse_header(b))
+    names = h.names if columns is None else list(columns)
+    gs = range(h.n_groups)
+    arrays = [h.decode(name, gs, [b[o : o + n] for o, n, _ in h.groups[name]]) for name in names]
     return pa.Table.from_arrays(arrays, names=names)
 
 
-def read(reader: C.Reader, ref: dict, columns=None, *, probe=1 << 16) -> pa.Table:
-    """Read a table BLOB through ``reader``. With ``columns``, only the header and those
-    columns' byte ranges are read (the record CRC is then not checked)."""
-    if columns is None:
-        return decode(reader.record(ref))
+def read_header(reader: C.Reader, ref: dict, *, probe=1 << 16) -> Header:
+    """Parse a table BLOB's header with one or two range reads. Spans are relative to the
+    payload start, ``ref["offset"] + RECORD_HEADER.size``."""
     start = ref["offset"] + C.RECORD_HEADER.size
     size = ref["length"] - C.RECORD_HEADER.size
     head = reader.read_at(start, min(size, probe))
     (n,) = _U32.unpack_from(head, 0)
     if 4 + n > len(head):
         head = reader.read_at(start, 4 + n)
-    h, hstart = _parse_header(head)
-    spans = _column_spans(h, hstart)
-    by_name = {c["name"]: c for c in h["columns"]}
-    missing = [c for c in columns if c not in by_name]
+    return Header(*_parse_header(head))
+
+
+def read(reader: C.Reader, ref: dict, columns=None, *, groups=None, header: Header | None = None,
+         probe=1 << 16) -> pa.Table:
+    """Read a table BLOB through ``reader``. With ``columns`` or ``groups`` (indexes of row
+    groups, in order), only the header and those byte ranges are read (the record CRC is then
+    not checked); the result holds the rows of those groups."""
+    if columns is None and groups is None:
+        return decode(reader.record(ref))
+    h = header or read_header(reader, ref, probe=probe)
+    names = h.names if columns is None else list(columns)
+    missing = [c for c in names if c not in h.columns]
     if missing:
         raise KeyError(f"no columns {missing} in table")
-    bufs = reader.read_many([(start + spans[c][0], spans[c][1]) for c in columns])
-    arrays = [_decode_column(by_name[c], buf, h["rows"]) for c, buf in zip(columns, bufs)]
-    return pa.Table.from_arrays(arrays, names=list(columns))
+    gs = list(range(h.n_groups)) if groups is None else [int(g) for g in groups]
+    start = ref["offset"] + C.RECORD_HEADER.size
+    ranges = [(start + h.groups[c][g][0], h.groups[c][g][1]) for c in names for g in gs]
+    bufs = reader.read_many(ranges)
+    arrays = []
+    for i, c in enumerate(names):
+        arrays.append(h.decode(c, gs, bufs[i * len(gs) : (i + 1) * len(gs)]) if gs else
+                      pa.array([], arrow_type(h.columns[c]["type"], h.columns[c].get("tz"))))
+    return pa.Table.from_arrays(arrays, names=names)
 
 
 def columns_of(b: bytes) -> list[tuple[str, str]]:

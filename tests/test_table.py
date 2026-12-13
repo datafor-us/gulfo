@@ -104,3 +104,39 @@ def test_null_slots_with_hidden_values():
     r = T.decode(T.encode(t))
     assert r.to_pylist() == t.to_pylist()
     assert r["l"].chunk(0).offsets.to_pylist() == [0, 2, 2, 3]
+
+
+@pytest.mark.parametrize("group_rows", [1, 2, 3, 4, 10])
+def test_row_groups_round_trip(group_rows):
+    t = _sample()
+    payload = T.encode(t, group_rows)
+    h = T.Header(*T._parse_header(payload))
+    assert h.n_groups == (-(-4 // group_rows) if group_rows < 4 else 1)
+    assert ("group_rows" in T._parse_header(payload)[0]) == (h.n_groups > 1)
+    got = T.decode(payload)
+    for name in t.column_names:  # nulls in only some groups still give every group a validity part
+        _same(got.column(name), t.column(name))
+
+
+def test_row_group_partial_read(tmp_path):
+    n = 10_000
+    rng = np.random.default_rng(1)
+    t = pa.table({"id": np.arange(n), "v": rng.random(n).round(3),
+                  "s": [None if i % 777 == 0 else f"c{i}" for i in range(n)],
+                  "l": [[i] * (i % 3) for i in range(n)]})
+    payload = T.encode(t, 1000)
+    path = str(tmp_path / "t.bin")
+    w = C.Writer(path)
+    ref = w.write_record(b"BLOB", payload)
+    w.close()
+    r = C.open_reader(path)
+    calls = []
+    orig = r.read_many
+    r.read_many = lambda ranges: (calls.append(list(ranges)), orig(ranges))[1]
+    got = T.read(r, ref, ["v", "s", "l"], groups=[2, 7])
+    want = pa.concat_tables([t.slice(2000, 1000), t.slice(7000, 1000)]).select(["v", "s", "l"])
+    assert got.equals(want)
+    assert len(calls[0]) == 6  # one range per column and group
+    assert T.read(r, ref, groups=[9]).equals(t.slice(9000))
+    assert T.read(r, ref, ["id"], groups=[]).num_rows == 0
+    assert T.read(r, ref).equals(t)
