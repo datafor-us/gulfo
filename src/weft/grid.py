@@ -75,7 +75,9 @@ def _valid(values, fill, mask=None):
 
 def _finish(out, has, fill, dtype, decimals=None):
     if decimals is not None and np.dtype(dtype).kind == "f":
-        out = np.round(out, decimals)  # rint(v * 10^d) / 10^d in float64, half to even (SPEC §1.6)
+        # rint(v * 10^d) / 10^d in float64, half to even; + 0.0 turns -0.0 (a small negative mean)
+        # into +0.0, which `decimal` can store (SPEC §1.6)
+        out = np.round(out, decimals) + 0.0
     out = np.where(has, out, fill if fill is not None else 0)
     if np.dtype(dtype).kind in "iu":
         out = np.rint(out) if np.dtype(dtype).kind != "b" else out

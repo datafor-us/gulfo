@@ -82,7 +82,7 @@ An array MAY store overview levels `1..L` (up to the grid's number of levels). O
 
 A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer, ties to even.
 
-Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data; the reference writer uses the `decimal` exponent (§5) it detects in the first data written. Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 8.6 MB, because `decimal` then applies to them as it does to level 0.
+Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. A result of -0 is stored as +0, since `decimal` (§5) refuses -0.0. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data; the reference writer uses the `decimal` exponent (§5) it detects in the first data written. Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 6.9 MB, because `decimal` then applies to them as it does to level 0.
 
 ---
 
@@ -367,7 +367,7 @@ Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), appl
 
 **Chunk depth.** Deeper chunks (more entries or time steps per chunk) compress somewhat better and need fewer records per time-series read. They cost more in other ways:
 
-- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk made the final file about 5% larger, not smaller, and the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
+- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 1% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
 - *Long time chunks.* Writes that fill part of a chunk are stored as slices until compaction (§4.2), so the time chunk can be much longer than a typical delivery. Until then, reading the chunk costs one more record per slice, and the file is larger, because slices use a fast pipeline. Compaction decodes and re-encodes each chunk with slices, so its cost grows with the chunk size.
 
 Compact a file (with merging) before publishing it.

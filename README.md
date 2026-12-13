@@ -66,14 +66,14 @@ Compaction rewrites the tail from the first chunk that changed, so its cost depe
 
 | Entry chunk | Rewritten per compaction (runs 1-4) | Final size |
 |---|---|---|
-| 1 run | 7.4, 7.2, 7.3, 7.1 MB | 29.0 MB |
-| 4 runs | 9.8, 15.3, 25.3, 30.4 MB (the whole file) | 30.4 MB |
+| 1 run | 6.8, 6.8, 6.8, 6.8 MB | 27.3 MB |
+| 4 runs | 9.1, 13.9, 22.6, 27.0 MB (the whole file) | 27.0 MB |
 
-So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs didn't even make the file smaller here: it ended about 5% larger.
+So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs saved only about 1% here.
 
 Most of compaction's time goes into encoding the merged chunks. By default each chunk ranks the array's codec pipelines and keeps the smallest result. When you know which pipeline suits your data, declaring just that one makes compaction faster for a small cost in size. On the same synthetic integer raster (0.22 GB compacted), `pipelines=[[{"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}]]` compacted in 6 s instead of 10 s, and the file was 0.04% larger. For integer arrays with a time axis, `codec_selection="first"` gives the same result with the default list, which puts that pipeline first. When a merged chunk follows one already compacted along the time axis (as with `merge_full`), it reuses that chunk's pipeline instead of ranking, falling back to ranking if the result is more than 25% larger per value. On that raster, every chunk picks the same pipeline as the time block before it, so this cut the mid-run compactions from 3-4 s to 2-3 s and the final one from 3 s to 2 s, with no change in size.
 
-Compact before publishing a file. Until then, each partly written chunk is a set of slices, and reading a chunk costs one record per slice. Compaction may not shrink the file much: slices use the array's first pipeline, and for these float series that is already the one that wins, so with an entry chunk of 1 run the file was 29.3 MB just before the last compaction and 29.0 MB after it.
+Compact before publishing a file. Until then, each partly written chunk is a set of slices, and reading a chunk costs one record per slice. Compaction may not shrink the file much: slices use the array's first pipeline, and for these float series that is already the one that wins, so with an entry chunk of 1 run the file was 27.3 MB both just before the last compaction and after it.
 
 ### Memory
 

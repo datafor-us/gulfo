@@ -1034,6 +1034,7 @@ def test_overview_decimals(tmp_path):
     d = np.round(RNG.random((1, 8, 8)) * 10, 2).astype("float32")
     d[0, 0, :2] = -9.5  # one parent whose children are all fill: it stays -9.5, unrounded
     d[0, 1, :2] = -9.5
+    d[0, 2:4, 2:4] = [[-0.01, 0], [0, 0]]  # mean -0.0025 rounds to -0.0, stored as +0.0
     blocks = d.astype(np.float64).reshape(1, 4, 2, 4, 2)
     mean, total = blocks.mean(axis=(2, 4)), blocks.sum(axis=(2, 4))
     valid = d != -9.5
@@ -1060,6 +1061,7 @@ def test_overview_decimals(tmp_path):
         assert_rounded_mean(f["sum"].read(level=1).data, total, 2)
         assert np.array_equal(f["exact"].read(level=1).data, mean.astype("float32"))
         assert f["auto"].read(level=1).data[0, 0, 0] == -9.5
+        assert not np.signbit(f["auto"].read(level=1).data[0, 1, 1])  # so `decimal` can store the chunk
     # the choice survives a reopen before any data is written; "auto" still detects then
     q = tmp_path / "later.weft"
     with weft.create(q, g) as f:
