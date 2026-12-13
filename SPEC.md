@@ -400,7 +400,7 @@ A tail rewrite modifies bytes that readers may be using, so it requires exclusiv
 
 Rewritten tails keep stream order: a moved `GRID` follows its BLOBs, each array that had a `SCHM` in the tail gets one `SCHM` with its current definition (after its axis BLOBs) in place of the first, `CATL` records keep their order, and chunks follow level by level and, within a level, entry chunk by entry chunk: chunks in chunk-index order, then merged chunks. The remaining slices come after the chunks of every level, in the same order. Since they are what is still changing, the next compaction's tail can then start after the chunks.
 
-Writers MAY compact automatically when a session leaves the file larger than a threshold times its live size; the reference writer supports this as an option (`compact_threshold`) but does not do it by default.
+Writers MAY compact automatically at the end of a session, merging full chunks only: when the session fills a chunk (its slices now cover it), or when the file is larger than a threshold times its live size. Slices count as live, so with appends the size threshold rarely triggers. The reference writer supports both as options (`merge_full`, `compact_threshold`) but does neither by default.
 
 ### 4.4 Fill and mask
 

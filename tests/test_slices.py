@@ -206,6 +206,61 @@ def test_compact_merging_full_chunks_only(tmp_path):
     assert same(levels(p), ref)
 
 
+def test_merge_full_compacts_on_close_when_a_chunk_fills(tmp_path):
+    d = data("int32")
+    ref = levels(reference(tmp_path, d, "int32"))
+    p = tmp_path / "a.weft"
+    new_file(p, "int32")
+    blocks = []
+    for y in range(len(YEARS)):
+        with weft.open(p, "a", merge_full=True) as f:
+            f["v"].write(d[:, y : y + 1], entry=0, year=y)
+        with weft.open(p) as f:
+            blocks.append({c[1] for c in f["v"].slices(0)})
+            assert f.space()["dead"] < 0.05 * f.space()["size"] or y % 4 != 3
+    # year blocks of 4: each merged by the session that wrote its last year
+    assert blocks == [{0}, {0}, {0}, set(), {1}, {1}, {1}, set(), {2}, {2}]
+    assert same(levels(p), ref)
+
+
+@pytest.mark.parametrize("slack", [None, 0.0])
+def test_merges_reuse_the_previous_time_blocks_pipeline(tmp_path, monkeypatch, slack):
+    """A chunk merged after the one before it along time takes that chunk's pipeline without
+    ranking, unless the result is much larger per value (here forced with HINT_SLACK=0)."""
+    from weft import codecs, container as C, file as F
+
+    d = data("int32")
+    ref = levels(reference(tmp_path, d, "int32"))
+    p = tmp_path / "a.weft"
+    new_file(p, "int32")
+    for y in range(8):
+        with weft.open(p, "a") as f:
+            f["v"].write(d[:, y : y + 1], entry=0, year=y)
+        if y == 3:
+            weft.compact(p, merge="full")
+    if slack is not None:
+        monkeypatch.setattr(F, "HINT_SLACK", slack)
+    calls = []
+    real = codecs.encode_best
+    monkeypatch.setattr(codecs, "encode_best", lambda *a, **k: calls.append(1) or real(*a, **k))
+    weft.compact(p, merge="full")  # merges year block 1 after block 0
+    monkeypatch.undo()
+    with weft.open(p) as f:
+        a = f["v"]
+        n = 0
+        for lv in range(a.levels + 1):
+            ix = a.index(lv)
+            for k in np.argwhere(ix[:, 1, ..., 1] > 0):
+                pid = [C.parse_chunk_payload(f._read_record(*map(int, ix[k[0], b, *k[1:]])))[3] for b in (0, 1)]
+                n += 1
+                if slack is None:
+                    assert pid[1] == pid[0]
+    assert len(calls) == (0 if slack is None else n) and n > 0
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read(year=slice(0, 8)).data, ref[0][:, :8])
+        assert np.array_equal(f["v"].read(year=slice(0, 8), level=1).data, ref[1][:, :8])
+
+
 def test_threaded_encoding_matches_serial(tmp_path):
     """Records are written in the same order whatever the number of encoding threads."""
     d = data("int32")

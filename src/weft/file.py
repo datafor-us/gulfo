@@ -479,6 +479,7 @@ class Array:
         self._schema_written = bool(meta.get("_schema_written", False))
         # chunk key (entry and axis chunk coords) -> hull [[lo, hi), ...] of positions written this session
         self._dirty: dict[tuple, list] = {}
+        self._sliced: set[tuple] = set()  # (level, chunk coords) given slices this session
         self.axes: list[_AxisState] = []
         for a in meta.get("axes", []):
             vals = a["array"] if "array" in a else \
@@ -922,6 +923,17 @@ class Array:
                 continue  # nothing stored there yet, and nothing to store
             r = w.write_record(b"SLCE", C.slice_payload(self.id, level, coords, box, shape, *enc))
             p.add_slice(coords, box, shape, r["offset"], r["length"])
+            self._sliced.add((level, coords))
+
+    def _filled(self) -> bool:
+        """Whether a chunk given slices this session is now full (``_merge_keys``)."""
+        nd = len(self.chunks)
+        for level, coords in sorted(self._sliced):
+            lv = self._level(level)
+            rows = lv.view([coords[0]])[coords[0]].get(coords, lv.shape())
+            if len(rows) and _covers(rows[:, nd : 2 * nd], rows[:, 2 * nd : 3 * nd], self._chunk_shape(coords, level)):
+                return True
+        return False
 
     def build_overviews(self):
         """Recompute overview levels for the positions written in each (entry, *axes) chunk:
@@ -1029,6 +1041,7 @@ class File:
         self._writer: C.Writer | None = None
         self._grid_reader = None
         self.compact_threshold = None
+        self.merge_full = False
         self.workers = DEFAULT_WORKERS  # threads that encode chunks and slices (1: none)
         self._manifest = self._footer = None
 
@@ -1136,9 +1149,11 @@ class File:
         if self._writer is not None:
             self.flush()
             sp = self.space() if self.compact_threshold else None
+            go = bool(sp and sp["size"] > self.compact_threshold * sp["live"])
+            go = go or (self.merge_full and any(a._filled() for a in self.arrays.values()))
             self._writer.close()
             self._writer = None
-            if sp and sp["size"] > self.compact_threshold * sp["live"]:
+            if go:
                 if self._reader is not None:
                     self._reader.close()
                     self._reader = None
@@ -1238,11 +1253,15 @@ def _map_refs(obj, fn):
     return obj
 
 
-def open_file(path, mode="r", *, compact_threshold=None, reader_options=None, workers=None) -> File:
+def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reader_options=None,
+              workers=None) -> File:
     """Open a path or an http(s) URL (read-only) for reading ("r") or appending ("a").
-    ``reader_options`` go to the HTTP reader (tail, gap, workers). With ``compact_threshold`` set, an append
-    session compacts the file on close when its size exceeds that multiple of the live bytes;
-    by default compaction is explicit (``weft.compact``), e.g. once a run is complete.
+    ``reader_options`` go to the HTTP reader (tail, gap, workers). By default compaction is
+    explicit (``weft.compact``), e.g. once a run is complete. An append session can instead
+    compact the file in place on close, merging full chunks only (``merge="full"``): with
+    ``merge_full``, when a chunk it wrote slices into is now full (for a run written one year
+    per session, when a chunk has all its years); with ``compact_threshold``, when the file
+    exceeds that multiple of its live bytes (slices count as live).
     ``workers`` is the number of threads that encode chunks (default ``DEFAULT_WORKERS``)."""
     remote = C.is_url(path)
     if remote and mode != "r":
@@ -1267,6 +1286,7 @@ def open_file(path, mode="r", *, compact_threshold=None, reader_options=None, wo
             _ = a.catalog  # index pages load on demand, through the writer
         f._writer = C.Writer(path, "a")
         f.compact_threshold = compact_threshold
+        f.merge_full = merge_full
     elif mode != "r":
         raise ValueError(mode)
     return f
@@ -1356,6 +1376,32 @@ def _plan(s: File, merge) -> dict:
             "merge_keys": merge_keys, "pending": any(len(k) for k in merge_keys.values())}
 
 
+HINT_SLACK = 1.25  # a hinted pipeline is kept unless its bytes per value exceed the hint's by this factor
+
+
+def _hint(s: File, a: "Array", level, p: _Page, coords, merged, shape):
+    """For a chunk merged with "ranked" selection: (pipeline index, bytes per value) of the
+    chunk before it along the array's time-like axis (``_delta_axis``), if that one is stored
+    and not being merged too. Neighbours along time are encoded best by the same pipeline
+    almost always, so the merge can skip ranking. Only chunks from before this compaction
+    are used, so the output doesn't depend on the order of the workers."""
+    j = a._delta_axis()
+    if j is None or coords[j] == 0:
+        return None
+    prev = list(coords[1:])
+    prev[j - 1] -= 1
+    if int(np.ravel_multi_index(prev, shape)) in merged:
+        return None
+    off, ln = (int(x) for x in p.c[tuple(prev)])
+    if not ln:
+        return None
+    i = s._reader.read_at(off + C.RECORD_HEADER.size + C.CHUNK_KEY.size + 4 * len(coords), 1)[0]
+    if i >= len(a.pipelines):
+        return None
+    n = math.prod(a._chunk_shape((coords[0], *prev), level))
+    return i, ln / n
+
+
 def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
     """Write every live record at or after ``cut`` to ``w`` and commit a new manifest. Records
     before ``cut`` stay where they are. Stream order is kept: GRID after its BLOBs, a current
@@ -1412,19 +1458,29 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
                     r = copy(off, by_off[off])
                     flat[i] = (r["offset"], r["length"])
                 if len(merged):
-                    def reads(e=e, p=p, c=c, merged=merged, shape=lvi.shape()):  # this thread, file order per chunk
+                    def reads(e=e, p=p, c=c, merged=merged, shape=lvi.shape(), lv=lv, a=a):  # this thread, file order per chunk
+                        now = set(merged.tolist())
                         for k in merged.tolist():
                             loc = np.unravel_index(k, shape)
                             coords = (e, *map(int, loc))
                             off, ln = c[loc]
                             yield (coords, s._read_record(int(off), int(ln)) if ln else None,
-                                   [s._read_record(o, n) for o, n in p.get(coords, shape)[:, -2:].tolist()])
+                                   [s._read_record(o, n) for o, n in p.get(coords, shape)[:, -2:].tolist()],
+                                   _hint(s, a, lv, p, coords, now, shape))
 
                     def merge(item, a=a, lv=lv):
-                        coords, base, parts = item
+                        coords, base, parts, hint = item
                         block = a._assemble(coords, lv, base, parts)
                         if a._is_all_fill(block):
                             return coords, None
+                        if hint is not None and a.codec_selection == "ranked":
+                            i, per_value = hint
+                            try:
+                                b = codecs.encode(block, a.pipelines[i])
+                                if len(b) <= HINT_SLACK * per_value * block.size:
+                                    return coords, (i, b)
+                            except codecs.NotApplicable:
+                                pass
                         return coords, codecs.encode_best(block, a.pipelines, a.codec_selection)
 
                     for coords, enc in _pmap(merge, reads(), s.workers):
