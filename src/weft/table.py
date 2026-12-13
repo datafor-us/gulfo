@@ -124,7 +124,7 @@ def _candidates(a: np.ndarray):
     else:
         e = codecs.detect_decimal_exponent(a)
         if e is not None:
-            out.append([{"name": "decimal", "exponent": e, "nan": "mask"}, {"name": "pcodec", "level": 8}])
+            out.append([{"name": "decimal", "exponent": e, "mask": True}, {"name": "pcodec", "level": 8}])
         out.append([{"name": "pcodec", "level": 8}])
     out.append([{"name": "bytes"}, {"name": "shuffle", "element_size": a.dtype.itemsize}, {"name": "zstd", "level": _ZLEVEL}])
     out.append([{"name": "bytes"}, {"name": "zstd", "level": _ZLEVEL}])

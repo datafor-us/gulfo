@@ -51,7 +51,7 @@ def test_decode_box_matches_full_decode():
         (ints, [{"name": "bytes"}, {"name": "zstd", "level": 1}]),
         (floats, [{"name": "xor", "axis": 1}, {"name": "bytes"}, {"name": "zstd", "level": 1}]),
         (floats, [{"name": "decimal", "exponent": 2}, {"name": "delta", "axis": 1}, {"name": "pcodec"}]),
-        (nan, [{"name": "decimal", "exponent": 2, "nan": "mask"}, {"name": "delta", "axis": 1},
+        (nan, [{"name": "decimal", "exponent": 2, "mask": True}, {"name": "delta", "axis": 1},
                {"name": "pcodec"}]),  # side data: decoded in full, then cut
     ]
     for a, p in cases:
@@ -116,7 +116,7 @@ def test_decimal_refuses_inexact():
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_decimal_nan_mask(dtype):
-    pipe = [{"name": "decimal", "exponent": 2, "nan": "mask"}, {"name": "delta", "axis": 1},
+    pipe = [{"name": "decimal", "exponent": 2, "mask": True}, {"name": "delta", "axis": 1},
             {"name": "pcodec", "level": 8}]
     a = np.round(RNG.random((2, 40, 30)) * 100, 2).astype(dtype)
     a[0, 5:9] = np.nan
@@ -130,7 +130,7 @@ def test_decimal_nan_mask(dtype):
     b2 = codecs.encode(clean, pipe)
     assert struct.unpack_from("<I", b2)[0] == 0
     assert codecs.decode(b2, pipe, a.dtype, a.shape).tobytes() == clean.tobytes()
-    # without nan=mask, NaN is still refused
+    # without the mask, NaN is still refused
     with pytest.raises(codecs.NotApplicable):
         codecs.encode(a, [{"name": "decimal", "exponent": 2}, {"name": "pcodec", "level": 8}])
     # -0.0 goes under the mask too, stored as 1 where NaN is stored as 0
@@ -158,7 +158,7 @@ def test_decimal_nan_mask(dtype):
         i, b = codecs.encode_best(x, pipes)
         assert codecs.decode(b, pipes[i], x.dtype, x.shape).tobytes() == x.tobytes()
     assert codecs.default_pipelines(a.dtype, axis=1, sample=a.ravel())[0][0] == \
-        {"name": "decimal", "exponent": 2, "nan": "mask"}
+        {"name": "decimal", "exponent": 2, "mask": True}
 
 
 def test_decimal_refuses_negative_zero():
@@ -985,7 +985,7 @@ def test_pipelines_chosen_from_first_data_after_catalog(tmp_path):
         f.flush()  # a commit before any data lists the provisional pipelines
         assert a.pipelines[0][0]["name"] != "decimal"
         a.write(d)
-        assert a.pipelines[0][0] == {"name": "decimal", "exponent": 2, "nan": "mask"}
+        assert a.pipelines[0][0] == {"name": "decimal", "exponent": 2, "mask": True}
         a.write(d[:1], entry=0)  # data already written: pipelines stay as they are
     with open(p, "rb") as fh:
         schemas = [ev.meta["pipelines"] for ev in iter_stream(fh, decode=False) if isinstance(ev, SchemaEvent)]
@@ -1009,7 +1009,7 @@ def test_pipelines_chosen_from_first_data_after_reopen(tmp_path):
         with weft.open(path, "a") as f:
             f["v"].write(d)
     with weft.open(p) as f:
-        assert f["v"].pipelines[0][0] == {"name": "decimal", "exponent": 3, "nan": "mask"}
+        assert f["v"].pipelines[0][0] == {"name": "decimal", "exponent": 3, "mask": True}
         assert np.array_equal(f["v"].read().data, np.where(mask, d, np.nan), equal_nan=True)
     with weft.open(q) as f:  # pipelines given by the caller are kept
         assert f["v"].pipelines == explicit
@@ -1054,7 +1054,7 @@ def test_writer_avoids_negative_zero(tmp_path):
         f.create_array("v", "float32", chunks=(1, 8, 8), overview="mean").append({"k": [1, 2]}, d)
     with weft.open(p) as f:
         a = f["v"]
-        assert a.pipelines[0][0] == {"name": "decimal", "exponent": 2, "nan": "mask"}
+        assert a.pipelines[0][0] == {"name": "decimal", "exponent": 2, "mask": True}
         assert a.overview["decimals"] == 2
         assert np.array_equal(a.read().data.view(np.uint32), d.view(np.uint32))  # -0.0 kept
 

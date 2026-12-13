@@ -29,7 +29,7 @@ _CANONICAL_NAN = {4: np.uint32(0x7FC00000), 8: np.uint64(0x7FF8000000000000)}
 
 
 def _special_mask(a, step):
-    """For ``"nan": "mask"``: positions of the values ``decimal`` can't store as ``int / 10^e``
+    """For ``"mask": True``: positions of the values ``decimal`` can't store as ``int / 10^e``
     (NaN and -0.0), and which of them are -0.0; ``(None, None)`` when there are none. Refuses
     any NaN that isn't the canonical quiet NaN, since the decoder restores that bit pattern only.
     Without the mask, NaN and -0.0 make the chunk fall through to another pipeline."""
@@ -38,7 +38,7 @@ def _special_mask(a, step):
     mask = nan | negz
     if not mask.any():
         return None, None
-    if step.get("nan") != "mask":
+    if not step.get("mask"):
         raise NotApplicable("NaN or -0.0")
     if nan.any() and (a.dtype.itemsize not in _CANONICAL_NAN or
                       (_uint_view(np.ascontiguousarray(a))[nan] != _CANONICAL_NAN[a.dtype.itemsize]).any()):
@@ -63,7 +63,7 @@ def _decimal_enc(a, step):
     back = (ints.astype(np.float64) / scale).astype(a.dtype)
     if not np.array_equal(_uint_view(back), _uint_view(np.ascontiguousarray(a))):
         raise NotApplicable("not exactly representable")
-    if step.get("nan") == "mask":
+    if step.get("mask"):
         if mask is None:
             return ints, b""
         ints[negz] = 1  # under the mask: 0 stands for NaN, 1 for -0.0 (SPEC §5)
@@ -84,7 +84,7 @@ def _decimal_dec(a, step, dtype, side=None):
     return out
 
 
-SIDE_DATA = {"decimal": lambda step: step.get("nan") == "mask"}  # steps that carry side data
+SIDE_DATA = {"decimal": lambda step: bool(step.get("mask"))}  # steps that carry side data
 
 
 def _accumulate(ufunc, a, ax):
@@ -229,8 +229,8 @@ def validate(pipeline):
         if s["name"] == "decimal":
             if not isinstance(s.get("exponent"), int):
                 raise ValueError("decimal needs an integer exponent")
-            if s.get("nan") not in (None, "mask"):
-                raise ValueError("decimal nan must be absent or 'mask'")
+            if not isinstance(s.get("mask", False), bool):
+                raise ValueError("decimal mask must be true or false")
     for s in comps:
         if s["name"] not in COMPRESSORS:
             raise ValueError(f"unknown or misplaced compressor {s['name']!r}")
@@ -399,7 +399,7 @@ def encode_best(a: np.ndarray, pipelines, mode="ranked") -> tuple[int, bytes]:
 
 def detect_decimal_exponent(sample: np.ndarray, max_exponent=6):
     """Smallest e such that every finite value round-trips through round(v*10^e). -0.0 is
-    ignored: the exponent concerns the other values, and ``"nan": "mask"`` stores -0.0."""
+    ignored: the exponent concerns the other values, and ``"mask": True`` stores -0.0."""
     if sample.dtype.kind != "f":
         return None
     v = sample[np.isfinite(sample) & ~((sample == 0) & np.signbit(sample))]
@@ -423,7 +423,7 @@ def default_pipelines(dtype, axis: int | None, sample: np.ndarray | None = None)
     if dtype.kind == "f":
         e = detect_decimal_exponent(sample) if sample is not None else None
         if e is not None:
-            p = [{"name": "decimal", "exponent": e, "nan": "mask"}]
+            p = [{"name": "decimal", "exponent": e, "mask": True}]
             if axis is not None:
                 p.append({"name": "delta", "axis": axis})
             out.append(p + [{"name": "pcodec", "level": 8}])

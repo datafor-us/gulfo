@@ -152,7 +152,7 @@
    "journal": "files/journal_truncated.weft.weft-journal",
    "about": "an in-place compaction that crashed after truncating the file, before copying the journal's tail back. A reader must replay the journal (work on a copy): afterwards the journal is gone and the file has the given SHA-256",
    "journal_valid": true,
-   "sha256_after": "c65d701e6e4abecd8a703b43a7b623a3e97780c1e52929e1729817a05c86e965",
+   "sha256_after": "7e1dac0c029e64bfb5814f2766a91f905046f0e931583725f539afe831e3c4fa",
    "data": "expected/journal.v.L0.npy"
   },
   {
@@ -162,7 +162,7 @@
    "journal": "files/journal_corrupt.weft.weft-journal",
    "about": "a journal whose CRC doesn't check, so the compaction never modified the file. A reader must delete the journal (work on a copy) and read the file as it is",
    "journal_valid": false,
-   "sha256_after": "c7721518e04c2bb03cb602ac394e3c32719b7941ae32e5939a2969583480dd4a",
+   "sha256_after": "43b1370b076c1340f541afd518770ca6385426685ec2ac7b43e1e868d4ecd99d",
    "data": "expected/journal.v.L0.npy"
   },
   {
