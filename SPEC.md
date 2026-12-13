@@ -298,8 +298,10 @@ Because column sizes are in the header, a reader can fetch a subset of columns w
 | `faces` | list<list<list<int32>>> | `topology` only: polygons → rings → signed arc references (§3.5); null for cells with no geometry |
 | `geometry` | binary (WKB) | `polygons` only (ISO WKB, no SRID; the CRS is the grid's); null for cells with no geometry |
 | `area` | float64 | used for area-weighted aggregation |
-| `x`, `y` | float64 | representative point (inside the polygon) |
+| `x`, `y` | float64 | representative point (inside the polygon); with `topology`, writers SHOULD put it on the quantum grid where that keeps it inside |
 | `xmin`, `ymin`, `xmax`, `ymax` | float64 | bounding box, used for spatial queries |
+
+With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers. On a 112,318-cell coverage, snapping the representative point took `x` and `y` from 1.17 MB to 0.67 MB, and the level-0 table from 4.07 MB to 3.57 MB. Integer columns would save under 1% more, so the columns stay float64.
 
 With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to (§3.5). The `polygons` encoding has no `arcs` and stores each cell's polygon independently; it is for grids that aren't valid coverages.
 
@@ -580,6 +582,5 @@ A reader MUST NOT read a member through the recorded footer without checking the
 - An optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level.
 - A "union" axis whose values only some entries have (filled elsewhere), if dense axes prove too strict.
 - Topology for meshes with non-polygonal elements (UGRID edges and nodes as data locations).
-- Integer bounding-box columns for topology cells: they lie on the quantum grid. The float `area`, `x`, `y` and bbox columns are 3.2 MB of the 126,174-cell grid's 3.97 MB level-0 `cells` table; `faces` is 0.57 MB.
 - A spatial index finer than per-chunk bounding boxes, for very large irregular grids.
 - Registering `decimal` and `xor` as Zarr v3 codecs so the chunk encoding is interoperable.

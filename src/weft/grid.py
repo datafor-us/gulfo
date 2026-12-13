@@ -298,6 +298,25 @@ class RegularGrid:
 # --------------------------------------------------------------------------------------
 
 
+def _rep_points(geoms, quantum=None) -> np.ndarray:
+    """Representative points (inside each polygon; NaN for cells without geometry). With a
+    ``quantum`` each point is snapped to it where the snapped point is still inside, which
+    makes the x and y columns compress like the bounds (about half the size)."""
+    pts = np.full((len(geoms), 2), np.nan)
+    ok = ~shapely.is_missing(geoms) & ~shapely.is_empty(geoms)
+    pts[ok] = shapely.get_coordinates(shapely.point_on_surface(geoms[ok]))
+    if quantum is not None and ok.any():
+        d = -math.log10(quantum)
+        if d == round(d) and d >= 0:  # 10^-d: divide, as decoders do (SPEC §3.5)
+            snapped = np.rint(pts[ok] * 10 ** round(d)) / 10 ** round(d)
+        else:
+            snapped = np.rint(pts[ok] / quantum) * quantum
+        inside = shapely.contains_xy(geoms[ok], snapped[:, 0], snapped[:, 1])
+        idx = np.flatnonzero(ok)[inside]
+        pts[idx] = snapped[inside]
+    return pts
+
+
 def _cells_table(ids, area, pts, bounds, faces) -> bytes:
     tbl = pa.table({
         "id": pa.array(ids, pa.int64()),
@@ -439,8 +458,7 @@ class IrregularGrid:
             geoms = T.decode(T.faces_array(faces), T.arcs_blob(arcs), origin, q)
         topo = {"quantum": q, "origin": list(origin)} if geometry_encoding == "topology" else None
         missing = shapely.is_missing(geoms)
-        pts = np.full((len(ids), 2), np.nan)
-        pts[~missing] = shapely.get_coordinates(shapely.point_on_surface(geoms[~missing]))
+        pts = _rep_points(geoms, topo["quantum"] if topo else None)
         bounds = np.full((len(ids), 4), np.nan)
         bounds[~missing] = shapely.bounds(geoms[~missing])
         area = np.zeros(len(ids))
@@ -514,10 +532,9 @@ class IrregularGrid:
                 geoms = T.decode(T.faces_array(faces), T.arcs_blob(arcs), origin, q)
                 geoms[shapely.is_missing(geoms)] = EMPTY_POLY
                 prev_gen = gen
-                pts = np.full((len(geoms), 2), np.nan)
                 bounds = np.full((len(geoms), 4), np.nan)
                 ok = ~shapely.is_empty(geoms)
-                pts[ok] = shapely.get_coordinates(shapely.point_on_surface(geoms[ok]))
+                pts = _rep_points(np.where(ok, geoms, None), q)
                 bounds[ok] = shapely.bounds(geoms[ok])
                 geoms = np.where(ok, geoms, None)
                 self._level_build.append({"parent": full_parent, "geoms": geoms, "area": area, "pts": pts,

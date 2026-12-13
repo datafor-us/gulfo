@@ -343,6 +343,11 @@ def test_topology_encoding(tmp_path):
             assert shapely.coverage_is_valid(geo[ok]), lv
             # overview cells tile the base coverage (up to dropped slivers)
             assert abs(shapely.area(geo[ok]).sum() - gr.area(0).sum()) < 1e-3 * gr.area(0).sum()
+        for lv in range(gr.levels + 1):  # representative points: inside, and on the quantum grid
+            geo, x, y = gr.geometries(lv), gr.column("x", lv), gr.column("y", lv)
+            ok = ~shapely.is_missing(geo)
+            assert np.isnan(x[~ok]).all() and shapely.contains_xy(geo[ok], x[ok], y[ok]).all(), lv
+            assert (np.rint(x[ok] * 100) / 100 == x[ok]).all() and (np.rint(y[ok] * 100) / 100 == y[ok]).all(), lv
     # encode/decode is exact on an integer grid
     arcs, faces, o = TP.encode(clean, 0.01, (0.0, 0.0))
     dec = TP.decode(TP.faces_array(faces), TP.arcs_blob(arcs), o, 0.01)
