@@ -609,12 +609,12 @@ class Array:
                 codecs.decode(data, self.pipelines[pidx], self.dtype, tuple(bn))
         return out
 
-    def _decode_chunk(self, payload, coords, level) -> np.ndarray:
+    def _decode_chunk(self, payload, coords, level, box=None) -> np.ndarray:
         shape = self._chunk_shape(coords, level)
         aid, lv, cc, pidx, data = C.parse_chunk_payload(payload)
         if aid != self.id or lv != level or tuple(cc) != tuple(coords):
             raise C.FormatError(f"chunk key mismatch at {coords}")
-        return codecs.decode(data, self.pipelines[pidx], self.dtype, shape)
+        return codecs.decode(data, self.pipelines[pidx], self.dtype, shape, box)
 
     # reading ------------------------------------------------------------------------------
     def select(self, entries=None, **filters) -> np.ndarray:
@@ -708,8 +708,11 @@ class Array:
         payloads = [C.unpack_record(r)[1] for r in records]
         pos = [np.asarray(p) for _, (p, _) in combo]  # positions in out, per axis
         loc = [np.asarray(l) for _, (_, l) in combo]  # positions in the chunk, per axis
-        if has_base:
-            out[_ix(pos)] = self._decode_chunk(payloads.pop(0), coords, level)[_ix(loc)]
+        if has_base:  # decode only the box around what is asked for
+            lo = [int(l.min()) for l in loc]
+            box = list(zip(lo, (int(l.max()) + 1 for l in loc)))
+            part = self._decode_chunk(payloads.pop(0), coords, level, box)
+            out[_ix(pos)] = part[_ix([l - o for l, o in zip(loc, lo)])]
         for p in payloads:
             aid, lv, cc, bs, bn, pidx, data = C.parse_slice_payload(p)
             if aid != self.id or lv != level or tuple(cc) != tuple(coords):
@@ -717,9 +720,11 @@ class Array:
             inside = [(l >= b) & (l < b + n) for l, b, n in zip(loc, bs, bn)]
             if not all(m.any() for m in inside):
                 continue
-            box = codecs.decode(data, self.pipelines[pidx], self.dtype, tuple(bn))
-            out[_ix([q[m] for q, m in zip(pos, inside)])] = \
-                box[_ix([l[m] - b for l, m, b in zip(loc, inside, bs)])]
+            sel = [l[m] - b for l, m, b in zip(loc, inside, bs)]
+            lo = [int(q.min()) for q in sel]
+            box = codecs.decode(data, self.pipelines[pidx], self.dtype, tuple(bn),
+                                list(zip(lo, (int(q.max()) + 1 for q in sel))))
+            out[_ix([q[m] for q, m in zip(pos, inside)])] = box[_ix([q - o for q, o in zip(sel, lo)])]
 
     # writing ------------------------------------------------------------------------------
     def _require_writable(self):

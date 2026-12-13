@@ -37,6 +37,35 @@ def test_codecs_roundtrip(dtype):
     assert codecs.decode(b, pipes[i], a.dtype, a.shape).tobytes() == a.tobytes()
 
 
+def test_decode_box_matches_full_decode():
+    rng = np.random.default_rng(1)
+    shape = (2, 6, 9, 11)
+    ints = rng.integers(-2**31, 2**31, shape, dtype=np.int32)  # wraps on purpose
+    floats = np.round(rng.normal(size=shape) * 100, 2) + 0.0  # no -0.0
+    nan = floats.copy()
+    nan[0, 1, 2, :4] = np.nan
+    cases = [(ints, [{"name": "delta", "axis": ax}, {"name": "pcodec", "level": 8}]) for ax in range(4)]
+    cases += [
+        (ints, [{"name": "delta", "axis": 1}, {"name": "delta", "axis": 3}, {"name": "bytes"},
+                {"name": "shuffle", "element_size": 4}, {"name": "zstd", "level": 1}]),
+        (ints, [{"name": "bytes"}, {"name": "zstd", "level": 1}]),
+        (floats, [{"name": "xor", "axis": 1}, {"name": "bytes"}, {"name": "zstd", "level": 1}]),
+        (floats, [{"name": "decimal", "exponent": 2}, {"name": "delta", "axis": 1}, {"name": "pcodec"}]),
+        (nan, [{"name": "decimal", "exponent": 2, "nan": "mask"}, {"name": "delta", "axis": 1},
+               {"name": "pcodec"}]),  # side data: decoded in full, then cut
+    ]
+    for a, p in cases:
+        b = codecs.encode(a, p)
+        for _ in range(20):
+            lo = [int(rng.integers(n)) for n in shape]
+            box = [(o, int(rng.integers(o + 1, n + 1))) for o, n in zip(lo, shape)]
+            if rng.random() < 0.3:  # a single position along the delta axis: the reduction path
+                box[1] = (box[1][0], box[1][0] + 1)
+            want = a[tuple(slice(*r) for r in box)]
+            got = codecs.decode(b, p, a.dtype, a.shape, box)
+            assert got.shape == want.shape and got.tobytes() == want.tobytes(), (p, box)
+
+
 @pytest.mark.parametrize("shape", [(3, 5, 7), (1, 4, 6), (4, 1, 3), (2, 0, 3)])
 def test_delta_and_xor_round_trip_on_every_axis(shape):
     rng = np.random.default_rng(0)

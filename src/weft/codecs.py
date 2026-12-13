@@ -262,7 +262,11 @@ def encode(a: np.ndarray, pipeline, cache: dict | None = None) -> bytes:
     return b"".join([*sides, b])  # b may be a memoryview
 
 
-def decode(b: bytes, pipeline, dtype, shape) -> np.ndarray:
+def decode(b: bytes, pipeline, dtype, shape, box=None) -> np.ndarray:
+    """Decode an array of ``shape``. With ``box`` (a (start, stop) pair per axis), return only
+    that region: the serializer still decodes everything, but filters are undone only where
+    the region needs them (a running filter along an axis needs the positions before the
+    region; for a single position it is a reduction instead of a running total)."""
     filters, ser, comps = _split(pipeline)
     sides = {}
     pos = 0
@@ -281,12 +285,49 @@ def decode(b: bytes, pipeline, dtype, shape) -> np.ndarray:
         probe = _probe(probe, s)
         dtypes.append(probe.dtype)
     a = SERIALIZERS[ser["name"]][1](b, ser, dtypes[-1], shape)
-    for i, s, dt in zip(reversed(range(len(filters))), reversed(filters), reversed(dtypes[:-1])):
+    undo = list(zip(reversed(range(len(filters))), reversed(filters), reversed(dtypes[:-1])))
+    if box is not None and not sides:
+        want = [tuple(box)]  # the region each undo step must produce, last step first
+        for _, s, _ in reversed(undo[1:]):
+            want.append(_needs(s, want[-1]))
+        want.reverse()
+        a = a[tuple(slice(*r) for r in (_needs(undo[0][1], want[0]) if undo else box))]
+        for (_, s, dt), w in zip(undo, want):
+            a = _undo_region(s, a, dt, w)
+        return np.asarray(a, dtype=dtype)
+    for i, s, dt in undo:
         if i in sides:
             a = FILTERS[s["name"]][1](a, s, dt, sides[i])
         else:
             a = FILTERS[s["name"]][1](a, s, dt)
-    return np.asarray(a, dtype=dtype).reshape(shape)
+    a = np.asarray(a, dtype=dtype).reshape(shape)
+    return a if box is None else a[tuple(slice(*r) for r in box)]
+
+
+RUNNING = {"delta": np.add, "xor": np.bitwise_xor}  # filters undone by a running total along an axis
+
+
+def _needs(step, region):
+    """The input region undoing ``step`` needs to produce ``region``."""
+    if step["name"] not in RUNNING:
+        return region
+    r = list(region)
+    r[step["axis"]] = (0, r[step["axis"]][1])
+    return r
+
+
+def _undo_region(step, a, dt, region):
+    """Undo ``step`` on ``a``, which covers ``_needs(step, region)``, giving ``region``."""
+    uf = RUNNING.get(step["name"])
+    if uf is None:
+        return FILTERS[step["name"]][1](a, step, dt)
+    ax = step["axis"]
+    lo, hi = region[ax]
+    if hi - lo == 1:
+        r = uf.reduce(a, axis=ax, dtype=a.dtype, keepdims=True)
+    else:
+        r = _accumulate(uf, a, ax)[(slice(None),) * ax + (slice(lo, hi),)]
+    return r.view(dt) if step["name"] == "xor" else r
 
 
 def _probe(probe, step):
