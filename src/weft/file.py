@@ -244,7 +244,7 @@ class Array:
         self.fill_value = C.parse_fill(meta["fill_value"])
         self.chunks = tuple(meta["chunks"])
         self.pipelines = meta.get("pipelines")
-        self.codec_selection = meta.get("codec_selection", "smallest")
+        self.codec_selection = meta.get("codec_selection", "ranked")
         self.overview = meta.get("overview") or {"method": None, "levels": 0}
         self.attrs = meta.get("attrs", {})
         self._catalog: pl.DataFrame | None = None
@@ -848,7 +848,7 @@ class File:
 
     # creation -----------------------------------------------------------------------------
     def create_array(self, name, dtype, *, axes=None, chunks, fill_value=None, overview=None,
-                     overview_levels=None, pipelines=None, codec_selection="smallest", attrs=None) -> Array:
+                     overview_levels=None, pipelines=None, codec_selection="ranked", attrs=None) -> Array:
         """Define a new array with dims (entry, *axes, *spatial). ``axes`` maps axis names to
         values (or ``Axis``), in dimension order; omit it for one map per entry. ``overview``
         is an aggregation method (mean, sum, min, max, mode, nearest) or None."""

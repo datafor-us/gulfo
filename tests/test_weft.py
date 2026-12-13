@@ -36,6 +36,24 @@ def test_codecs_roundtrip(dtype):
     assert codecs.decode(b, pipes[i], a.dtype, a.shape).tobytes() == a.tobytes()
 
 
+@pytest.mark.parametrize("dtype", ["float32", "int32", "uint8"])
+def test_ranked_selection(dtype):
+    """``ranked`` encodes only the likely winners, and stays close to an exhaustive search."""
+    a = RNG.integers(-50, 50, (6, 64, 64)).cumsum(0) + 1000
+    a = (a / 100).astype(dtype) if dtype.startswith("float") else a.astype(dtype)
+    pipes = codecs.default_pipelines(a.dtype, axis=0, sample=a.ravel())
+    i, b = codecs.encode_best(a, pipes, "ranked")
+    assert codecs.decode(b, pipes[i], a.dtype, a.shape).tobytes() == a.tobytes()
+    _, best = codecs.encode_best(a, pipes, "smallest")
+    assert len(b) <= 1.01 * len(best)
+    if len(pipes) > 1:
+        assert i < len(pipes) - 1  # the fallback only when nothing else applies
+    # nothing else applies: the fallback
+    refuse = [[{"name": "decimal", "exponent": 0}, {"name": "pcodec"}], [{"name": "bytes"}, {"name": "zstd"}]]
+    x = np.array([0.5, 1.25], np.float32)
+    assert codecs.encode_best(x, refuse, "ranked")[0] == 1
+
+
 def test_decimal_refuses_inexact():
     a = np.array([0.1, 0.2, 1 / 3], np.float64)
     with pytest.raises(codecs.NotApplicable):

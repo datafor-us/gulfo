@@ -137,7 +137,7 @@ def _part(a: np.ndarray, parts: list, data: list):
         pipeline, b = [{"name": "bytes"}], b""
     else:
         cands = _candidates(a)
-        i, b = codecs.encode_best(a, cands)
+        i, b = codecs.encode_best(a, cands, "smallest")  # table parts are small
         pipeline = cands[i]
     parts.append([len(b), pipeline])
     data.append(b)
