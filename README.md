@@ -86,7 +86,7 @@ weft.write_collection_index("elev/elev.weftc", sorted(glob.glob("elev/elev_*.wef
 c = weft.open_collection("elev/elev.weftc")         # combined catalog + axes, opens in one read
 ```
 
-Splitting also keeps each file's chunk index small: the index grows with the number of runs, and every open loads it (SPEC.md §4.6).
+Splitting lets runs be written concurrently and compacted on their own. It isn't needed to keep opens or commits fast: the chunk index is paged by entry chunk, so a commit rewrites only the pages it changed and a read loads only the pages it needs (SPEC.md §4.6).
 
 Members must share the grid, dtype, fill value, catalog schema and axes. A sorted axis (such as years) may be shorter in some members, and the missing positions read as the fill value. The index records each member's footer. A member that was only appended to (more years, same entries) keeps the index valid. Anything else makes opening that member raise `CollectionError` until the index is rewritten.
 

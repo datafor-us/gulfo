@@ -247,6 +247,219 @@ def _spatial_selection(g, level, cells, bbox, window):
     return [s], None, cell_ids
 
 
+def _keys_of(coords: np.ndarray, shape) -> np.ndarray:
+    """Flat key of page-local chunk coordinates (rows of ``coords``) over ``shape``."""
+    if not len(coords):
+        return np.zeros(0, np.int64)
+    return np.ravel_multi_index(tuple(coords.T.astype(np.intp)), shape).astype(np.int64)
+
+
+class _Page:
+    """Chunk and slice index of one entry chunk at one level (SPEC §4.6).
+
+    ``c``: ``(offset, length)`` per chunk over the page shape (named-axis chunks, spatial
+    chunks). ``rows``: slice rows (chunk coords, box start, box shape, offset, length), sorted
+    by chunk and in write order within one, with ``keys`` their flat page-local chunk keys.
+    Writes go to ``new`` and ``cuts`` (a whole-chunk write drops the chunk's earlier slices)
+    and are folded into ``rows`` when the page is next read or committed."""
+
+    def __init__(self, nd, c, rows):
+        self.nd, self.c, self.rows = nd, c, rows
+        self.keys = self._kshape = None
+        self.new: list[tuple] = []
+        self.cuts: dict[tuple, int] = {}  # coords -> len(new) at its last whole-chunk write
+        self.last: dict[tuple, int] = {}  # coords -> position in new of its last slice
+        self.dirty_c = self.dirty_s = False  # chunk / slice part changed since the last commit
+
+    def fit(self, shape):
+        """Pad ``c`` when a named axis has grown since the page was written."""
+        if self.c.shape[:-1] != shape:
+            pad = [(0, s - h) for s, h in zip(shape, self.c.shape[:-1])] + [(0, 0)]
+            self.c = np.pad(self.c, pad)
+        return self.c
+
+    def _sort(self, shape):
+        if self.keys is None or self._kshape != shape:
+            k = _keys_of(self.rows[:, 1 : self.nd], shape)
+            o = np.argsort(k, kind="stable")
+            self.rows, self.keys, self._kshape = self.rows[o], k[o], shape
+
+    def settle(self, shape):
+        """Fold this session's slice writes into ``rows``."""
+        self.fit(shape)
+        if self.new or self.cuts:
+            nd = self.nd
+            new = np.asarray(self.new, np.int64).reshape(-1, 3 * nd + 2)
+            keep_old = np.ones(len(self.rows), bool)
+            keep_new = np.ones(len(new), bool)
+            if self.cuts:
+                cc = np.asarray(list(self.cuts), np.int64).reshape(-1, nd)
+                ck = _keys_of(cc[:, 1:], shape)
+                cn = np.asarray(list(self.cuts.values()), np.int64)
+                o = np.argsort(ck)
+                ck, cn = ck[o], cn[o]
+                keep_old = ~np.isin(_keys_of(self.rows[:, 1:nd], shape), ck)
+                nk = _keys_of(new[:, 1:nd], shape)
+                pos = np.minimum(np.searchsorted(ck, nk), len(ck) - 1)
+                keep_new = (ck[pos] != nk) | (np.arange(len(new)) >= cn[pos])
+            self.rows = np.concatenate([self.rows[keep_old], new[keep_new]])
+            self.new, self.cuts, self.last = [], {}, {}
+            self.keys = None
+        self._sort(shape)
+
+    def get(self, coords, shape) -> np.ndarray:
+        """Slice rows of chunk ``coords`` in write order (page must be settled)."""
+        k = int(np.ravel_multi_index(coords[1:], shape))
+        lo, hi = np.searchsorted(self.keys, [k, k + 1])
+        return self.rows[lo:hi]
+
+    def has(self, coords, shape) -> bool:
+        n = self.last.get(coords)
+        if n is not None and n >= self.cuts.get(coords, 0):
+            return True
+        if coords in self.cuts:
+            return False
+        self._sort(shape)  # the rows from before this session's writes
+        k = int(np.ravel_multi_index(coords[1:], shape))
+        lo, hi = np.searchsorted(self.keys, [k, k + 1])
+        return hi > lo
+
+    def set_chunk(self, coords, off, ln):
+        self.c[coords[1:]] = (off, ln)
+        self.dirty_c = True
+        if len(self.rows) or self.new:  # it may drop slices
+            self.cuts[coords] = len(self.new)
+            self.dirty_s = True
+
+    def add_slice(self, coords, box, shape, off, ln):
+        self.last[coords] = len(self.new)
+        self.new.append((*coords, *box, *shape, off, ln))
+        self.dirty_s = True
+
+
+class _LevelIndex:
+    """One level's chunk and slice indexes: a directory BLOB with one row per entry chunk
+    (chunk page ref, slice page ref, named-axis chunk counts) and the pages it points to,
+    loaded on demand (SPEC §4.6)."""
+
+    def __init__(self, arr: "Array", level: int, ref):
+        self.a, self.level, self.ref = arr, level, ref
+        self._dir = None
+        self.pages: dict[int, _Page] = {}
+        self.lock = threading.RLock()  # overview tiles read pages from several threads
+
+    def directory(self) -> np.ndarray:
+        if self._dir is None:
+            k = self.a._k
+            if self.ref:
+                raw = zstandard.ZstdDecompressor().decompress(self.a.file._reader.record(self.ref))
+                self._dir = np.frombuffer(raw, "<i8").reshape(-1, 4 + k).copy()
+            else:
+                self._dir = np.zeros((0, 4 + k), np.int64)
+        return self._dir
+
+    def shape(self):
+        return self.a.n_chunks(self.level)[1:]
+
+    def view(self, es) -> dict[int, _Page]:
+        """Pages of entry chunks ``es``, loaded (in one batch of reads) and settled."""
+        shape = self.shape()
+        with self.lock:
+            missing = sorted({int(e) for e in es} - set(self.pages))
+            if missing:
+                self._load(missing, shape)
+            out = {}
+            for e in es:
+                p = out[int(e)] = self.pages[int(e)]
+                p.settle(shape)
+            return out
+
+    def page(self, e) -> _Page:
+        """One page for writing (not settled)."""
+        with self.lock:
+            if e not in self.pages:
+                self._load([e], self.shape())
+            p = self.pages[e]
+            p.fit(self.shape())
+            return p
+
+    def _load(self, es, shape):
+        a, nd, k = self.a, len(self.a.chunks), self.a._k
+        d = self.directory()
+        want = []
+        for e in es:
+            row = d[e] if e < len(d) else None
+            for j in (0, 2):
+                if row is not None and row[j + 1]:
+                    want.append((int(row[j]), int(row[j + 1])))
+        src = a.file._writer if a.file._writer is not None else a.file._reader
+        blobs = dict(zip(want, src.read_many(want))) if want else {}
+        dz = zstandard.ZstdDecompressor()
+        for e in es:
+            row = d[e] if e < len(d) else None
+            if row is not None and row[1]:
+                raw = dz.decompress(C.unpack_record(blobs[int(row[0]), int(row[1])])[1])
+                pshape = (*row[4:].tolist(), *shape[k:])
+                c = np.frombuffer(raw, "<u8").reshape(*pshape, 2).copy()
+            else:
+                c = np.zeros((*shape, 2), np.uint64)
+            if row is not None and row[3]:
+                raw = dz.decompress(C.unpack_record(blobs[int(row[2]), int(row[3])])[1])
+                rows = np.frombuffer(raw, "<i8").reshape(-1, 3 * nd + 2).copy()
+            else:
+                rows = np.zeros((0, 3 * nd + 2), np.int64)
+            self.pages[e] = _Page(nd, c, rows)
+
+    def all(self) -> dict[int, _Page]:
+        return self.view(range(self.a.n_chunks(self.level)[0]))
+
+    def commit(self, w: C.Writer, rows=None):
+        """Write the dirty pages and a new directory; untouched pages keep their refs.
+        Compaction passes the directory ``rows`` (e -> row) it has already written pages for."""
+        k = self.a._k
+        n_e = self.a.n_chunks(self.level)[0]
+        d = np.zeros((n_e, 4 + k), np.int64)
+        old = self.directory()[:n_e]
+        d[: len(old)] = old
+        if rows is None:
+            rows = {}
+            for e in sorted(e for e, p in self.pages.items() if p.dirty_c or p.dirty_s):
+                p = self.pages[e]
+                p.settle(self.shape())
+                row = d[e] if e < len(old) else np.zeros(4, np.int64)
+                keep = [None if dirty or not row[j + 1] else {"offset": int(row[j]), "length": int(row[j + 1])}
+                        for j, dirty in ((0, p.dirty_c), (2, p.dirty_s))]
+                rows[e] = _write_page(w, p.c, p.rows, k, keep, row[4:])
+                p.dirty_c = p.dirty_s = False
+        for e, row in rows.items():
+            d[e] = row
+        self._dir = d
+        self.ref = w.write_record(b"BLOB", _zstd_i8(d))
+        return self.ref
+
+
+def _write_page(w: C.Writer, c, rows, k, keep=(None, None), counts=None) -> list:
+    """Write a page's chunk index and slice index BLOBs (skipping empty ones, and reusing the
+    refs in ``keep``); returns its directory row. A kept chunk index keeps the named-axis
+    chunk ``counts`` it was written with."""
+    cref, sref = keep
+    if cref is not None:
+        return [*_pair(cref), *_pair(sref or _write_slices(w, rows)), *counts]
+    if cref is None and c[..., 1].any():
+        cref = w.write_record(b"BLOB", _zstd_i8(c.astype("<u8").view("<i8")))
+    if sref is None:
+        sref = _write_slices(w, rows)
+    return [*_pair(cref), *_pair(sref), *c.shape[:k]]
+
+
+def _write_slices(w, rows):
+    return w.write_record(b"BLOB", _zstd_i8(rows)) if len(rows) else None
+
+
+def _pair(r) -> tuple:
+    return (r["offset"], r["length"]) if r else (0, 0)
+
+
 class Array:
     def __init__(self, file: "File", name: str, meta: dict):
         self.file = file
@@ -261,11 +474,8 @@ class Array:
         self.attrs = meta.get("attrs", {})
         self._catalog: pl.DataFrame | None = None
         self._catalog_ref = meta.get("catalog")
-        self._index: dict[int, np.ndarray] = {}
-        self._index_refs = meta.get("chunk_index", [])
-        # pending slices per level: chunk coords -> [(offset, length, box_start, box_shape)], write order
-        self._slices: dict[int, dict[tuple, list]] = {}
-        self._slice_refs = meta.get("slices") or []
+        self._index_refs = meta.get("index") or []  # one page directory per level
+        self._levels: dict[int, _LevelIndex] = {}
         self._schema_written = bool(meta.get("_schema_written", False))
         # chunk key (entry and axis chunk coords) -> hull [[lo, hi), ...] of positions written this session
         self._dirty: dict[tuple, list] = {}
@@ -277,8 +487,6 @@ class Array:
         k = len(self.axes)
         shape = meta.get("shape", [0])
         self.n_entries = shape[0]
-        # axis lengths when the chunk index was committed (the index blob has no shape of its own)
-        self._index_axes = shape[1 : 1 + k] if len(shape) > 1 else None
         ke = max(k, 1)  # an array without axes keeps one (0, 1) "written" extent per entry
         if meta.get("extent"):
             raw = zstandard.ZstdDecompressor().decompress(file._reader.record(meta["extent"]))
@@ -331,29 +539,19 @@ class Array:
                 f"dims={self.dims}, overview levels={self.levels})")
 
     # chunk index ------------------------------------------------------------------------
+    def _level(self, level) -> _LevelIndex:
+        if level not in self._levels:
+            ref = self._index_refs[level] if level < len(self._index_refs) else None
+            self._levels[level] = _LevelIndex(self, level, ref)
+        return self._levels[level]
+
     def index(self, level) -> np.ndarray:
-        grow = range(1 + self._k)  # the entry axis and every named axis can grow
-        if level not in self._index:
-            nch = list(self.n_chunks(level))
-            if level < len(self._index_refs) and self._index_refs[level]:
-                if self._index_axes is not None:
-                    for j, n in enumerate(self._index_axes):
-                        nch[1 + j] = math.ceil(n / self.chunks[1 + j])
-                raw = zstandard.ZstdDecompressor().decompress(self.file._reader.record(self._index_refs[level]))
-                idx = np.frombuffer(raw, "<u8").reshape(-1, 2)
-                old_e = idx.shape[0] // max(1, int(np.prod(nch[1:])))
-                idx = idx.reshape(old_e, *nch[1:], 2).copy()
-            else:
-                idx = np.zeros((0, *nch[1:], 2), np.uint64)
-            self._index[level] = idx
-        idx = self._index[level]
-        need = self.n_chunks(level)
-        for axis in grow:
-            if idx.shape[axis] < need[axis]:
-                pad_shape = list(idx.shape)
-                pad_shape[axis] = need[axis] - idx.shape[axis]
-                idx = self._index[level] = np.concatenate([idx, np.zeros(pad_shape, np.uint64)], axis=axis)
-        return idx
+        """The whole chunk index of a level, ``(offset, length)`` over the chunk grid (a copy,
+        assembled from every page; reads load only the pages they need)."""
+        out = np.zeros((*self.n_chunks(level), 2), np.uint64)
+        for e, p in self._level(level).all().items():
+            out[e] = p.c
+        return out
 
     def chunk_bounds(self, coords, level):
         """Chunk extent. Spatial edge chunks are trimmed to the grid; the entry axis and the
@@ -364,33 +562,32 @@ class Array:
             b[axis] = (coords[axis] * self.chunks[axis], (coords[axis] + 1) * self.chunks[axis])
         return tuple(b)
 
-    def slices(self, level) -> dict:
-        """Pending slices of level ``level``: chunk coords -> [(offset, length, box_start,
-        box_shape)] in write order (SPEC §4.2). Empty once every chunk is merged."""
-        if level not in self._slices:
-            d = {}
-            ref = self._slice_refs[level] if level < len(self._slice_refs) else None
-            if ref:
-                nd = len(self.chunks)
-                raw = zstandard.ZstdDecompressor().decompress(self.file._reader.record(ref))
-                for r in np.frombuffer(raw, "<i8").reshape(-1, 3 * nd + 2).tolist():
-                    d.setdefault(tuple(r[:nd]), []).append((r[3 * nd], r[3 * nd + 1], tuple(r[nd : 2 * nd]),
-                                                            tuple(r[2 * nd : 3 * nd])))
-            self._slices[level] = d
-        return self._slices[level]
+    def slice_rows(self, level) -> np.ndarray:
+        """Pending slices of a level as rows (chunk coords, box start, box shape, offset,
+        length), by chunk and in write order within one (SPEC §4.2, §4.6). Empty once every
+        chunk is merged."""
+        pages = self._level(level).all().values()
+        nd = len(self.chunks)
+        return np.concatenate([p.rows for p in pages]) if pages else np.zeros((0, 3 * nd + 2), np.int64)
 
-    def _slice_rows(self, level) -> np.ndarray:
-        rows = [(*c, *bs, *bn, o, n) for c, items in self.slices(level).items() for o, n, bs, bn in items]
-        return np.asarray(rows, np.int64).reshape(-1, 3 * len(self.chunks) + 2)
+    def slices(self, level) -> dict:
+        """``slice_rows`` as a dict: chunk coords -> [(offset, length, box_start, box_shape)]."""
+        nd, d = len(self.chunks), {}
+        for r in self.slice_rows(level).tolist():
+            d.setdefault(tuple(r[:nd]), []).append((r[3 * nd], r[3 * nd + 1], tuple(r[nd : 2 * nd]),
+                                                    tuple(r[2 * nd : 3 * nd])))
+        return d
 
     def _chunk_shape(self, coords, level):
         return tuple(b - a for a, b in self.chunk_bounds(coords, level))
 
     def read_chunk(self, coords, level=0) -> np.ndarray:
-        coords = tuple(coords)
-        off, ln = self.index(level)[coords]
+        coords = tuple(int(c) for c in coords)
+        lv = self._level(level)
+        p = lv.view([coords[0]])[coords[0]]
+        off, ln = p.c[coords[1:]]
         base = self.file._read_record(int(off), int(ln)) if ln else None
-        pend = [self.file._read_record(int(o), int(n)) for o, n, _, _ in self.slices(level).get(coords, ())]
+        pend = [self.file._read_record(int(o), int(n)) for o, n in p.get(coords, lv.shape())[:, -2:].tolist()]
         return self._assemble(coords, level, base, pend)
 
     def _assemble(self, coords, level, base, slices) -> np.ndarray:
@@ -475,18 +672,22 @@ class Array:
             ids, starts = np.unique(cid[order], return_index=True)
             per_axis.append([(int(c), (p, idx[p] - int(c) * self.chunks[ax]))
                              for c, p in zip(ids, np.split(order, starts[1:]))])
-        idx = self.index(level)
-        sl = self.slices(level)
+        lv = self._level(level)
+        shape, nd = lv.shape(), len(self.chunks)
+        pages = lv.view([c for c, _ in per_axis[0]])
         todo = []
         for combo in itertools.product(*per_axis):
             coords = tuple(c for c, _ in combo)
-            off, ln = idx[coords]
+            p = pages[coords[0]]
+            off, ln = p.c[coords[1:]]
             recs = [(int(off), int(ln))] if ln else []
-            pend = sl.get(coords)
-            if pend:  # only the slices that overlap what is asked for
-                span = [(int(l.min()), int(l.max()) + 1) for _, (_, l) in combo]
-                recs += [(int(o), int(n)) for o, n, bs, bn in pend
-                         if all(s < hi and s + k > lo for s, k, (lo, hi) in zip(bs, bn, span))]
+            pend = p.get(coords, shape) if len(p.rows) else ()
+            if len(pend):  # only the slices that overlap what is asked for
+                lo = np.array([l.min() for _, (_, l) in combo])
+                hi = np.array([l.max() + 1 for _, (_, l) in combo])
+                bs, bn = pend[:, nd : 2 * nd], pend[:, 2 * nd : 3 * nd]
+                hit = ((bs < hi) & (bs + bn > lo)).all(1)
+                recs += [tuple(r) for r in pend[hit, -2:].tolist()]
             if recs:
                 todo.append((combo, coords, bool(ln), recs))
         src = self.file._writer if self.file._writer is not None else self.file._reader
@@ -596,8 +797,6 @@ class Array:
         self._require_writable()
         if name not in self.axis_names:
             raise ValueError(f"array {self.name!r} has no axis {name!r}")
-        for level in range(self.levels + 1):  # load committed indexes before the shape changes
-            self.index(level)
         self.axes[self.axis_names.index(name)].extend(values)
         self._schema_written = False  # stream readers see a new SCHM with the longer axis
         self._ensure_schema(None)
@@ -708,21 +907,21 @@ class Array:
     def _store(self, level, encoded):
         """Write encoded blocks (in the order given) as CHNK or SLCE records."""
         w = self.file._writer
-        idx = self.index(level)
-        sl = self.slices(level)
+        lv = self._level(level)
+        pshape = lv.shape()
         for coords, box, shape, fill, enc in encoded:
+            p = lv.page(coords[0])
             if box is None:  # whole chunk: replaces the chunk and its slices
-                sl.pop(coords, None)
                 if fill:
-                    idx[coords] = (0, 0)
+                    p.set_chunk(coords, 0, 0)
                 else:
                     r = w.write_record(b"CHNK", C.chunk_payload(self.id, level, coords, *enc))
-                    idx[coords] = (r["offset"], r["length"])
+                    p.set_chunk(coords, r["offset"], r["length"])
                 continue
-            if fill and not idx[coords][1] and coords not in sl:
+            if fill and not p.c[coords[1:]][1] and not p.has(coords, pshape):
                 continue  # nothing stored there yet, and nothing to store
             r = w.write_record(b"SLCE", C.slice_payload(self.id, level, coords, box, shape, *enc))
-            sl.setdefault(coords, []).append((r["offset"], r["length"], box, shape))
+            p.add_slice(coords, box, shape, r["offset"], r["length"])
 
     def build_overviews(self):
         """Recompute overview levels for the positions written in each (entry, *axes) chunk:
@@ -800,14 +999,6 @@ class Array:
             m["shape"] = list(self.shape(0))
         return m
 
-    def _slice_index_refs(self, w: C.Writer) -> list:
-        """One slice index BLOB (or null) per level; an empty list if nothing is pending."""
-        refs = []
-        for lv in range(self.levels + 1):
-            rows = self._slice_rows(lv)
-            refs.append(w.write_record(b"BLOB", _zstd_i8(rows)) if len(rows) else None)
-        return refs if any(refs) else []
-
     def _commit_meta(self, w: C.Writer) -> dict:
         # Everything an open needs is written together just before the footer, so a reader
         # can get it with one read of the file's tail (SPEC §2.4). That includes fresh copies
@@ -816,15 +1007,9 @@ class Array:
             a.ref = w.write_record(b"BLOB", _axis_bytes(a.name, a.values))
         m = self._meta()
         m["catalog"] = w.write_record(b"BLOB", table.encode(self.catalog)) if len(self.catalog) else None
-        m["chunk_index"] = [w.write_record(b"BLOB", _zstd_i8(self.index(lv).astype("<u8").view("<i8")))
-                            for lv in range(self.levels + 1)]
         m["extent"] = w.write_record(b"BLOB", _zstd_i8(self._extent[: self.n_entries]))
-        m["slices"] = self._slice_index_refs(w)
-        if not m["slices"]:
-            del m["slices"]
-        self._catalog_ref, self._index_refs = m["catalog"], m["chunk_index"]
-        self._slice_refs = m.get("slices", [])
-        self._index_axes = [len(a.values) for a in self.axes]
+        m["index"] = [self._level(lv).commit(w) for lv in range(self.levels + 1)]
+        self._catalog_ref, self._index_refs = m["catalog"], m["index"]
         return m
 
 
@@ -940,9 +1125,11 @@ class File:
         live = C.HEADER_SIZE + foot["length"] + C.TRAILER.size + _sum_refs(man.get("grid")) * ("href" not in man["grid"])
         for name, a in self.arrays.items():
             m = man["arrays"][name]
-            live += _sum_refs({k: v for k, v in m.items() if k != "chunk_index"}) + _sum_refs(m["chunk_index"])
-            live += int(sum(a.index(lv)[..., 1].sum() for lv in range(a.levels + 1)))
-            live += sum(n for lv in range(a.levels + 1) for items in a.slices(lv).values() for _, n, _, _ in items)
+            live += _sum_refs(m)
+            for lv in range(a.levels + 1):
+                d = a._level(lv).directory()
+                live += int(d[:, 1].sum() + d[:, 3].sum())  # pages
+                live += sum(int(p.c[..., 1].sum() + p.rows[:, -1].sum()) for p in a._level(lv).all().values())
         return {"size": size, "live": live, "dead": size - live}
 
     def close(self):
@@ -1076,12 +1263,8 @@ def open_file(path, mode="r", *, compact_threshold=None, reader_options=None, wo
         a = Array(f, name, {**meta, "_schema_written": meta.get("pipelines") is not None})
         f.arrays[name] = a
     if mode == "a":
-        # load everything that lives in the file before the writer starts appending
         for a in f.arrays.values():
-            _ = a.catalog
-            for level in range(a.levels + 1):
-                a.index(level)
-                a.slices(level)
+            _ = a.catalog  # index pages load on demand, through the writer
         f._writer = C.Writer(path, "a")
         f.compact_threshold = compact_threshold
     elif mode != "r":
@@ -1106,34 +1289,38 @@ def _records(reader: C.Reader, end: int):
 
 
 def _plan(s: File, merge: bool) -> dict:
-    """Classify records as live or dead. Live: BLOBs the manifest references (except chunk and
-    slice indexes, which are always rewritten), chunks the indexes reference, pending slices,
-    and the stream-order GRID/SCHM/CATL records. With ``merge``, a chunk that has slices is
-    rebuilt, so its old CHNK and its SLCEs count as dead."""
+    """Classify records as live or dead. Live: BLOBs the manifest references (except the page
+    directories, which are always rewritten), index pages, chunks the pages reference, pending
+    slices, and the stream-order GRID/SCHM/CATL records. With ``merge``, a chunk that has
+    slices is rebuilt, so its old CHNK and its SLCEs count as dead."""
     _, info = C.read_manifest(s._reader)
     man, foot = info["manifest"], info["footer"]
     end = foot["offset"] + foot["length"] + C.TRAILER.size
     blobs = set()
     if "href" not in man["grid"]:
         blobs |= {r["offset"] for r in _iter_refs(man["grid"])}
-    chunks, slices = set(), set()
+    chunks, slices, pages = set(), set(), set()
     for name, a in s.arrays.items():
         m = man["arrays"][name]
-        blobs |= {r["offset"] for r in _iter_refs({k: v for k, v in m.items() if k not in ("chunk_index", "slices")})}
+        blobs |= {r["offset"] for r in _iter_refs({k: v for k, v in m.items() if k != "index"})}
         for lv in range(a.levels + 1):
-            idx = a.index(lv)
-            sl = a.slices(lv)
-            if not merge:
-                slices |= {o for items in sl.values() for o, *_ in items}
-            flat = idx.reshape(-1, 2)
-            live_chunks = set(flat[flat[:, 1] > 0, 0].tolist())
-            if merge:
-                live_chunks -= {int(idx[c][0]) for c in sl if idx[c][1]}
-            chunks |= live_chunks
+            lvi = a._level(lv)
+            d = lvi.directory()
+            pages |= set(d[d[:, 1] > 0, 0].tolist()) | set(d[d[:, 3] > 0, 2].tolist())
+            for p in lvi.all().values():
+                flat = p.c.reshape(-1, 2)
+                live_chunks = set(flat[flat[:, 1] > 0, 0].tolist())
+                if merge and len(p.rows):
+                    has = np.unique(p.keys)
+                    base = flat[has]
+                    live_chunks -= set(base[base[:, 1] > 0, 0].tolist())
+                elif not merge:
+                    slices |= set(p.rows[:, -2].tolist())
+                chunks |= live_chunks
     recs = _records(s._reader, end)
-    live = [(t in (b"GRID", b"SCHM", b"CATL")) or (t == b"BLOB" and o in blobs) or (t == b"CHNK" and o in chunks)
-            or (t == b"SLCE" and o in slices) for o, _, t in recs]
-    return {"manifest": man, "recs": recs, "live": live, "end": end, "merge": merge}
+    live = [(t in (b"GRID", b"SCHM", b"CATL")) or (t == b"BLOB" and (o in blobs or o in pages))
+            or (t == b"CHNK" and o in chunks) or (t == b"SLCE" and o in slices) for o, _, t in recs]
+    return {"manifest": man, "recs": recs, "live": live, "end": end, "merge": merge, "pages": pages}
 
 
 def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
@@ -1154,8 +1341,8 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
     by_off = {o: ln for o, ln, _ in plan["recs"]}
     schm_done = set()
     for (off, ln, t), live in zip(plan["recs"], plan["live"]):
-        if off < cut or not live or t == b"CHNK":
-            continue
+        if off < cut or not live or t == b"CHNK" or (t == b"BLOB" and off in plan["pages"]):
+            continue  # chunks and index pages are written below
         if t == b"BLOB":
             copy(off, ln)
         elif t == b"CATL":
@@ -1176,48 +1363,54 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
     # chunks of every level, then the metadata an open needs, then the footer (SPEC §2.4)
     # With merge, chunks that have slices are rebuilt (base + slices, every pipeline) after the
     # copied chunks of their level; without, their slices are copied after them (§4.2).
-    indexes, slice_rows = {}, {}
+    pages = {}  # (name, level) -> {entry chunk: (chunk array, slice rows, keep chunk ref, keep slice ref)}
     for name, a in s.arrays.items():
-        indexes[name], slice_rows[name] = [], []
         for lv in range(a.levels + 1):
-            idx = a.index(lv).copy()
-            sl = a.slices(lv)
-            flat = idx.reshape(-1, 2)
-            rebuilt = {int(np.ravel_multi_index(c, idx.shape[:-1])) for c in sl} if plan["merge"] else set()
-            for i in np.flatnonzero((flat[:, 1] > 0) & (flat[:, 0] >= cut)):
-                if int(i) in rebuilt:
-                    continue
-                off = int(flat[i, 0])
-                r = copy(off, by_off[off])
-                flat[i] = (r["offset"], r["length"])
-            rows = []
-            if plan["merge"]:
-                def reads(a=a, lv=lv, idx=idx, sl=sl):  # in this thread, in file order per chunk
-                    for coords in sorted(sl):
-                        off, ln = idx[coords]
-                        yield (coords, s._read_record(int(off), int(ln)) if ln else None,
-                               [s._read_record(int(o), int(n)) for o, n, _, _ in sl[coords]])
+            lvi = a._level(lv)
+            d = lvi.directory()
+            out = pages[name, lv] = {}
+            for e, p in lvi.all().items():
+                c, rows = p.c.copy(), p.rows
+                flat = c.reshape(-1, 2)
+                merged = np.unique(p.keys) if plan["merge"] and len(rows) else np.zeros(0, np.int64)
+                todo = np.flatnonzero((flat[:, 1] > 0) & (flat[:, 0] >= cut))
+                todo = todo[~np.isin(todo, merged)]
+                for i in todo.tolist():
+                    off = int(flat[i, 0])
+                    r = copy(off, by_off[off])
+                    flat[i] = (r["offset"], r["length"])
+                if plan["merge"] and len(rows):
+                    def reads(e=e, p=p, c=c, merged=merged, shape=lvi.shape()):  # this thread, file order per chunk
+                        for k in merged.tolist():
+                            loc = np.unravel_index(k, shape)
+                            coords = (e, *map(int, loc))
+                            off, ln = c[loc]
+                            yield (coords, s._read_record(int(off), int(ln)) if ln else None,
+                                   [s._read_record(o, n) for o, n in p.get(coords, shape)[:, -2:].tolist()])
 
-                def merge(item, a=a, lv=lv):
-                    coords, base, parts = item
-                    block = a._assemble(coords, lv, base, parts)
-                    if a._is_all_fill(block):
-                        return coords, None
-                    return coords, codecs.encode_best(block, a.pipelines, a.codec_selection)
+                    def merge(item, a=a, lv=lv):
+                        coords, base, parts = item
+                        block = a._assemble(coords, lv, base, parts)
+                        if a._is_all_fill(block):
+                            return coords, None
+                        return coords, codecs.encode_best(block, a.pipelines, a.codec_selection)
 
-                for coords, enc in _pmap(merge, reads(), s.workers):
-                    if enc is None:
-                        idx[coords] = (0, 0)
-                        continue
-                    r = w.write_record(b"CHNK", C.chunk_payload(a.id, lv, coords, *enc))
-                    idx[coords] = (r["offset"], r["length"])
-            else:
-                for coords in sorted(sl):
-                    for o, n, bs, bn in sl[coords]:
-                        r = copy(o, n) if o >= cut else {"offset": o, "length": n}
-                        rows.append((*coords, *bs, *bn, r["offset"], r["length"]))
-            indexes[name].append(idx)
-            slice_rows[name].append(rows)
+                    for coords, enc in _pmap(merge, reads(), s.workers):
+                        r = w.write_record(b"CHNK", C.chunk_payload(a.id, lv, coords, *enc)) if enc else None
+                        c[coords[1:]] = _pair(r)
+                    rows = rows[:0]
+                elif len(rows):
+                    rows = rows.copy()
+                    for i in np.flatnonzero(rows[:, -2] >= cut).tolist():
+                        r = copy(int(rows[i, -2]), int(rows[i, -1]))
+                        rows[i, -2:] = _pair(r)
+                # a page that is unchanged and before the cut stays where it is
+                row = d[e] if e < len(d) else np.zeros(4, np.int64)
+                keep_c = {"offset": int(row[0]), "length": int(row[1])} \
+                    if row[1] and row[0] < cut and np.array_equal(c, p.c) else None
+                keep_s = {"offset": int(row[2]), "length": int(row[3])} \
+                    if row[3] and row[2] < cut and np.array_equal(rows, p.rows) else None
+                out[e] = (c, rows, keep_c, keep_s)
     arrays = {}
     for name, a in s.arrays.items():
         src_meta = man["arrays"][name]
@@ -1230,12 +1423,12 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
         for key in ("catalog", "extent"):
             if src_meta.get(key):
                 m[key] = fresh(src_meta[key])
-        m["chunk_index"] = [w.write_record(b"BLOB", _zstd_i8(idx.astype("<u8").view("<i8")))
-                            for idx in indexes[name]]
-        m.pop("slices", None)
-        if any(slice_rows[name]):
-            m["slices"] = [w.write_record(b"BLOB", _zstd_i8(np.asarray(rows, np.int64))) if rows else None
-                           for rows in slice_rows[name]]
+        m["index"] = []
+        for lv in range(a.levels + 1):
+            d = a._level(lv).directory()
+            rows = {e: _write_page(w, c, r, a._k, (kc, ks), d[e, 4:] if kc else None)
+                    for e, (c, r, kc, ks) in sorted(pages[name, lv].items())}
+            m["index"].append(a._level(lv).commit(w, rows))
         arrays[name] = m
     w.commit({**man, "grid": _map_refs(man["grid"], remap) if "href" not in man["grid"] else man["grid"],
               "arrays": arrays})
@@ -1262,7 +1455,8 @@ def compact(src, dst=None, *, slack=0.01, merge=True, workers=None) -> dict:
     s = open_file(src, workers=workers)
     try:
         plan = _plan(s, merge)
-        pending = merge and any(a.slices(lv) for a in s.arrays.values() for lv in range(a.levels + 1))
+        pending = merge and any(len(p.rows) for a in s.arrays.values() for lv in range(a.levels + 1)
+                                for p in a._level(lv).all().values())
         size = s._reader.size
         if dst is not None:
             w = C.Writer(dst, "w")

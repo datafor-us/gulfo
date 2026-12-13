@@ -199,3 +199,93 @@ def test_reads_place_overlapping_slices_directly(tmp_path):
             r1, c1 = min(r0 + h, 70), min(c0 + w, 90)
             got = a.read(year=slice(y0, y1), window=(r0, r1, c0, c1)).data
             assert np.array_equal(got, full[:, y0:y1, r0:r1, c0:c1])
+
+
+def _dirs(p):
+    with weft.open(p) as f:
+        a = f["v"]
+        return [a._level(lv).directory().copy() for lv in range(a.levels + 1)]
+
+
+def test_index_pages_commit_only_what_changed_and_load_on_demand(tmp_path):
+    """One page per entry chunk (SPEC §4.6): a session that writes one entry rewrites only its
+    page; a read loads only the pages of the entries it asks for."""
+    g, mask = grid()
+    d = np.where(mask, data("int32"), -9999)
+    p = tmp_path / "a.weft"
+    with weft.create(p, g) as f:
+        f.create_array("v", "int32", axes={"year": YEARS[:6]}, chunks=(1, 4, 64, 64), overview="mean",
+                       fill_value=-9999).append({"k": [1, 2, 3]})
+    for e in range(3):
+        with weft.open(p, "a") as f:
+            f["v"].write(d[:, :6], entry=e)
+    before = _dirs(p)
+    with weft.open(p, "a") as f:
+        f["v"].write(d[:, 1:2] + 7, entry=1, year=1)  # a slice in entry 1's chunks
+    after = _dirs(p)
+    for b, a in zip(before, after):
+        assert np.array_equal(b[[0, 2]], a[[0, 2]])  # entries 0 and 2: same pages
+        assert a[1, 2] > b[1, 2] and np.array_equal(a[1, :2], b[1, :2])  # entry 1: new slice page only
+    with weft.open(p) as f:
+        a = f["v"]
+        got = a.read(entries=[2]).data
+        assert set(a._level(0).pages) == {2}
+        assert np.array_equal(got[0], d[0, :6])
+        assert np.array_equal(a.read(entries=[1], year=slice(1, 2)).data[0], np.where(mask, d[0, 1:2] + 7, -9999))
+    # a named axis that grows: old pages keep their shape until rewritten
+    with weft.open(p, "a") as f:
+        f["v"].extend_axis("year", YEARS[6:])
+        f["v"].write(d[:, 6:], entry=2, year=6)  # slices only: entry 2's chunk page is kept
+        f["v"].write(d[:, 6:], entry=0, year=6)
+        f["v"].write(d[:, :4], entry=0)  # a whole chunk: entry 0's page is rewritten, longer
+    with weft.open(p) as f:
+        dirs = [f["v"]._level(lv).directory() for lv in range(3)]
+        assert dirs[0][0, 4] == 3 and dirs[0][2, 4] == 2  # year chunks per page
+        got = f["v"].read().data
+    exp = np.full(got.shape, -9999, "int32")
+    exp[:, :6] = d[0, :6]
+    exp[1, 1] = np.where(mask, exp[1, 1] + 7, -9999)
+    exp[[0, 2], 6:] = d[0, 6:]
+    assert np.array_equal(got, exp)
+    weft.compact(p)
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, exp)
+        assert n_slices(f) == 0
+
+
+def test_random_write_sequences_match_a_model(tmp_path):
+    """Whole-chunk, partial and fill writes in any order, within and across sessions, read
+    back like a plain array, before and after compaction."""
+    rng = np.random.default_rng(11)
+    g, mask = grid()
+    for trial in range(4):
+        p = tmp_path / f"r{trial}.weft"
+        with weft.create(p, g) as f:
+            f.create_array("v", "int32", axes={"year": YEARS}, chunks=(2, 4, 32, 32), overview=None,
+                           fill_value=-9999).append({"k": [1, 2, 3]})
+        model = np.full((3, len(YEARS), 70, 90), -9999, "int32")
+        for session in range(4):
+            with weft.open(p, "a") as f:
+                for _ in range(int(rng.integers(1, 6))):
+                    e0 = int(rng.integers(0, 3)); e1 = int(rng.integers(e0 + 1, 4))
+                    y0 = int(rng.integers(0, 10)); y1 = int(rng.integers(y0 + 1, 11))
+                    r0, c0 = int(rng.integers(0, 70)), int(rng.integers(0, 90))
+                    r1, c1 = int(rng.integers(r0 + 1, 71)), int(rng.integers(c0 + 1, 91))
+                    if rng.random() < 0.3:
+                        y0, y1, r0, r1, c0, c1 = 0, 10, 0, 70, 0, 90  # whole chunks
+                    shp = (e1 - e0, y1 - y0, r1 - r0, c1 - c0)
+                    blk = rng.integers(-100, 100, shp).astype("int32")
+                    if rng.random() < 0.2:
+                        blk[:] = -9999  # all fill
+                    f["v"].write(blk, entry=e0, year=y0, window_origin=(r0, c0))
+                    model[e0:e1, y0:y1, r0:r1, c0:c1] = blk
+                    exp = np.where(mask, model, -9999)
+                    assert np.array_equal(f["v"].read().data, exp)
+            with weft.open(p) as f:
+                assert np.array_equal(f["v"].read().data, exp)
+            if session == 2:
+                weft.compact(p, merge=False)
+        weft.compact(p)
+        with weft.open(p) as f:
+            assert np.array_equal(f["v"].read().data, exp)
+            assert n_slices(f) == 0
