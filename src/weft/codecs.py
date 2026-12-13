@@ -389,10 +389,12 @@ def encode_best(a: np.ndarray, pipelines, mode="ranked") -> tuple[int, bytes]:
 
 
 def detect_decimal_exponent(sample: np.ndarray, max_exponent=6):
-    """Smallest e such that every finite value round-trips through round(v*10^e)."""
+    """Smallest e such that every finite value round-trips through round(v*10^e). -0.0 is
+    ignored: ``decimal`` refuses chunks that contain it, but one -0.0 in the sample shouldn't
+    keep the step from every other chunk."""
     if sample.dtype.kind != "f":
         return None
-    v = sample[np.isfinite(sample)]
+    v = sample[np.isfinite(sample) & ~((sample == 0) & np.signbit(sample))]
     if v.size == 0:
         return None
     for e in range(max_exponent + 1):

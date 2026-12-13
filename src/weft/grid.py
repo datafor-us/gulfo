@@ -317,6 +317,7 @@ def _rep_points(geoms, quantum=None) -> np.ndarray:
             snapped = np.rint(pts[ok] * 10 ** round(d)) / 10 ** round(d)
         else:
             snapped = np.rint(pts[ok] / quantum) * quantum
+        snapped += 0.0  # -0.0 (rint of a small negative) would keep `decimal` off the whole column
         inside = shapely.contains_xy(geoms[ok], snapped[:, 0], snapped[:, 1])
         idx = np.flatnonzero(ok)[inside]
         pts[idx] = snapped[inside]

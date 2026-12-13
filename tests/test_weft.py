@@ -1027,6 +1027,26 @@ def test_compact_cut_reclaims_dead_records_before_it(tmp_path):
         assert not before or before[-1], r
 
 
+def test_writer_avoids_negative_zero(tmp_path):
+    """`decimal` refuses -0.0 (int 0 decodes to +0.0), so values the writer computes are +0.0,
+    and a -0.0 in the user's first data doesn't stop the step from applying elsewhere."""
+    from weft.grid import _rep_points
+    cells = np.array([shapely.box(-0.02, 0, 0.01, 0.03), shapely.box(1, 1, 1.05, 1.07)], dtype=object)
+    pts = _rep_points(cells, 0.01)  # the first point snaps from -0.005 to 0
+    assert pts[0, 0] == 0 and not np.signbit(pts).any()
+    g = weft.RegularGrid("EPSG:32615", [100, 0, 500000, 0, -100, 3260000], (8, 8), levels=1)
+    d = np.round(RNG.random((2, 8, 8)) * 10, 2).astype("float32")
+    d[0, 0, 0] = -0.0
+    p = tmp_path / "z.weft"
+    with weft.create(p, g) as f:
+        f.create_array("v", "float32", chunks=(1, 8, 8), overview="mean").append({"k": [1, 2]}, d)
+    with weft.open(p) as f:
+        a = f["v"]
+        assert a.pipelines[0][0] == {"name": "decimal", "exponent": 2, "nan": "mask"}
+        assert a.overview["decimals"] == 2
+        assert np.array_equal(a.read().data.view(np.uint32), d.view(np.uint32))  # -0.0 kept
+
+
 def test_overview_decimals(tmp_path):
     """Float mean and sum overviews are rounded to the overview's decimals (SPEC §1.6):
     detected from the first data by default, given explicitly, or None for exact results."""
