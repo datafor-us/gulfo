@@ -343,17 +343,16 @@ class Writer:
             raise ValueError(mode)
         self._f.seek(self.pos)
 
+    def _put(self, b: bytes):
+        self._f.write(b)
+
     def write_record(self, rtype: bytes, payload: bytes) -> dict:
-        rec = pack_record(rtype, payload)
-        off = self.pos
-        self._f.write(rec)
-        self.pos += len(rec)
-        return ref(off, len(rec))
+        return self.write_raw(pack_record(rtype, payload))
 
     def write_raw(self, rec: bytes) -> dict:
         """Write an already-packed record (copying between files)."""
         off = self.pos
-        self._f.write(rec)
+        self._put(rec)
         self.pos += len(rec)
         return ref(off, len(rec))
 
@@ -368,7 +367,7 @@ class Writer:
     def _write_footer(self, manifest: dict):
         payload = zstandard.ZstdCompressor(level=9).compress(dumps(manifest))
         foot = self.write_record(b"FOOT", payload)
-        self._f.write(TRAILER.pack(foot["offset"], foot["length"], TRAILER_MAGIC))
+        self._put(TRAILER.pack(foot["offset"], foot["length"], TRAILER_MAGIC))
         self.pos += TRAILER.size
         self._f.flush()
         os.fsync(self._f.fileno())
@@ -397,36 +396,69 @@ def journal_path(path) -> str:
     return os.fspath(path) + ".weft-journal"
 
 
+BLOCK = 4096
+
+
+def journal_data_offset(cut: int) -> int:
+    """Where the tail bytes start in a journal: the first offset past the header with the same
+    remainder modulo 4096 as ``cut``, so filesystems that share extents (btrfs, XFS) can copy
+    the tail into place by reference."""
+    return JOURNAL_HEADER.size + (cut - JOURNAL_HEADER.size) % BLOCK
+
+
 class TailWriter(Writer):
     """Writes records that will replace a file from offset ``cut`` onward. The bytes go to a
-    sidecar journal first; ``apply`` copies them into place (see replay_journal)."""
+    sidecar journal first; ``replay_journal`` copies them into place."""
 
     def __init__(self, path, cut: int):
         self.path = os.fspath(path)
         self.cut = cut
         self._f = open(journal_path(path), "w+b")
-        self._f.write(b"\x00" * JOURNAL_HEADER.size)
+        self._f.write(b"\x00" * journal_data_offset(cut))
         self.pos = cut  # absolute offsets in the target file
+        self._crc = 0
+
+    def _put(self, b: bytes):
+        self._f.write(b)
+        self._crc = zlib.crc32(b, self._crc)
 
     def commit(self, manifest: dict):
         foot, payload = self._write_footer(manifest)
-        n = self.pos - self.cut
-        self._f.seek(JOURNAL_HEADER.size)
-        crc = 0
-        while chunk := self._f.read(1 << 22):
-            crc = zlib.crc32(chunk, crc)
         self._f.seek(0)
-        self._f.write(JOURNAL_HEADER.pack(JOURNAL_MAGIC, self.cut, n, crc, foot["offset"], foot["length"],
-                                          zlib.crc32(payload)))
+        self._f.write(JOURNAL_HEADER.pack(JOURNAL_MAGIC, self.cut, self.pos - self.cut, self._crc,
+                                          foot["offset"], foot["length"], zlib.crc32(payload)))
         self._f.flush()
         os.fsync(self._f.fileno())
         self._f.close()
         return foot
 
 
-def replay_journal(path) -> bool:
+def _copy_range(src, dst, n, src_off, dst_off):
+    """Copy ``n`` bytes between open files: by reference where the filesystem can (offsets
+    with the same block remainder), else in the kernel, else through a buffer."""
+    head = min(n, (-dst_off) % BLOCK)
+    if head:
+        os.pwrite(dst.fileno(), os.pread(src.fileno(), head, src_off), dst_off)
+    src_off, dst_off, n = src_off + head, dst_off + head, n - head
+    if hasattr(os, "copy_file_range"):
+        try:
+            while n:
+                k = os.copy_file_range(src.fileno(), dst.fileno(), n, src_off, dst_off)
+                if k <= 0:
+                    break
+                src_off, dst_off, n = src_off + k, dst_off + k, n - k
+        except OSError:
+            pass  # not supported here: copy the rest through a buffer
+    while n:
+        b = os.pread(src.fileno(), min(n, 1 << 22), src_off)
+        os.pwrite(dst.fileno(), b, dst_off)
+        src_off, dst_off, n = src_off + len(b), dst_off + len(b), n - len(b)
+
+
+def replay_journal(path, verify=True) -> bool:
     """Finish an interrupted in-place compaction. A journal is only trusted once complete
-    (its CRC checks); an incomplete journal means the target file was never touched."""
+    (its CRC checks); an incomplete journal means the target file was never touched.
+    ``verify=False`` skips the CRC pass, for the process that has just written the journal."""
     jp = journal_path(path)
     if not os.path.exists(jp):
         return False
@@ -435,20 +467,18 @@ def replay_journal(path) -> bool:
         ok = len(h) == JOURNAL_HEADER.size
         if ok:
             magic, cut, n, crc, fo, fl, fc = JOURNAL_HEADER.unpack(h)
-            ok = magic == JOURNAL_MAGIC
-        if ok:
+            d = journal_data_offset(cut)
+            ok = magic == JOURNAL_MAGIC and os.fstat(j.fileno()).st_size == d + n
+        if ok and verify:
+            j.seek(d)
             c = 0
             while chunk := j.read(1 << 22):
                 c = zlib.crc32(chunk, c)
-            ok = c == crc and j.tell() == JOURNAL_HEADER.size + n
+            ok = c == crc
         if ok:
-            j.seek(JOURNAL_HEADER.size)
             with open(path, "r+b") as f:
-                f.seek(cut)
-                while chunk := j.read(1 << 22):
-                    f.write(chunk)
-                f.truncate(cut + n)
-                f.flush()
+                f.truncate(cut)  # so the copy can share the journal's extents up to its end
+                _copy_range(j, f, n, d, cut)
                 os.fsync(f.fileno())
                 f.seek(16)
                 f.write(struct.pack("<QQI", fo, fl, fc))

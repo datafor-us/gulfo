@@ -1,5 +1,6 @@
 import io
 import math
+import os
 import struct
 
 import numpy as np
@@ -543,7 +544,7 @@ def test_interrupted_compaction_is_replayed(tmp_path):
     assert p.read_bytes() == orig and not (tmp_path / "j.weft.weft-journal").exists()
     # a crash after the journal is complete but mid-copy is finished on the next open
     real = C.replay_journal
-    C.replay_journal = lambda path: False
+    C.replay_journal = lambda path, verify=True: False
     try:
         import weft.file as WF
         WF.C.replay_journal = C.replay_journal
@@ -557,6 +558,53 @@ def test_interrupted_compaction_is_replayed(tmp_path):
     with weft.open(p) as f:
         assert np.array_equal(f["v"].read().data, np.where(mask, d, np.nan), equal_nan=True)
     assert not (tmp_path / "j.weft.weft-journal").exists() and p.stat().st_size < len(orig)
+
+
+
+def test_journal_tail_is_block_aligned_and_checked(tmp_path, monkeypatch):
+    """The journal's tail starts at the cut's offset within a 4096-byte block, so it can be
+    copied into place by reference; replay checks its CRC, survives a crash right after the
+    truncate, and falls back to a buffered copy without copy_file_range."""
+    g, mask = regular_grid()
+    d = np.round(RNG.random((2, 6, 70, 90)), 2).astype("float32")
+    exp = np.where(mask, d, np.nan)
+
+    def journaled(name):
+        p = tmp_path / name
+        with weft.create(p, g) as f:
+            f.create_array("v", "float32", axes={"year": np.arange(6)}, chunks=(2, 6, 64, 64)).append({"k": [1, 2]})
+        _session_writes(p, d, np.arange(6), [0, 1])
+        orig = p.read_bytes()
+        monkeypatch.setattr(C, "replay_journal", lambda path, verify=True: False)
+        weft.compact(p)
+        monkeypatch.undo()
+        jb = open(C.journal_path(p), "rb").read()
+        _, cut, n, *_ = C.JOURNAL_HEADER.unpack(jb[: C.JOURNAL_HEADER.size])
+        off = C.journal_data_offset(cut)
+        assert off % 4096 == cut % 4096 and len(jb) == off + n
+        return p, orig, cut
+
+    p, orig, cut = journaled("a.weft")
+    with open(p, "r+b") as fh:  # crashed after truncating, before the copy
+        fh.truncate(cut)
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, exp, equal_nan=True)
+    assert not os.path.exists(C.journal_path(p))
+
+    p, orig, cut = journaled("b.weft")
+    monkeypatch.delattr(os, "copy_file_range", raising=False)
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, exp, equal_nan=True)
+    monkeypatch.undo()
+
+    p, orig, cut = journaled("c.weft")
+    jp = C.journal_path(p)
+    jb = bytearray(open(jp, "rb").read())
+    jb[-100] ^= 0xFF  # a journal that doesn't check is discarded, the file untouched
+    open(jp, "wb").write(jb)
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, exp, equal_nan=True)
+    assert p.read_bytes() == orig and not os.path.exists(jp)
 
 
 # ---------------------------------------------------------------- collections

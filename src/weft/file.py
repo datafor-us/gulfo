@@ -1484,5 +1484,5 @@ def compact(src, dst=None, *, slack=0.01, merge=True, workers=None) -> dict:
     finally:
         s.close()
     if dst is None:
-        C.replay_journal(src)
+        C.replay_journal(src, verify=False)  # we have just written it
     return {"size_before": size, "size_after": after, "rewritten": after - cut}
