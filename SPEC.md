@@ -475,6 +475,10 @@ Why it matters: full-size axis chunks pad the last time chunk with NaN, which us
 - Records are only ever appended, never modified in place, except for the header's footer pointer (24 bytes) and an in-place tail rewrite with a journal (§4.3).
 - To commit, the writer writes the FOOT record and trailer, flushes them to stable storage, then rewrites the header's footer pointer.
 - A file whose trailer is missing or doesn't match the header is still valid up to the header's footer. Writers resuming such a file MUST truncate it to the end of that footer's trailer first.
+- Readers MUST check the CRC-32 of every record they read whole, and MUST report a mismatch as an error instead of returning the record's data. A partial table read (§2.5) is the only exception.
+- Readers MUST reject a file whose major version they don't support, and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes and flag bits they don't know.
+
+The `conformance/` directory holds files that exercise this specification, with the values a reader must decode from them and the files it must reject.
 
 ### 6.1 Remote reading
 

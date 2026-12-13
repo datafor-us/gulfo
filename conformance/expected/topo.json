@@ -1,0 +1,114 @@
+{
+ "arrays": {
+  "v": {
+   "dtype": "float32",
+   "dims": [
+    "entry",
+    "day",
+    "cell"
+   ],
+   "fill_value": "NaN",
+   "shape": [
+    [
+     3,
+     30,
+     152
+    ],
+    [
+     3,
+     30,
+     16
+    ],
+    [
+     3,
+     30,
+     4
+    ]
+   ],
+   "catalog": {
+    "scenario": {
+     "type": "string",
+     "values": [
+      "low",
+      "mid",
+      "high"
+     ]
+    },
+    "n": {
+     "type": "int64",
+     "values": [
+      1,
+      2,
+      3
+     ]
+    }
+   },
+   "axes": {
+    "day": {
+     "type": "date32",
+     "values": [
+      18628,
+      18629,
+      18630,
+      18631,
+      18632,
+      18633,
+      18634,
+      18635,
+      18636,
+      18637,
+      18638,
+      18639,
+      18640,
+      18641,
+      18642,
+      18643,
+      18644,
+      18645,
+      18646,
+      18647,
+      18648,
+      18649,
+      18650,
+      18651,
+      18652,
+      18653,
+      18654,
+      18655,
+      18656,
+      18657
+     ]
+    }
+   },
+   "extent": [
+    [
+     [
+      0,
+      30
+     ]
+    ],
+    [
+     [
+      0,
+      30
+     ]
+    ],
+    [
+     [
+      0,
+      30
+     ]
+    ]
+   ],
+   "data": [
+    "expected/topo.v.L0.npy",
+    "expected/topo.v.L1.npy",
+    "expected/topo.v.L2.npy"
+   ]
+  }
+ },
+ "grid": {
+  "href": "topo.grid.weft",
+  "fingerprint": "sha256:ecbeeadbc84aefedc2139f079c7b8510f54c7a290d602aa47215cdc4fd03735c"
+ }
+}

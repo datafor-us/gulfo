@@ -1,0 +1,169 @@
+{
+ "format": "weft",
+ "version": [
+  0,
+  1
+ ],
+ "cases": [
+  {
+   "name": "regular",
+   "kind": "file",
+   "path": "files/regular.weft",
+   "about": "embedded masked regular grid; int16/uint8/bool/float64 arrays; slices from windowed writes over two sessions; a catalog with every table type",
+   "expect": "expected/regular.json"
+  },
+  {
+   "name": "regular_compacted",
+   "kind": "file",
+   "path": "files/regular_compacted.weft",
+   "about": "regular.weft compacted: slices merged into chunks",
+   "expect": "expected/regular_compacted.json"
+  },
+  {
+   "name": "topology_grid",
+   "kind": "file",
+   "path": "files/topo.grid.weft",
+   "about": "grid-only file: irregular grid with arc-node topology, holes, islands, a cell without geometry, and overview levels",
+   "expect": "expected/topo.grid.json"
+  },
+  {
+   "name": "topology_data",
+   "kind": "file",
+   "path": "files/topo.weft",
+   "about": "float32 data on an external topology grid; date32 axis; one entry filled over three sessions (slices); NaN values",
+   "expect": "expected/topo.json"
+  },
+  {
+   "name": "polygons",
+   "kind": "file",
+   "path": "files/polygons.weft",
+   "about": "embedded irregular grid with overlapping cells stored as WKB; int32 array without axes; sum overviews",
+   "expect": "expected/polygons.json"
+  },
+  {
+   "name": "small",
+   "kind": "file",
+   "path": "files/small.weft",
+   "about": "a small regular file",
+   "expect": "expected/small.json"
+  },
+  {
+   "name": "ignorable",
+   "kind": "file",
+   "path": "files/ignorable.weft",
+   "expect": "expected/small.json",
+   "about": "small.weft plus an unknown record type, an unknown flag bit and nonzero reserved header bytes, all of which readers must ignore (§2.2, §6)"
+  },
+  {
+   "name": "uncommitted_tail",
+   "kind": "file",
+   "path": "files/uncommitted_tail.weft",
+   "expect": "expected/small.json",
+   "about": "small.weft followed by a partial record and no trailer, as left by a crashed append; the header's footer is still valid (§6)"
+  },
+  {
+   "name": "header_wins",
+   "kind": "file",
+   "path": "files/header_wins.weft",
+   "expect": "expected/small.json",
+   "about": "the trailer points at a newer footer than the header, as after a crash between writing the trailer and updating the header; the header wins (§2.1)"
+  },
+  {
+   "name": "bad_magic",
+   "kind": "error",
+   "path": "files/bad_magic.weft",
+   "stage": "open",
+   "about": "wrong magic bytes"
+  },
+  {
+   "name": "bad_version",
+   "kind": "error",
+   "path": "files/bad_version.weft",
+   "stage": "open",
+   "about": "major version 1 (§6)"
+  },
+  {
+   "name": "truncated",
+   "kind": "error",
+   "path": "files/truncated.weft",
+   "stage": "open",
+   "about": "cut short: the footer lies past the end (§6)"
+  },
+  {
+   "name": "not_a_footer",
+   "kind": "error",
+   "path": "files/not_a_footer.weft",
+   "stage": "open",
+   "about": "the header's footer pointer locates a record that isn't FOOT (§6)"
+  },
+  {
+   "name": "bad_footer_crc",
+   "kind": "error",
+   "path": "files/bad_footer_crc.weft",
+   "stage": "open",
+   "about": "a FOOT payload whose CRC doesn't match (§6)"
+  },
+  {
+   "name": "bad_chunk_crc",
+   "kind": "error",
+   "path": "files/bad_chunk_crc.weft",
+   "stage": "read",
+   "about": "one level-0 CHNK payload whose CRC doesn't match: opening succeeds, reading level 0 must fail (§6)",
+   "array": "v",
+   "level": 0
+  },
+  {
+   "name": "grid_mismatch",
+   "kind": "error",
+   "path": "files/mismatch.weft",
+   "stage": "open",
+   "about": "the external grid's fingerprint differs from the one the data file records (§1.5)"
+  },
+  {
+   "name": "collection",
+   "kind": "collection",
+   "path": "files/c.weftc",
+   "about": "collection index over three members sharing an external grid; one member's sorted axis is a prefix of the others' (§8)",
+   "expect": "expected/c.json"
+  },
+  {
+   "name": "collection_stale",
+   "kind": "collection_stale",
+   "path": "files/stale.weftc",
+   "array": "elev",
+   "about": "after indexing, s0.weft had values rewritten (its footer moved but its entries and axes didn't, so the index still holds) and s1.weft gained an entry (the index is stale for it). Collection entries 0-1 must read s0's new values; reading entry 2 must fail (§8.2)",
+   "readable": {
+    "entries": [
+     0,
+     1
+    ],
+    "data": "expected/stale.elev.entries01.npy"
+   },
+   "rejected": {
+    "entries": [
+     2
+    ]
+   }
+  },
+  {
+   "name": "journal_truncated",
+   "kind": "journal",
+   "path": "files/journal_truncated.weft",
+   "journal": "files/journal_truncated.weft.weft-journal",
+   "about": "an in-place compaction that crashed after truncating the file, before copying the journal's tail back. A reader must replay the journal (work on a copy): afterwards the journal is gone and the file has the given SHA-256",
+   "journal_valid": true,
+   "sha256_after": "93ebf91e02b8f479f0532770dce25e2ec28d956026a758a9e88fdf74f403a56d",
+   "data": "expected/journal.v.L0.npy"
+  },
+  {
+   "name": "journal_corrupt",
+   "kind": "journal",
+   "path": "files/journal_corrupt.weft",
+   "journal": "files/journal_corrupt.weft.weft-journal",
+   "about": "a journal whose CRC doesn't check, so the compaction never modified the file. A reader must delete the journal (work on a copy) and read the file as it is",
+   "journal_valid": false,
+   "sha256_after": "51e09cc55fcb69324bd1b59415cdb284f9945242e94d9b07df2ce3432b2d6698",
+   "data": "expected/journal.v.L0.npy"
+  }
+ ]
+}

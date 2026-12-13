@@ -1,0 +1,72 @@
+{
+ "members": [
+  "c0.weft",
+  "c1.weft",
+  "c2.weft"
+ ],
+ "arrays": {
+  "elev": {
+   "levels": 2,
+   "catalog": {
+    "run": {
+     "type": "int64",
+     "values": [
+      10,
+      11,
+      12,
+      13,
+      14
+     ]
+    },
+    "tag": {
+     "type": "string",
+     "values": [
+      "r10",
+      "r11",
+      "r12",
+      "r13",
+      "r14"
+     ]
+    },
+    "__member": {
+     "type": "int32",
+     "values": [
+      0,
+      0,
+      1,
+      2,
+      2
+     ]
+    },
+    "__entry": {
+     "type": "int64",
+     "values": [
+      0,
+      1,
+      0,
+      0,
+      1
+     ]
+    }
+   },
+   "axes": {
+    "year": {
+     "type": "int16",
+     "values": [
+      2030,
+      2031,
+      2032,
+      2033,
+      2034,
+      2035
+     ]
+    }
+   },
+   "data": [
+    "expected/c.elev.L0.npy",
+    "expected/c.elev.L1.npy",
+    "expected/c.elev.L2.npy"
+   ]
+  }
+ }
+}

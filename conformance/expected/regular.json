@@ -1,0 +1,394 @@
+{
+ "arrays": {
+  "cls": {
+   "dtype": "uint8",
+   "dims": [
+    "entry",
+    "y",
+    "x"
+   ],
+   "fill_value": 255,
+   "shape": [
+    [
+     3,
+     40,
+     56
+    ],
+    [
+     3,
+     20,
+     28
+    ],
+    [
+     3,
+     10,
+     14
+    ]
+   ],
+   "catalog": {
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2,
+      3
+     ]
+    }
+   },
+   "axes": {},
+   "extent": [
+    [
+     [
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      0,
+      1
+     ]
+    ]
+   ],
+   "data": [
+    "expected/regular.cls.L0.npy",
+    "expected/regular.cls.L1.npy",
+    "expected/regular.cls.L2.npy"
+   ]
+  },
+  "f64": {
+   "dtype": "float64",
+   "dims": [
+    "entry",
+    "y",
+    "x"
+   ],
+   "fill_value": "NaN",
+   "shape": [
+    [
+     2,
+     40,
+     56
+    ],
+    [
+     2,
+     20,
+     28
+    ],
+    [
+     2,
+     10,
+     14
+    ]
+   ],
+   "catalog": {
+    "id": {
+     "type": "int64",
+     "values": [
+      10,
+      1099511627776
+     ]
+    },
+    "u": {
+     "type": "uint8",
+     "values": [
+      0,
+      255
+     ]
+    },
+    "x": {
+     "type": "float64",
+     "values": [
+      1.5,
+      -0.0
+     ]
+    },
+    "ok": {
+     "type": "bool",
+     "values": [
+      true,
+      false
+     ]
+    },
+    "label": {
+     "type": "string",
+     "values": [
+      "plain",
+      null
+     ]
+    },
+    "note": {
+     "type": "string",
+     "values": [
+      "naïve ☃",
+      "日本語"
+     ]
+    },
+    "blob": {
+     "type": "binary",
+     "values": [
+      "00ff",
+      ""
+     ]
+    },
+    "day": {
+     "type": "date32",
+     "values": [
+      -1,
+      19782
+     ]
+    },
+    "at": {
+     "type": "timestamp[us]",
+     "values": [
+      1577880000000000,
+      0
+     ]
+    },
+    "dur": {
+     "type": "duration[ms]",
+     "values": [
+      1500,
+      -86400000
+     ]
+    },
+    "tags": {
+     "type": "list<int32>",
+     "values": [
+      [
+       1,
+       2,
+       3
+      ],
+      []
+     ]
+    },
+    "nested": {
+     "type": "list<list<string>>",
+     "values": [
+      [
+       [
+        "a"
+       ],
+       []
+      ],
+      [
+       [
+        "b",
+        "c"
+       ]
+      ]
+     ]
+    }
+   },
+   "axes": {},
+   "extent": [
+    [
+     [
+      0,
+      1
+     ]
+    ],
+    [
+     [
+      0,
+      1
+     ]
+    ]
+   ],
+   "data": [
+    "expected/regular.f64.L0.npy",
+    "expected/regular.f64.L1.npy",
+    "expected/regular.f64.L2.npy"
+   ]
+  },
+  "flag": {
+   "dtype": "bool",
+   "dims": [
+    "entry",
+    "k",
+    "y",
+    "x"
+   ],
+   "fill_value": null,
+   "shape": [
+    [
+     2,
+     4,
+     40,
+     56
+    ],
+    [
+     2,
+     4,
+     20,
+     28
+    ],
+    [
+     2,
+     4,
+     10,
+     14
+    ]
+   ],
+   "catalog": {
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {
+    "k": {
+     "type": "string",
+     "values": [
+      "d",
+      "a",
+      "c",
+      "b"
+     ]
+    }
+   },
+   "extent": [
+    [
+     [
+      0,
+      4
+     ]
+    ],
+    [
+     [
+      0,
+      4
+     ]
+    ]
+   ],
+   "data": [
+    "expected/regular.flag.L0.npy",
+    "expected/regular.flag.L1.npy",
+    "expected/regular.flag.L2.npy"
+   ]
+  },
+  "i16": {
+   "dtype": "int16",
+   "dims": [
+    "entry",
+    "year",
+    "y",
+    "x"
+   ],
+   "fill_value": -32768,
+   "shape": [
+    [
+     3,
+     6,
+     40,
+     56
+    ],
+    [
+     3,
+     6,
+     20,
+     28
+    ],
+    [
+     3,
+     6,
+     10,
+     14
+    ]
+   ],
+   "catalog": {
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2,
+      3
+     ]
+    },
+    "name": {
+     "type": "string",
+     "values": [
+      "x",
+      "y",
+      "z"
+     ]
+    }
+   },
+   "axes": {
+    "year": {
+     "type": "int16",
+     "values": [
+      2000,
+      2001,
+      2002,
+      2003,
+      2004,
+      2005
+     ]
+    }
+   },
+   "extent": [
+    [
+     [
+      0,
+      6
+     ]
+    ],
+    [
+     [
+      0,
+      6
+     ]
+    ],
+    [
+     [
+      0,
+      6
+     ]
+    ]
+   ],
+   "data": [
+    "expected/regular.i16.L0.npy",
+    "expected/regular.i16.L1.npy",
+    "expected/regular.i16.L2.npy"
+   ]
+  }
+ },
+ "grid": {
+  "type": "regular",
+  "fingerprint": "sha256:3e8a448200e6e11d3ba1642e3564cb5430f9fc86ea3109fa1a36a1905307adf9",
+  "levels": [
+   {
+    "shape": [
+     40,
+     56
+    ],
+    "mask": "expected/regular.mask.L0.npy"
+   },
+   {
+    "shape": [
+     20,
+     28
+    ],
+    "mask": "expected/regular.mask.L1.npy"
+   },
+   {
+    "shape": [
+     10,
+     14
+    ],
+    "mask": "expected/regular.mask.L2.npy"
+   }
+  ]
+ }
+}

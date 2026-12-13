@@ -135,3 +135,5 @@ Remote files are read-only. Don't compact a file in place while it is being serv
 ```sh
 uv run pytest
 ```
+
+`conformance/` holds a corpus of weft files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that weft passes it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run python conformance/generate.py`.

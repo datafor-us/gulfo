@@ -20,3 +20,8 @@ dist/
 .idea/
 *.swp
 .DS_Store
+
+# ...except the conformance corpus
+!/conformance/files/*.weft
+!/conformance/files/*.weftc
+!/conformance/files/*.weft-journal

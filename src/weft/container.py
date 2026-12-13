@@ -135,6 +135,8 @@ def pack_record(rtype: bytes, payload: bytes) -> bytes:
 
 
 def unpack_record(b: bytes, verify=True) -> tuple[bytes, bytes]:
+    if len(b) < RECORD_HEADER.size:
+        raise FormatError("truncated record")
     rtype, n, crc = RECORD_HEADER.unpack_from(b, 0)
     payload = b[RECORD_HEADER.size : RECORD_HEADER.size + n]
     if len(payload) != n:

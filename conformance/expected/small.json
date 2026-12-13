@@ -1,0 +1,85 @@
+{
+ "arrays": {
+  "v": {
+   "dtype": "int32",
+   "dims": [
+    "entry",
+    "t",
+    "y",
+    "x"
+   ],
+   "fill_value": -1,
+   "shape": [
+    [
+     2,
+     3,
+     20,
+     30
+    ],
+    [
+     2,
+     3,
+     10,
+     15
+    ]
+   ],
+   "catalog": {
+    "k": {
+     "type": "int64",
+     "values": [
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {
+    "t": {
+     "type": "int64",
+     "values": [
+      0,
+      1,
+      2
+     ]
+    }
+   },
+   "extent": [
+    [
+     [
+      0,
+      3
+     ]
+    ],
+    [
+     [
+      0,
+      3
+     ]
+    ]
+   ],
+   "data": [
+    "expected/small.v.L0.npy",
+    "expected/small.v.L1.npy"
+   ]
+  }
+ },
+ "grid": {
+  "type": "regular",
+  "fingerprint": "sha256:c4a44ca2e3230f4c4d2ba100e87297b735a5eafc1fd9ec781f39336f8090bfb3",
+  "levels": [
+   {
+    "shape": [
+     20,
+     30
+    ],
+    "mask": null
+   },
+   {
+    "shape": [
+     10,
+     15
+    ],
+    "mask": null
+   }
+  ]
+ }
+}
