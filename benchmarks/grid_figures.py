@@ -1,0 +1,175 @@
+"""Irregular-grid figures in SPEC.md §2.5 (tables), §3.3 (cells), §3.4 (overviews) and §3.5
+(topology), on a synthetic 100,000-polygon coverage (see synthetic.py).
+
+    uv run python benchmarks/grid_figures.py [OUT_DIR]
+
+Takes a few minutes; most of it is building overviews and cleaning.
+"""
+
+import os
+import sys
+import time
+from unittest import mock
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import shapely
+
+import weft
+from weft import grid as G
+from weft import table as WT
+
+sys.path.insert(0, os.path.dirname(__file__))
+import synthetic as S
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/weft-bench"
+os.makedirs(OUT, exist_ok=True)
+
+
+def mb(n):
+    return f"{n / 1e6:.2f} MB"
+
+
+def parquet(tbl, **kw):
+    sink = pa.BufferOutputStream()
+    pq.write_table(tbl, sink, compression="zstd", compression_level=9, **kw)
+    return sink.getvalue().to_pybytes()
+
+
+def timed(fn, reps=5):
+    best = float("inf")
+    for _ in range(reps):
+        t0 = time.perf_counter()
+        fn()
+        best = min(best, time.perf_counter() - t0)
+    return best
+
+
+def build(ids, geoms, path, encoding):
+    g = weft.IrregularGrid.from_geometries(ids, geoms, S.CRS, geometry_encoding=encoding, quantum=S.QUANTUM)
+    weft.write_grid(path, g).close()
+    return g
+
+
+t0 = time.perf_counter()
+ids, geoms = S.coverage(100_000)
+print(f"coverage: {len(geoms):,} cells, {shapely.get_num_coordinates(geoms).sum():,} vertices "
+      f"({time.perf_counter() - t0:.0f} s)")
+
+# --- §3.5 cleaning
+dids, dgeoms = S.digitize(ids, geoms)
+bad = ~shapely.is_empty(shapely.coverage_invalid_edges(dgeoms))
+t0 = time.perf_counter()
+clean = G.clean_coverage(dgeoms, quantum=S.QUANTUM)
+gone = shapely.is_missing(clean)
+have = ~gone
+change = shapely.hausdorff_distance(dgeoms[have], clean[have])
+area = shapely.area(dgeoms[gone])
+print(f"cleaning: {bad.sum()} of {len(dgeoms):,} cells have mismatched edges; median boundary change "
+      f"{np.median(change):.3g} m (95th percentile {np.percentile(change, 95):.3g} m); {gone.sum()} cells vanish "
+      f"(areas {area.min():.2f}–{area.max():.2f} m²) ({time.perf_counter() - t0:.0f} s)")
+
+# --- §3.5 sizes, §3.4 overviews
+topo_path, poly_path = f"{OUT}/synthetic_topo.grid.weft", f"{OUT}/synthetic_poly.grid.weft"
+t0 = time.perf_counter()
+gt = build(ids, geoms, topo_path, "topology")
+print(f"topology grid: {gt.levels} overview levels, counts {gt.counts} ({time.perf_counter() - t0:.0f} s)")
+gp = build(ids, geoms, poly_path, "polygons")
+with mock.patch.object(G.shapely, "buffer", lambda g, *a, **k: g):  # overviews without the closing
+    gn = build(ids, geoms, f"{OUT}/synthetic_poly_noclose.grid.weft", "polygons")
+
+ft, fp, fn = weft.open(topo_path).grid, weft.open(poly_path).grid, weft.open(f"{OUT}/synthetic_poly_noclose.grid.weft").grid
+
+
+def rec(g, lv, key="cells"):
+    return g._reader.record(g._cells_ref(lv, key))
+
+
+arcs0 = rec(ft, 0, "arcs")
+n_vertices = int(np.frombuffer(arcs0[8:16], "<u8")[0])
+poly_vertices = int(shapely.get_num_coordinates(geoms).sum())
+print(f"sizes: polygons {mb(os.path.getsize(poly_path))}, topology {mb(os.path.getsize(topo_path))}; "
+      f"level-0 arcs {mb(len(arcs0))} for {n_vertices:,} vertices ({len(arcs0) / n_vertices:.1f} B/vertex; "
+      f"independent polygons have {poly_vertices:,})")
+t = timed(lambda: weft.open(topo_path).grid.geometries(0), reps=3)
+print(f"decoding level 0 of the topology grid to shapely: {t:.2f} s")
+
+small_ids, small = S.coverage(2_000, seed=3)
+build(small_ids, small, f"{OUT}/small_poly.grid.weft", "polygons")
+build(small_ids, small, f"{OUT}/small_topo.grid.weft", "topology")
+print(f"{len(small):,}-cell grid: polygons {mb(os.path.getsize(f'{OUT}/small_poly.grid.weft'))}, "
+      f"topology {mb(os.path.getsize(f'{OUT}/small_topo.grid.weft'))}")
+
+top = ft.levels
+tg = ft.geometries(top)
+parent = np.arange(ft.counts[0])
+for lv in range(1, top + 1):
+    parent = np.where(parent >= 0, ft.parent(lv)[np.maximum(parent, 0)], -1)
+l0 = ft.geometries(0)
+ok = ~shapely.is_missing(l0)
+exact = np.array([shapely.coverage_union_all(l0[ok & (parent == c)]) for c in range(ft.counts[top])], dtype=object)
+disp = shapely.area(shapely.symmetric_difference(tg, exact)).sum() / shapely.area(exact).sum()
+print(f"topology overviews: valid coverage at every level: "
+      f"{all(shapely.coverage_is_valid(ft.geometries(lv)[~shapely.is_missing(ft.geometries(lv))]) for lv in range(top + 1))}; "
+      f"top level {ft.counts[top]} cells, {shapely.get_num_coordinates(tg).sum():,} vertices, "
+      f"{disp:.1%} area displacement")
+
+
+def overview_bytes(g):
+    return sum(len(rec(g, lv)) for lv in range(1, g.levels + 1))
+
+
+print(f"polygon overviews: {fp.levels} levels {mb(overview_bytes(fn))} without the closing, "
+      f"{mb(overview_bytes(fp))} with it; top level ({fp.counts[-1]} cells) {mb(len(rec(fn, fn.levels)))} -> "
+      f"{mb(len(rec(fp, fp.levels)))}")
+
+# --- §2.5 why not Parquet
+tot_w = tot_p = 0
+for lv in range(ft.levels + 1):
+    blob = rec(ft, lv)
+    tbl = WT.decode(blob)
+    pb = parquet(tbl)
+    tot_w, tot_p = tot_w + len(blob), tot_p + len(pb)
+    if lv == 0:
+        floats = [c for c in tbl.column_names if pa.types.is_floating(tbl.schema.field(c).type)]
+        tuned = parquet(tbl, use_dictionary=False,
+                        column_encoding={**dict.fromkeys(floats, "BYTE_STREAM_SPLIT"), "id": "DELTA_BINARY_PACKED"})
+        tw = timed(lambda b=blob: WT.decode(b))
+        tp = timed(lambda b=pb: pq.read_table(pa.BufferReader(b)))
+        print(f"level-0 cells table: {mb(len(blob))} vs Parquet+zstd {mb(len(pb))} "
+              f"({mb(len(tuned))} with byte-stream-split and delta); decode {tw * 1e3:.0f} ms vs {tp * 1e3:.0f} ms")
+print(f"all {ft.levels + 1} levels: {mb(tot_w)} vs {mb(tot_p)}")
+cat = pa.table({"run": pa.array([1, 2, 3, 4], pa.int64()), "scenario": ["low", "low", "high", "high"],
+                "model": ["A", "B", "A", "B"], "start": pa.array([2030] * 4, pa.int32()),
+                "note": ["", None, "rerun", None]})
+for k in (1, 4):
+    t = cat.slice(0, k)
+    print(f"catalog of {k} row(s): {len(WT.encode(t))} B vs Parquet {len(parquet(t))} B")
+
+# --- §3.3 snapped representative points
+xy = gt._build["pts"]
+raw = G._rep_points(gt._build["geoms"])  # not snapped
+
+
+def col(name, v):
+    return len(WT.encode(pa.table({name: pa.array(v, pa.float64())})))
+
+
+snapped_xy = col("x", xy[:, 0]) + col("y", xy[:, 1])
+raw_xy = col("x", raw[:, 0]) + col("y", raw[:, 1])
+print(f"representative points: x and y {mb(raw_xy)} unsnapped, {mb(snapped_xy)} snapped; level-0 table "
+      f"{mb(len(rec(ft, 0)) - snapped_xy + raw_xy)} -> {mb(len(rec(ft, 0)))}; "
+      f"{np.mean(np.all(xy == np.rint(xy * 100) / 100, axis=1) | np.isnan(xy[:, 0])):.2%} on the quantum")
+
+# ... and as integers in units of the quantum instead of float64
+q, (ox, oy) = ft.topology["quantum"], ft.topology["origin"]
+as_float = as_int = 0
+for lv in range(ft.levels + 1):
+    t = ft.cells(lv)
+    for c, base in (("xmin", ox), ("xmax", ox), ("ymin", oy), ("ymax", oy), ("x", ox), ("y", oy)):
+        v = t.column(c).to_numpy(zero_copy_only=False)
+        n = np.where(np.isnan(v), 0, np.rint((np.nan_to_num(v) - base) / q)).astype(np.int64)
+        as_float += col(c, v)
+        as_int += len(WT.encode(pa.table({c: pa.array(n)})))
+print(f"bounds and points, all levels: {mb(as_float)} as float64, {mb(as_int)} as integers")

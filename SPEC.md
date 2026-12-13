@@ -44,7 +44,7 @@ An array is an N-dimensional block of values with dimensions
 - **axes**: zero or more named dimensions shared by every entry, such as `calendar_day`, `calendar_year` or `asset_type`. Each axis has a list of values, its **coordinate** (§1.4). Axes are normally declared in full when the array is created, and entries are filled in over time (§4.2). Each entry records, per axis, the range of positions written so far (its **extent**). An array with no axes stores one map per entry.
 - **spatial**: `(y, x)` for regular grids and `(cell,)` for irregular grids. **One entry at one position on every axis always covers every cell**, and cells are never listed in the catalog.
 
-Example: flood damage for one run, five asset types and six decades on 126,174 polygons. Its dims are `(entry, asset_type, calendar_year, cell)` with shape `(1, 5, 6, 126174)` and a one-row catalog. Daily model output is `(entry, calendar_day, cell)`; an annual habitat raster is `(entry, calendar_year, y, x)`; a land-cover class map is `(entry, y, x)`.
+Example: flood damage for one run, five asset types and six decades on 100,000 polygons. Its dims are `(entry, asset_type, calendar_year, cell)` with shape `(1, 5, 6, 100000)` and a one-row catalog. Daily model output is `(entry, calendar_day, cell)`; an annual habitat raster is `(entry, calendar_year, y, x)`; a land-cover class map is `(entry, y, x)`.
 
 Each array has one **dtype** (`int8|16|32|64`, `uint8|16|32|64`, `float32|64`, `bool`) and a **fill value**. Cells that are missing, masked out, or in chunks that were never written read back as the fill value.
 
@@ -188,7 +188,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
       "dims": ["entry", "calendar_day", "cell"],
       "axes": [{"name": "calendar_day", "dtype": "date32", "sorted": true,
                 "values": {"offset": 123, "length": 4400}}],
-      "shape": [4, 1096, 1657],
+      "shape": [4, 1096, 2000],
       "chunks": [1, 366, 256],
       "catalog": {"offset": 456, "length": 2048},
       "extent": {"offset": 500, "length": 40},
@@ -247,7 +247,7 @@ Writers choose each part's pipeline; the reference writer tries `[delta(axis 0),
 
 Because column sizes are in the header, a reader can fetch a subset of columns with two range reads: the start of the payload (header), then those columns' byte ranges. Such a partial read doesn't check the record's CRC, which covers the whole payload.
 
-**Why not Parquet.** On the 126,174-cell test grid, the level-0 `cells` table is 3.97 MB in this encoding against 8.96 MB as Parquet with zstd (6.52 MB with Parquet's byte-stream-split and delta encodings), and decodes in 10 ms against 51 ms. All seven levels take 5.23 MB against 12.0 MB. Catalogs of a few rows are 250–320 bytes against 1.4–2.9 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
+**Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.67 MB in this encoding against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 7 ms against 10–12 ms. All six levels take 2.99 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
 
 ---
 
@@ -258,9 +258,9 @@ Because column sizes are in the header, a reader can fetch a subset of columns w
 ```json
 {
   "type": "regular",
-  "crs": "EPSG:26915",
-  "transform": [480.0, 0.0, 404710.0, 0.0, -480.0, 3374680.0],
-  "shape": [365, 1052],
+  "crs": "EPSG:32615",
+  "transform": [100.0, 0.0, 500000.0, 0.0, -100.0, 3260000.0],
+  "shape": [600, 1000],
   "mask": {"offset": ..., "length": ...} | null,
   "levels": 3,
   "fingerprint": "sha256:..."
@@ -274,15 +274,15 @@ Because column sizes are in the header, a reader can fetch a subset of columns w
 ```json
 {
   "type": "irregular",
-  "crs": "EPSG:26915",
+  "crs": "EPSG:32615",
   "geometry_encoding": "topology",
-  "topology": {"quantum": 0.0001, "origin": [410201.5093, 3205487.1614]},
-  "count": 126174,
+  "topology": {"quantum": 0.01, "origin": [499947.9, 3199948.69]},
+  "count": 100000,
   "cells": {"offset": ..., "length": ...},
   "arcs": {"offset": ..., "length": ...},
   "order": {"curve": "hilbert", "bits": 16, "bounds": [x0, y0, x1, y1]},
   "levels": [
-    {"count": 30641, "parent": {"offset": ..., "length": ...},
+    {"count": 9267, "parent": {"offset": ..., "length": ...},
      "cells": {"offset": ..., "length": ...}, "arcs": {"offset": ..., "length": ...}},
     ...
   ],
@@ -301,7 +301,7 @@ Because column sizes are in the header, a reader can fetch a subset of columns w
 | `x`, `y` | float64 | representative point (inside the polygon); with `topology`, writers SHOULD put it on the quantum grid where that keeps it inside |
 | `xmin`, `ymin`, `xmax`, `ymax` | float64 | bounding box, used for spatial queries |
 
-With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers. On a 112,318-cell coverage, snapping the representative point took `x` and `y` from 1.17 MB to 0.67 MB, and the level-0 table from 4.07 MB to 3.57 MB. Integer columns would save under 1% more, so the columns stay float64.
+With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers. On the synthetic 100,000-cell grid, snapping the representative point took `x` and `y` from 0.80 MB to 0.41 MB, and the level-0 table from 3.06 MB to 2.67 MB. Integer columns would save under 0.1% more, so the columns stay float64.
 
 With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to (§3.5). The `polygons` encoding has no `arcs` and stores each cell's polygon independently; it is for grids that aren't valid coverages.
 
@@ -327,9 +327,9 @@ The geometry of an overview cell is for **display**; the `area` column always ho
 3. runs a coverage clean with gap width `2·tol`, which gives the dropped areas to the neighbour with the longest shared border;
 4. runs a coverage simplification with tolerance `tol = sqrt(mean cell area) / 50`, which simplifies each shared boundary once, so neighbours stay matched.
 
-On a 126,174-polygon test grid this gives valid coverages at all six levels. The top level has 21 cells, 2,745 vertices and 1.1% area displacement. An overview cell whose generalized geometry vanishes (all its parts were slivers) has null geometry but keeps its area.
+On the synthetic 100,000-polygon grid this gives valid coverages at all six levels. The top level has 40 cells, 3,105 vertices and 1.3% area displacement (the area of the symmetric difference from the union of the cell's level-0 cells). An overview cell whose generalized geometry vanishes (all its parts were slivers) has null geometry but keeps its area.
 
-*Polygon grids.* The reference writer takes the union of its children's geometry, applies a morphological closing (buffer by `+tol` then `-tol`) and simplifies with tolerance `tol = sqrt(mean cell area at that level) / 50`. The closing removes slivers, small parts and holes, which otherwise dominate the vertex count of coarse levels. On the same grid it cut the six overview levels from 20.8 MB to 11.6 MB, and the 21-cell top level from 2.3 MB to 0.04 MB. As a result, polygon-grid overview cells MAY overlap slightly and need not tile exactly.
+*Polygon grids.* The reference writer takes the union of its children's geometry, applies a morphological closing (buffer by `+tol` then `-tol`) and simplifies with tolerance `tol = sqrt(mean cell area at that level) / 50`. The closing removes slivers, small parts and holes, which otherwise dominate the vertex count of coarse levels. On the same grid it cut the five overview levels from 3.35 MB to 2.55 MB, and the 40-cell top level from 0.41 MB to 0.02 MB. As a result, polygon-grid overview cells MAY overlap slightly and need not tile exactly.
 
 ### 3.5 Topology encoding
 
@@ -339,9 +339,9 @@ A **coverage** is a set of polygons that don't overlap and whose shared boundari
 - **Arcs.** The boundary is split into arcs at **nodes**: vertices where three or more boundary edges meet, or where the pair of cells on either side of the boundary changes. A ring with no node is a single closed arc. The `arcs` BLOB is `u64 n_arcs`, `u64 n_vertices`, `u64 len(L)`, then `L` (the vertex count of each arc, as `int64` encoded with the pipeline `[pcodec]`), then `C` (all arc vertices concatenated, as a `(2, n_vertices)` `int64` array, x row then y row, encoded with `[delta(axis 1), pcodec]`). Codec steps are as in §5.
 - **Faces.** A cell's `faces` value lists its polygons, each a list of rings (exterior first, then holes), and each ring a list of arc references. Reference `i ≥ 0` means arc `i` forward; `i < 0` means arc `~i` (`-i-1`) reversed. A ring is the concatenation of its arcs, with each arc's last vertex dropped (it is the next arc's first) and the ring closed at the end. Exteriors are counter-clockwise and holes clockwise.
 
-**Cleaning.** Real grids are often *not* valid coverages: the 126,174-polygon test grid has 560 cells with mismatched edges, and a 1,657-polygon grid has 1,240. Making them valid is a **preprocessing** step done before the dataset is created, and its output becomes the canonical grid. The reference implementation (`clean_coverage`) runs GEOS `CoverageCleaner`, which gives overlaps and narrow gaps to the neighbour with the longest shared border, then snaps to `quantum`. On the larger grid the median boundary change is 0. 88 degenerate cells (areas of 0–1 m²) vanish; they are kept as cells with no geometry, so their ids stay valid.
+**Cleaning.** Polygon layers are often *not* valid coverages: editing leaves cells slightly out of line with their neighbours, and slivers overlapping them. Making them valid is a **preprocessing** step done before the dataset is created, and its output becomes the canonical grid. The reference implementation (`clean_coverage`) runs GEOS `CoverageCleaner`, which gives overlaps and narrow gaps to the neighbour with the longest shared border, then snaps to `quantum`. In a synthetic test, the 100,000-polygon grid with 0.5% of its cells shifted by 5–50 cm and 100 slivers of under 1 m² added has 2,224 cells with mismatched edges. Cleaning leaves the boundaries of over 95% of the cells unchanged. The 100 slivers (0.04–0.92 m²) vanish; vanished cells are kept as cells with no geometry, so their ids stay valid.
 
-**Sizes.** Shared boundaries are stored once (about half the vertices of independent polygons), and integer deltas compress well. On the 126,174-cell grid (6 levels) the grid file shrinks from 53.8 MB with `polygons` to 33.4 MB; level-0 arcs are 15.9 MB, about 5 bytes per vertex. The 1,657-cell grid shrinks from 5.8 MB to 2.1 MB. Decoding all of the larger grid's level 0 to shapely takes 0.6 s.
+**Sizes.** Shared boundaries are stored once (here 2.23 million vertices against 3.95 million in independent polygons), and integer deltas compress well. On the synthetic 100,000-cell grid (6 levels) the grid file shrinks from 23.7 MB with `polygons` to 11.4 MB; level-0 arcs are 7.1 MB, about 3.2 bytes per vertex. A synthetic 2,000-cell grid shrinks from 2.85 MB to 0.92 MB. Decoding all of the larger grid's level 0 to shapely takes about 0.44 s.
 
 ### 3.6 Fingerprint
 
@@ -360,11 +360,11 @@ Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), appl
 
 `chunks` gives the chunk shape for every dimension. Chunk `(c0, c1, …)` covers indexes `[ci·chunks[i], min((ci+1)·chunks[i], shape[i]))` on the spatial axes, and `[ci·chunks[i], (ci+1)·chunks[i])` on the entry axis and the named axes (§2.3). Overview level `k` uses the same chunk shape over that level's spatial shape.
 
-**Guidance:** for an ensemble read both as maps and as time series, choose chunks that hold a long run of time steps (all of a short categorical axis) and a moderate spatial block. For example, `(1, 366, 256)` for daily data on 1,657 polygons, `(1, 5, 6, 8192)` for five asset types × six decades on 126,174 polygons, or `(1, 13, 256, 256)` for annual rasters. Aim for 0.5–8 MB per uncompressed chunk.
+**Guidance:** for an ensemble read both as maps and as time series, choose chunks that hold a long run of time steps (all of a short categorical axis) and a moderate spatial block. For example, `(1, 366, 256)` for daily data on 2,000 polygons, `(1, 5, 6, 8192)` for five asset types × six decades on 100,000 polygons, or `(1, 13, 256, 256)` for annual rasters. Aim for 0.5–8 MB per uncompressed chunk.
 
 **Chunk depth.** Deeper chunks (more entries or time steps per chunk) compress somewhat better and need fewer records per time-series read. They cost more in other ways:
 
-- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 1% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
+- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 2% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
 - *Long time chunks.* Writes that fill part of a chunk are stored as slices until compaction (§4.2), so the time chunk can be much longer than a typical delivery. Until then, reading the chunk costs one more record per slice, and the file is larger, because slices use a fast pipeline. Compaction decodes and re-encodes each chunk with slices, so its cost grows with the chunk size.
 
 Compact a file (with merging) before publishing it.
@@ -435,13 +435,13 @@ A **slice index page** is zstd-compressed `i64` rows of `3·d + 2` values: chunk
 
 A commit that writes only slices into an entry chunk rewrites only its slice index page, and the chunk index page keeps its ref and its `n_j`. The directory is rewritten at every commit; it has one small row per entry chunk.
 
-For a 9000×19000 raster with chunks `(1, 15, 512, 512)`, 55 years and 8 levels, one entry has 2,168 chunks over its levels, about 10 KB of chunk index pages. A run written one year per session has about 19,000 slices before compaction (13,000 at level 0), about 170 KB of slice index pages. With 300 such runs in one file, a session that writes one year of one run commits about 0.13 MB of index (1.9 MB with a single index BLOB per level, 38 MB with uncompacted slices), and a read of one run loads one page per level. Splitting runs into separate files (§8.1) is still useful for concurrent writers and for compacting a run on its own.
+For the synthetic 3072×4096 raster of `benchmarks/raster_figures.py`, with chunks `(1, 15, 512, 512)`, 45 years and 5 levels, one entry has 186 chunks over its levels, 1.5 KB of chunk index pages. A run written one year per session has 2,790 slices before compaction (1,980 at level 0), 23.8 KB of slice index pages. With 300 such runs in one file, a session that writes one year of one run commits about 0.04 MB of index (0.2 MB with a single index BLOB per level, 7 MB with uncompacted slices), and a read of one run loads one page per level. Splitting runs into separate files (§8.1) is still useful for concurrent writers and for compacting a run on its own.
 
 ---
 
 ## 5. Codecs
 
-All codecs are **lossless**. An array declares a list of **pipelines**. Each chunk records which pipeline encoded it (§2.3). A writer MAY try every pipeline and keep the smallest result. By default the reference writer ranks them instead: it estimates each pipeline's size with zstd at level 1 (pipelines without zstd are encoded as they are), encodes in full only those within 10% of the best estimate, and uses the last pipeline only when no other applies. On test data this was about 3× faster than trying every pipeline and within 0.01% of its size. When compaction merges a chunk whose predecessor along the delta axis is already stored and isn't being merged, the reference writer reuses that chunk's pipeline without ranking, unless the result is more than 25% larger per value. On a 55-year raster 99% of chunks chose the same pipeline as the time block before them. The array's `codec_selection` (§2.4) records the mode: `"ranked"`, `"smallest"` (try every pipeline) or `"first"` (the first that applies). Slices use the first pipeline that applies (§4.2), so writers SHOULD list first the pipeline expected to win most chunks; for integer arrays with a time axis, the reference writer lists `delta` + `pcodec` first. An array MAY declare a single pipeline, which makes compaction faster at some cost in size. A pipeline is a list of steps in three phases:
+All codecs are **lossless**. An array declares a list of **pipelines**. Each chunk records which pipeline encoded it (§2.3). A writer MAY try every pipeline and keep the smallest result. By default the reference writer ranks them instead: it estimates each pipeline's size with zstd at level 1 (pipelines without zstd are encoded as they are), encodes in full only those within 10% of the best estimate, and uses the last pipeline only when no other applies. On the synthetic raster of `benchmarks/raster_figures.py` this took 0.6× the time of trying every pipeline and was within 0.05% of its size. When compaction merges a chunk whose predecessor along the delta axis is already stored and isn't being merged, the reference writer reuses that chunk's pipeline without ranking, unless the result is more than 25% larger per value. On the same raster every chunk chose the same pipeline as the time block before it. The array's `codec_selection` (§2.4) records the mode: `"ranked"`, `"smallest"` (try every pipeline) or `"first"` (the first that applies). Slices use the first pipeline that applies (§4.2), so writers SHOULD list first the pipeline expected to win most chunks; for integer arrays with a time axis, the reference writer lists `delta` + `pcodec` first. An array MAY declare a single pipeline, which makes compaction faster at some cost in size. A pipeline is a list of steps in three phases:
 
 1. zero or more **array → array** filters;
 2. exactly one **array → bytes** serializer;
@@ -459,7 +459,7 @@ Decoding runs the steps in reverse.
 | `zstd` | b→b | `level` | Zstandard frame |
 | `shuffle` | b→b | `element_size` (2, 4 or 8) | Byte shuffle: with n = ⌊len / s⌋ elements of s bytes, output byte k·n + i is byte k of element i. Trailing bytes that don't make a whole element are copied unchanged, so the output has the input's length. |
 
-There is no Blosc step. Blosc frames carry their own block size, thread and codec settings, which every reader would have to implement or link. On test data, `shuffle` followed by `zstd` came within 0.7% of Blosc's byte shuffle with zstd. Bit shuffle was dropped as well. On the elevation chunks where a shuffle pipeline won, it was 0.5% smaller than byte shuffle, and on categorical data after `delta` it was larger.
+There is no Blosc step. Blosc frames carry their own block size, thread and codec settings, which every reader would have to implement or link. On synthetic chunks (`benchmarks/raster_figures.py`), `shuffle` followed by `zstd` came within 0.3% of Blosc's byte shuffle with zstd at the same level. Bit shuffle was dropped as well: it beat byte shuffle on integer data after `delta` and lost on a float field, but the smallest default pipeline was 19-59% smaller than the better of the two Blosc variants on every data set.
 
 A conditional step that refuses a chunk makes the writer move on to the next pipeline. The last pipeline MUST NOT contain conditional steps.
 
@@ -470,7 +470,7 @@ A conditional step that refuses a chunk makes the writer move on to the next pip
 - The encoder MUST refuse a chunk with a NaN whose bit pattern isn't the canonical quiet NaN (`0x7FC00000` for float32, `0x7FF8000000000000` for float64), because the decoder restores exactly that pattern. Such chunks fall through to another pipeline, so they are still stored losslessly.
 - Infinities are refused as before.
 
-Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a daily dataset (4 runs × 1,096 days × 1,657 cells) the mask takes level 0 from 9.38 MB to 8.24 MB and the file from 11.6 MB to 10.5 MB. Writing the mean of the last valid value instead of 0 saved only 0.01 MB, so 0 is the rule.
+Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 17.1 MB to 15.0 MB.
 
 ---
 
@@ -515,7 +515,7 @@ These are not part of the binary format.
 
 ### 8.1 Collections
 
-A collection is how a dataset too large for one file is partitioned, for example 171-million-pixel elevation rasters across hundreds of runs. Readers MAY present it as one array per name, whose entries are the members' entries in member order and whose catalog is the union of the members' catalogs.
+A collection is how a dataset too large for one file is partitioned, for example rasters of hundreds of millions of pixels across hundreds of runs. Readers MAY present it as one array per name, whose entries are the members' entries in member order and whose catalog is the union of the members' catalogs.
 
 Members MUST have:
 

@@ -4,6 +4,7 @@ A single-file format for many attribute sets (simulation runs, scenarios, …) o
 
 - [SPEC.md](SPEC.md): format specification, draft 0.1
 - [src/weft](src/weft): Python prototype (reference reader/writer)
+- [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
 
 ## Usage
 
@@ -14,7 +15,7 @@ import numpy as np, weft
 # Clean once into a valid coverage (the result is the canonical grid), then store it as a topology.
 from weft.grid import clean_coverage
 geoms = clean_coverage(shapely_geoms, quantum=1e-4)       # 0.1 mm
-grid = weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915")   # -> topology encoding
+grid = weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:32615")   # -> topology encoding
 weft.write_grid("zones_v001.weft", grid).close()
 
 with weft.create("temp_daily.weft", grid_file="zones_v001.weft") as f:
@@ -54,23 +55,23 @@ For regular grids, use `weft.RegularGrid(crs, transform, (h, w), mask=...)` with
 
 Chunks, slices, overview tiles and compaction merges are encoded, and chunks read are decoded, on a thread pool (`workers=` on `weft.create`, `weft.open` and `weft.compact`; default up to 8). The records are written in the same order as with one thread, so the file is byte-identical.
 
-Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `weft.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a 55-year raster with 15-year chunks, that spread most of the merging over the run: the final compaction took 14 s instead of about 65 s, and the file peaked at 1.7 GB instead of 3.9 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
+Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `weft.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`), that spread most of the merging over the run: the final compaction took 2 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
 
 - `weft.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
 - `weft.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.
 
-Compaction rewrites the tail from the first chunk that changed, so its cost depends on whether runs share chunks. With a synthetic 4-run dataset (ten years of daily float32 values on 1,657 polygons, chunks `(entry, 366, 256)`), written one year per session and compacted after each run:
+Compaction rewrites the tail from the first chunk that changed, so its cost depends on whether runs share chunks. With a synthetic 4-run dataset (ten years of daily float32 values on 2,000 polygons, chunks `(entry, 366, 256)`; `benchmarks/daily_figures.py`), written one year per session and compacted after each run:
 
 | Entry chunk | Rewritten per compaction (runs 1-4) | Final size |
 |---|---|---|
-| 1 run | 11.8, 11.8, 11.8, 11.8 MB | 47.4 MB |
-| 4 runs | 13.6, 23.6, 37.0, 46.9 MB (the whole file) | 46.9 MB |
+| 1 run | 18.0, 17.9, 17.9, 17.9 MB | 72.1 MB |
+| 4 runs | 19.9, 35.3, 55.1, 70.9 MB (the whole file) | 70.9 MB |
 
-So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs saved only about 1% here.
+So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs saved only about 2% here.
 
-Most of compaction's time goes into encoding the merged chunks. By default each chunk ranks the array's codec pipelines and keeps the smallest result. When you know which pipeline suits your data, declaring just that one makes compaction faster for a small cost in size. On a 55-year integer raster (1.3 GB compacted), `pipelines=[[{"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}]]` compacted in 42 s instead of 57 s, and the file was 0.5% larger. For integer arrays with a time axis, `codec_selection="first"` gives the same result with the default list, which puts that pipeline first. When a merged chunk follows one already compacted along the time axis (as with `merge_full`), it reuses that chunk's pipeline instead of ranking, falling back to ranking if the result is more than 25% larger per value. On the same raster, 99% of chunks pick the same pipeline as the time block before them, so this cut the mid-run compactions from about 19 s to 11 s and the final one to 7 s, for 0.01% in size.
+Most of compaction's time goes into encoding the merged chunks. By default each chunk ranks the array's codec pipelines and keeps the smallest result. When you know which pipeline suits your data, declaring just that one makes compaction faster for a small cost in size. On the same synthetic integer raster (0.22 GB compacted), `pipelines=[[{"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}]]` compacted in 6 s instead of 10 s, and the file was 0.04% larger. For integer arrays with a time axis, `codec_selection="first"` gives the same result with the default list, which puts that pipeline first. When a merged chunk follows one already compacted along the time axis (as with `merge_full`), it reuses that chunk's pipeline instead of ranking, falling back to ranking if the result is more than 25% larger per value. On that raster, every chunk picks the same pipeline as the time block before it, so this cut the mid-run compactions from 3-4 s to 2-3 s and the final one from 3 s to 2 s, with no change in size.
 
-Compact before publishing a file. Until then, each partly written chunk is a set of slices encoded with a fast codec: with an entry chunk of 1 run, the file was 52.9 MB just before the last compaction and 47.4 MB after it, and reading a chunk costs one record per slice.
+Compact before publishing a file. Until then, each partly written chunk is a set of slices encoded with a fast codec: with an entry chunk of 1 run, the file was 78.4 MB just before the last compaction and 72.1 MB after it, and reading a chunk costs one record per slice.
 
 ### Memory
 
@@ -80,11 +81,11 @@ The budget doesn't cover arrays you hold yourself. Write large regions in window
 
 ```python
 f = weft.open("big.weft", max_memory=256 << 20)
-out = np.lib.format.open_memmap("year.npy", "w+", dtype="int32", shape=(1, 1, 7000, 9000))
-f["elev"].read(run=3, year=2040, out=out)
+out = np.lib.format.open_memmap("year.npy", "w+", dtype="int32", shape=(1, 1, 8000, 8000))
+f["depth"].read(run=3, year=2040, out=out)
 ```
 
-Measured on a synthetic 2048×2048 int32 raster with 15 years (a 240 MB array; chunks `(1, 15, 512, 512)`, 15 MB each; 8 workers). Each value is peak memory above the arrays the caller holds:
+Measured with `benchmarks/memory_figures.py` on a synthetic 2048×2048 int32 raster with 15 years (a 240 MB array; chunks `(1, 15, 512, 512)`, 15 MB each; 8 workers). Each value is peak memory above the arrays the caller holds:
 
 | `max_memory` | Write | Overviews | Read | Compact (15 one-year slices per chunk) |
 |---|---|---|---|---|
@@ -100,13 +101,13 @@ The budget doesn't cover the catalog or the index pages read so far either. They
 When a single file would grow too large, or several writers produce data independently, write one file per run (or per scenario) on a shared grid file and read them as one:
 
 ```python
-c = weft.open_collection("elev/elev_*.weft")        # or a list of paths, or an index file / URL
-a = c["elev"]                                       # same select/read API as a single file
+c = weft.open_collection("depth/depth_*.weft")      # or a list of paths, or an index file / URL
+a = c["depth"]                                      # same select/read API as a single file
 a.read(run_id=501, window=(0, 512, 0, 512))         # reads only the member file holding run 501
 a.read(window=(4500, 4501, 9500, 9501))             # point series across every member, one array
 a.members()                                         # entry -> member path and member entry
-weft.write_collection_index("elev/elev.weftc", sorted(glob.glob("elev/elev_*.weft")))
-c = weft.open_collection("elev/elev.weftc")         # combined catalog + axes, opens in one read
+weft.write_collection_index("depth/depth.weftc", sorted(glob.glob("depth/depth_*.weft")))
+c = weft.open_collection("depth/depth.weftc")       # combined catalog + axes, opens in one read
 ```
 
 Splitting lets runs be written concurrently and compacted on their own. It isn't needed to keep opens or commits fast: the chunk index is paged by entry chunk, so a commit rewrites only the pages it changed and a read loads only the pages it needs (SPEC.md §4.6).
@@ -118,7 +119,7 @@ Members must share the grid, dtype, fill value, catalog schema and axes. A sorte
 `weft.open` and `weft.open_collection` accept `http(s)://` URLs and read them with HTTP range requests:
 
 ```python
-f = weft.open("https://example.org/elev/elev_000.weft",
+f = weft.open("https://example.org/depth/depth_000.weft",
               reader_options={"tail": 1 << 20, "gap": 1 << 16, "workers": 8,
                               "max_request": 8 << 20, "cache": 128 << 20})
 ```

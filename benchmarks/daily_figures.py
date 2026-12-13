@@ -1,0 +1,71 @@
+"""Daily-series figures: the README compaction table (entry chunk of 1 run vs 4 runs) and the
+NaN mask of the `decimal` step (SPEC §5), on synthetic daily values on a 2,000-polygon grid.
+
+    uv run python benchmarks/daily_figures.py [OUT_DIR]
+"""
+
+import os
+import sys
+import time
+
+import numpy as np
+
+import weft
+from weft import codecs
+
+sys.path.insert(0, os.path.dirname(__file__))
+import synthetic as S
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/weft-bench"
+os.makedirs(OUT, exist_ok=True)
+RUNS = 4
+
+
+def mb(n):
+    return f"{n / 1e6:.1f} MB"
+
+
+grid = f"{OUT}/daily.grid.weft"
+ids, geoms = S.coverage(2_000, seed=3)
+weft.write_grid(grid, weft.IrregularGrid.from_geometries(ids, geoms, S.CRS, quantum=S.QUANTUM)).close()
+N = len(ids)
+
+# --- README: compaction cost with runs in their own or in a shared entry chunk
+days, data = S.daily(N, years=10, runs=RUNS)
+year_of = days.astype("datetime64[Y]").astype(int) + 1970
+for ec in (1, 4):
+    p = f"{OUT}/daily_e{ec}.weft"
+    with weft.create(p, grid_file=grid) as f:
+        f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(ec, 366, 256),
+                       overview="mean").append({"run": list(range(RUNS))})
+    rewritten, t0 = [], time.perf_counter()
+    for r in range(RUNS):
+        for y in np.unique(year_of):
+            sel = np.flatnonzero(year_of == y)
+            with weft.open(p, "a") as f:
+                f["temp"].write(data[r][sel][None], entry=r, calendar_day=int(sel[0]))
+        st = weft.compact(p)
+        rewritten.append(st["rewritten"])
+    print(f"{N:,} cells, 10 years, entry chunk {ec}: rewritten {', '.join(mb(b) for b in rewritten)}; "
+          f"before the last compaction {mb(st['size_before'])}, final {mb(os.path.getsize(p))} "
+          f"({time.perf_counter() - t0:.0f} s)")
+
+# --- SPEC §5: NaN mask. 3 years = 1,096 days, so the last 366-day chunk is padded with NaN.
+# The data is passed to append, so the pipelines are chosen from it (decimal applies).
+days, data = S.daily(N, years=3, runs=RUNS, seed=1)
+cube = np.stack(data)
+for nan in ("mask", None):
+    pipes = codecs.default_pipelines("float32", 1, cube)
+    if nan is None:
+        pipes = [[{k: v for k, v in s.items() if k != "nan"} for s in p] for p in pipes]
+    p = f"{OUT}/daily_nan_{nan}.weft"
+    with weft.create(p, grid_file=grid) as f:
+        a = f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
+                           overview="mean", pipelines=pipes)
+        a.append({"run": list(range(RUNS))}, cube)
+    weft.compact(p)  # the last time chunk is a slice until merged; merging pads it with NaN
+    with weft.open(p) as f:
+        a = f["temp"]
+        lv0 = sum(int(pg.c[..., 1].sum()) for pg in a._level(0).all().values())
+    print(f"{RUNS} runs x {len(days):,} days x {N:,} cells, decimal nan={nan}: level 0 {mb(lv0)}, "
+          f"file {mb(os.path.getsize(p))}")
