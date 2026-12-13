@@ -933,3 +933,15 @@ def test_http_reads_cut_off_stream(http_dir):
         assert f["v"].catalog["k"].to_list() == [1, 2, 3]
     with weft.open(url + "cut.weft") as f:
         assert np.array_equal(f["v"].read().data, d1)
+
+
+def test_clean_coverage_drops_vanished_cell_on_reclean(monkeypatch):
+    # GEOS snaps an empty polygon to LINEARRING EMPTY, which a second coverage_clean rejects
+    from weft.grid import clean_coverage
+    geoms = np.array([shapely.box(0, 0, 10, 10), shapely.box(10, 0, 20, 10),
+                      shapely.Polygon([(5, 5), (5.5, 5), (5, 5.5)])], dtype=object)
+    real, calls = shapely.coverage_is_valid, []
+    monkeypatch.setattr(shapely, "coverage_is_valid", lambda g: bool(calls.append(1)) or (len(calls) > 1 and real(g)))
+    out = clean_coverage(geoms, quantum=0.01)
+    assert len(calls) == 2 and out[2] is None
+    assert real(out[:2]) and shapely.area(out[:2]).sum() == 200

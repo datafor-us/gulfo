@@ -357,7 +357,7 @@ def clean_coverage(geoms, quantum=None, **kw) -> np.ndarray:
     out = np.array([T._polygons_only(x) for x in out], dtype=object)
     for _ in range(3):  # snapping can create tiny overlaps; re-clean on the snapped coordinates
         out = shapely.set_precision(out, q, mode="pointwise")
-        out = np.array([T._polygons_only(shapely.make_valid(x)) if not x.is_valid else x for x in out],
+        out = np.array([T._polygons_only(x if x.is_valid else shapely.make_valid(x)) for x in out],
                        dtype=object)
         if shapely.coverage_is_valid(out[~shapely.is_empty(out)]):
             break
@@ -524,7 +524,7 @@ class IrregularGrid:
                     geoms = gen
                 q = self.topology["quantum"]
                 geoms = shapely.set_precision(geoms, q, mode="pointwise")
-                geoms = np.array([T._polygons_only(shapely.make_valid(x)) if not x.is_valid else x for x in geoms],
+                geoms = np.array([T._polygons_only(x if x.is_valid else shapely.make_valid(x)) for x in geoms],
                                  dtype=object)
                 # canonical form, as a reader will decode it
                 origin = self.topology["origin"]
