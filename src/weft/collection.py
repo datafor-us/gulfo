@@ -312,7 +312,7 @@ def _grid_path(m: _Member) -> str:
 def _open_index(path, options) -> Collection:
     r = C.open_reader(path)
     try:
-        _, info = C.read_manifest(r)
+        info = C.read_manifest(r)
         man = info["manifest"]
         if INDEX_KEY not in man:
             r.close()

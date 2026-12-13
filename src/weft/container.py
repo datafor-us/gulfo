@@ -16,7 +16,7 @@ VERSION = (0, 1)
 HEADER_SIZE = 64
 RECORD_HEADER = struct.Struct("<4sQI")  # type, payload length, crc32
 TRAILER = struct.Struct("<QQ8s")  # footer offset, footer length, magic
-FLAG_STREAMED = 1
+SCAN_BLOCK = 1 << 20  # bytes read at a time when scanning an unfinished stream
 
 CHUNK_KEY = struct.Struct("<HBB")  # array id, level, ndim
 
@@ -113,8 +113,8 @@ def parse_fill(v):
 # --- header -----------------------------------------------------------------------------
 
 
-def pack_header(flags=0, footer_offset=0, footer_length=0, footer_crc=0) -> bytes:
-    h = MAGIC + struct.pack("<HHIQQI", *VERSION, flags, footer_offset, footer_length, footer_crc)
+def pack_header(footer_offset=0, footer_length=0, footer_crc=0) -> bytes:
+    h = MAGIC + struct.pack("<HHIQQI", *VERSION, 0, footer_offset, footer_length, footer_crc)
     return h.ljust(HEADER_SIZE, b"\x00")
 
 
@@ -395,41 +395,88 @@ def _footer_from_trailer(reader) -> tuple[int, int] | None:
     return fo, fl
 
 
-def read_manifest(reader: Reader) -> tuple[dict, dict]:
-    h = None
+def _last_commit(reader) -> tuple[int, int] | None:
+    """Walk the records of an unfinished stream (zero footer pointer, no trailer at EOF) and
+    return its last commit point: a FOOT record followed by a trailer that points at it
+    (SPEC §7). Only record headers are read; payloads are skipped."""
+    pos, found = HEADER_SIZE, None
+    buf, base = b"", HEADER_SIZE
+
+    def get(off, n):
+        nonlocal buf, base
+        if not (base <= off and off + n <= base + len(buf)):
+            base = off
+            buf = reader.read_at(off, min(max(n, SCAN_BLOCK), reader.size - off))
+        return buf[off - base : off - base + n]
+
+    while pos + RECORD_HEADER.size <= reader.size:
+        rtype, n, _ = RECORD_HEADER.unpack(get(pos, RECORD_HEADER.size))
+        end = pos + RECORD_HEADER.size + n
+        if end > reader.size:
+            break
+        if rtype == b"FOOT":
+            if end + TRAILER.size > reader.size:
+                break
+            fo, fl, magic = TRAILER.unpack(get(end, TRAILER.size))
+            if magic != TRAILER_MAGIC or (fo, fl) != (pos, end - pos):
+                break
+            found = (pos, end - pos)
+            end += TRAILER.size
+        pos = end
+    return found
+
+
+def find_footer(reader) -> tuple[int, int]:
+    """Locate the committed footer: the header's pointer; if it is zero (a file written as a
+    stream), the trailer at EOF; if there is none (an unfinished stream), the last commit
+    point found by walking the records (SPEC §2.1, §7)."""
     loc = _footer_from_trailer(reader) if reader.trust_trailer else None
     if loc is None:
         h = unpack_header(reader.read_at(0, HEADER_SIZE))
         loc = (h["footer_offset"], h["footer_length"])
         if loc[0] == 0:
-            # fall back to the trailer (e.g. a STREAMED file that was completed)
-            loc = _footer_from_trailer(reader)
+            loc = _footer_from_trailer(reader) or _last_commit(reader)
             if loc is None:
                 raise FormatError("file has no committed footer")
-    fo, fl = loc
+    if loc[0] + loc[1] > reader.size:
+        raise FormatError("footer pointer lies past the end of the file")
+    return loc
+
+
+def read_manifest(reader: Reader) -> dict:
+    fo, fl = find_footer(reader)
     rtype, payload = unpack_record(reader.read_at(fo, fl))
     if rtype != b"FOOT":
         raise FormatError("footer pointer does not point at a FOOT record")
     manifest = json.loads(zstandard.ZstdDecompressor().decompress(payload))
-    return h, {"manifest": manifest, "footer": ref(fo, fl)}
+    return {"manifest": manifest, "footer": ref(fo, fl)}
 
 
 class Writer:
-    """Append-only record writer. Commits by writing FOOT + trailer, then the header pointer."""
+    """Append-only record writer. Commits by writing FOOT + trailer, then the header pointer.
 
-    def __init__(self, path, mode="w", flags=0):
+    With ``stream=True`` the header is never rewritten: its footer pointer stays zero and
+    each commit is located through its trailer (SPEC §7). Every byte, once written, is
+    final, so another process can send the file while it is being written."""
+
+    stream = False
+
+    def __init__(self, path, mode="w", stream=False):
         self.path = os.fspath(path)
+        self.stream = stream
         if mode == "w":
             self._f = open(self.path, "w+b")  # noqa: SIM115 (held until close())
-            self._f.write(pack_header(flags))
+            self._f.write(pack_header())
             self.pos = HEADER_SIZE
         elif mode == "a":
+            r = Reader(self.path)
+            try:
+                fo, fl = find_footer(r)
+            finally:
+                r.close()
             self._f = open(self.path, "r+b")  # noqa: SIM115 (held until close())
-            h = unpack_header(self._f.read(HEADER_SIZE))
-            if h["footer_offset"] == 0:
-                raise FormatError("cannot append: no committed footer")
             # truncate anything after the committed footer's trailer (SPEC §6)
-            self.pos = h["footer_offset"] + h["footer_length"] + TRAILER.size
+            self.pos = fo + fl + TRAILER.size
             self._f.truncate(self.pos)
         else:
             raise ValueError(mode)
@@ -467,6 +514,8 @@ class Writer:
 
     def commit(self, manifest: dict):
         foot, payload = self._write_footer(manifest)
+        if self.stream:
+            return foot
         self._f.seek(16)
         self._f.write(struct.pack("<QQI", foot["offset"], foot["length"], zlib.crc32(payload)))
         self._f.flush()

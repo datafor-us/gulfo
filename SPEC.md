@@ -108,13 +108,15 @@ All integers are **little-endian**.
 | 0 | 8 | magic `57 45 46 54 00 0D 0A 1A` (`"WEFT\0\r\n\x1a"`; the CR-LF and Ctrl-Z bytes detect text-mode corruption, as in PNG) |
 | 8 | 2 | `u16` major version (0) |
 | 10 | 2 | `u16` minor version (1) |
-| 12 | 4 | `u32` flags (bit 0: `STREAMED`, meaning the file was written as a stream and may not end in a footer) |
-| 16 | 8 | `u64` offset of the committed FOOT record (0 = none yet) |
+| 12 | 4 | `u32` flags (none defined yet; writers write 0) |
+| 16 | 8 | `u64` offset of the committed FOOT record (0 = written as a stream, §7) |
 | 24 | 8 | `u64` length of the committed FOOT record (record header included) |
 | 32 | 4 | `u32` CRC-32 of the FOOT record payload |
 | 36 | 28 | reserved, zero |
 
 The **trailer** is the last 24 bytes of the file: `u64` FOOT record offset, `u64` FOOT record length, and the 8-byte magic `WEFT_END`. The header's footer pointer and the trailer at EOF point to the same footer. A reader with random access SHOULD use the header. A reader that only sees the end of the file, such as an HTTP client using a suffix range, MAY use the trailer. If the two disagree (for example, the writer crashed during an append), the **header wins**, because it is updated last (§6).
+
+A zero footer pointer means the file was written as a stream and its header never updated (§7). The reader then uses the trailer at EOF. If there is none, the stream was cut off, and the reader uses its last commit point (§7), or reports that the file has no committed footer if it has none.
 
 ### 2.2 Records
 
@@ -474,9 +476,9 @@ Why it matters: full-size axis chunks pad the last time chunk with NaN, which us
 
 - Records are only ever appended, never modified in place, except for the header's footer pointer (24 bytes) and an in-place tail rewrite with a journal (§4.3).
 - To commit, the writer writes the FOOT record and trailer, flushes them to stable storage, then rewrites the header's footer pointer.
-- A file whose trailer is missing or doesn't match the header is still valid up to the header's footer. Writers resuming such a file MUST truncate it to the end of that footer's trailer first.
+- A file whose trailer is missing or doesn't match the header is still valid up to the header's footer. Writers resuming such a file MUST truncate it to the end of that footer's trailer first. For a file with a zero footer pointer, that footer is the one readers locate (§2.1).
 - Readers MUST check the CRC-32 of every record they read whole, and MUST report a mismatch as an error instead of returning the record's data. A partial table read (§2.5) is the only exception.
-- Readers MUST reject a file whose major version they don't support, and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes and flag bits they don't know.
+- Readers MUST reject a file whose major version they don't support, and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes and the flag bits.
 
 The `conformance/` directory holds files that exercise this specification, with the values a reader must decode from them and the files it must reject.
 
@@ -491,17 +493,16 @@ Readers over HTTP range requests (or object-store GETs) SHOULD:
 
 ## 7. Streaming
 
-A **stream** is a weft file read or written sequentially, without seeking:
+A **stream** is a weft file read or written sequentially, without seeking. A writer that can't go back to update the header leaves the footer pointer zero and commits only through trailers: a server sending a file while it is still being written, for example, has sent the header before the first footer exists. Streams follow these ordering rules, which a file with a zero footer pointer MUST meet and other files SHOULD meet, so that they too can be read as streams:
 
-- the header has the `STREAMED` flag set and a zero footer pointer;
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
 - the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `extent` and `index`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
 - `CATL` records carry catalog rows and MAY come before or after the chunks of those entries.
 - A later `SCHM` with the same array id replaces the earlier one. Only axis values may change, and only by extending them (§4.2).
 - A chunk key (array, level, coordinates) MAY appear more than once, for example after a merge or after overviews are recomputed, and `SLCE` records write parts of chunks. A reader applies `CHNK` and `SLCE` records in stream order: a `CHNK` replaces the whole chunk, a `SLCE` its box. Writers keep a chunk's live slices after its live `CHNK`, including through compaction (§4.3).
-- A `FOOT` record followed by a trailer is a commit point. A stream reader MAY stop at the last commit point, or continue reading records that follow it, such as an append in progress.
+- A `FOOT` record followed by a trailer that points at it is a commit point. A stream reader MAY stop at the last commit point, or continue reading records that follow it, such as an append in progress.
 
-A stream that ends with a `FOOT` record and a trailer is also a valid random-access file. The reference writer always writes in stream order, so every file it produces can also be read as a stream.
+The reference writer meets them in every file it writes. A stream is also a random-access file, whose footer is found as §2.1 describes. A random-access reader finds the last commit point of a cut-off stream by walking the record headers from offset 64: each gives the next record's offset, and a `FOOT` record is followed by its 24-byte trailer. The walk stops at the first record that doesn't fit in the file, or at a `FOOT` not followed by a matching trailer. Appending to a stream with random access, a writer truncates it after that commit point (§6) and MAY then update the header as usual.
 
 ## 8. Conventions for referencing data
 

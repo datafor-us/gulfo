@@ -164,6 +164,27 @@
    "journal_valid": false,
    "sha256_after": "51e09cc55fcb69324bd1b59415cdb284f9945242e94d9b07df2ce3432b2d6698",
    "data": "expected/journal.v.L0.npy"
+  },
+  {
+   "name": "stream",
+   "kind": "file",
+   "path": "files/stream.weft",
+   "about": "written as a stream with three commits: the header's footer pointer is zero, so readers use the trailer (§2.1)",
+   "expect": "expected/stream.json"
+  },
+  {
+   "name": "stream_cut",
+   "kind": "file",
+   "path": "files/stream_cut.weft",
+   "expect": "expected/stream_cut.json",
+   "about": "stream.weft cut off inside its last trailer, so its third FOOT has no trailer: readers find the second commit point by walking the records (§7)"
+  },
+  {
+   "name": "stream_uncommitted",
+   "kind": "error",
+   "path": "files/stream_uncommitted.weft",
+   "stage": "open",
+   "about": "stream.weft cut off before its first FOOT: a zero footer pointer and no commit point, so there is nothing to read (§2.1)"
   }
  ]
 }

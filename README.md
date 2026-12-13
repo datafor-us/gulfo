@@ -48,7 +48,7 @@ a.read(scenario_id=7, asset_type=[1, 3], calendar_year=2050)   # catalog columns
 a.extend_axis("asset_type", [6])                               # append values; existing chunks stay valid
 ```
 
-For regular grids, use `weft.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. Streams are read with `weft.stream.iter_stream(fileobj)`.
+For regular grids, use `weft.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. `weft.create(path, grid, stream=True)` writes a file that can be sent while it is written (an HTTP response, say): it only ever appends, and each `flush()` is a commit point that a cut-off copy still opens at. Streams are read with `weft.stream.iter_stream(fileobj)`.
 
 ### Compaction
 

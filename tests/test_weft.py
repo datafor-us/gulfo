@@ -426,6 +426,48 @@ def test_stream_read_matches_random_access(tmp_path):
 
 
 # ---------------------------------------------------------------- axis growth
+def test_write_as_stream(tmp_path):
+    """stream=True never rewrites a byte: the footer pointer stays zero, the trailer locates the
+    footer, a cut-off copy opens at its last commit point, and appending commits normally."""
+    g, mask = regular_grid()
+    p = tmp_path / "s.weft"
+    d1 = np.round(RNG.random((2, 2, 70, 90)), 2).astype("float32")
+    d2 = np.round(RNG.random((1, 2, 70, 90)), 2).astype("float32")
+    m1, m2 = (np.where(mask, d, np.nan).astype("float32") for d in (d1, d2))
+    seen = []
+    with weft.create(p, g, stream=True) as f:
+        a = f.create_array("v", "float32", axes={"t": [0, 1]}, chunks=(1, 2, 32, 32), overview="max")
+        a.append({"k": [1, 2]}, d1)
+        f.flush()
+        first = p.read_bytes()
+        a.append({"k": [3]}, d2)
+        f.flush()
+        seen.append(p.read_bytes())
+    full = p.read_bytes()
+    assert seen[0] == full[: len(seen[0])] and first == full[: len(first)]  # append-only
+    assert full[16:36] == bytes(20)
+    with weft.open(p) as f:
+        assert np.array_equal(f["v"].read().data, np.concatenate([m1, m2]), equal_nan=True)
+    _grid, res = read_stream(io.BytesIO(full))
+    assert res["v"]["catalog"]["k"].to_list() == [1, 2, 3]
+
+    cut = tmp_path / "cut.weft"
+    for n in (len(first) + 100, len(seen[0]) - 5):  # inside a record; inside a trailer
+        cut.write_bytes(full[:n])
+        with weft.open(cut) as f:
+            assert np.array_equal(f["v"].read().data, m1, equal_nan=True)
+    cut.write_bytes(full[: len(first) - 30])
+    with pytest.raises(C.FormatError, match="no committed footer"):
+        weft.open(cut)
+
+    cut.write_bytes(full[: len(first) + 100])
+    with weft.open(cut, "a") as f:
+        f["v"].append({"k": [9]}, d2)
+    assert C.unpack_header(cut.read_bytes()[:64])["footer_offset"] > 0
+    with weft.open(cut) as f:
+        assert f["v"].catalog["k"].to_list() == [1, 2, 9]
+
+
 def test_runs_fill_time_incrementally(tmp_path):
     """Fixed plan period declared up front; runs write later years over several sessions."""
     g, _ids, _ = irregular_grid(300)
@@ -698,7 +740,7 @@ def test_collection_union_read_and_index(tmp_path):
 
     idx = tmp_path / "elev.weftc"
     weft.write_collection_index(idx, members)
-    _, h = C.read_manifest(C.open_reader(str(idx)))
+    h = C.read_manifest(C.open_reader(str(idx)))
     sig = h["manifest"]["collection"]["arrays"]["elev"]["signature"]
     assert sig["catalog"] == [["run", "int64"]] and sig["axes"] == [["year", "int64", True]]  # table types
     with weft.open_collection(idx, max_memory=1) as c:
@@ -868,3 +910,21 @@ def test_regular_aggregation_matches_reference(dtype, fill, shape):
         out, has = aggregate_regular(v, ok, method, fill, out_shape)
         assert np.array_equal(has, ok4.any(-1))
         assert np.array_equal(out, _finish(r, ok4.any(-1), fill, v.dtype), equal_nan=True), method
+
+
+def test_http_reads_cut_off_stream(http_dir):
+    d, url, _log = http_dir
+    g = weft.RegularGrid("EPSG:4326", [1.0, 0.0, 0.0, 0.0, -1.0, 40.0], (40, 40))
+    d1 = RNG.integers(0, 100, (2, 40, 40)).astype("int16")
+    p = d / "s.weft"
+    with weft.create(p, g, stream=True) as f:
+        a = f.create_array("v", "int16", chunks=(1, 16, 16), fill_value=-1)
+        a.append({"k": [1, 2]}, d1)
+        f.flush()
+        n = p.stat().st_size
+        a.append({"k": [3]}, d1[:1])
+    (d / "cut.weft").write_bytes(p.read_bytes()[: n + 40])
+    with weft.open(url + "s.weft") as f:
+        assert f["v"].catalog["k"].to_list() == [1, 2, 3]
+    with weft.open(url + "cut.weft") as f:
+        assert np.array_equal(f["v"].read().data, d1)

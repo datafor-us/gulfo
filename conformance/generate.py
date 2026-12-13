@@ -130,7 +130,7 @@ def grid_json(out: Out, stem: str, reader: C.Reader, gdef: dict, g) -> dict:
 def file_json(out: Out, stem: str, path: str) -> dict:
     """Everything a reader must decode from a file."""
     reader = C.open_reader(path)
-    man = C.read_manifest(reader)[1]["manifest"]
+    man = C.read_manifest(reader)["manifest"]
     exp = {"arrays": {}}
     with weft.open(path) as f:
         exp["grid"] = grid_json(out, stem, reader, man["grid"], f.grid)
@@ -152,7 +152,7 @@ def file_json(out: Out, stem: str, path: str) -> dict:
 
 def collection_json(out: Out, stem: str, path: str) -> dict:
     reader = C.open_reader(path)
-    ci = C.read_manifest(reader)[1]["manifest"]["collection"]
+    ci = C.read_manifest(reader)["manifest"]["collection"]
     exp = {"members": [m["path"] for m in ci["members"]], "arrays": {}}
     with weft.open_collection(path) as c:
         for name, d in ci["arrays"].items():
@@ -185,7 +185,7 @@ def set_footer(b: bytearray, off, ln, crc):
 def records(b: bytes):
     """(offset, type, payload length) of each record after the header, up to the footer's trailer."""
     off = 64
-    end = sum(header_footer(b)[:2])
+    end = sum(header_footer(b)[:2]) or len(b)  # a stream: to EOF
     while off < end:
         rtype, n, _ = C.RECORD_HEADER.unpack_from(b, off)
         yield off, rtype, n
@@ -464,6 +464,43 @@ def collections(out: Out, rng):
              rejected={"entries": [2]})
 
 
+def streams(out: Out, rng):
+    """A file written as a stream (§7): the header's footer pointer stays zero and each flush
+    is a commit point found through its trailer."""
+    g = weft.RegularGrid("EPSG:4326", [0.25, 0.0, -90.0, 0.0, -0.25, 30.0], (24, 40), levels=1)
+    p = out.file("stream.weft")
+    ends = []
+    with weft.create(p, g, stream=True) as f:
+        a = f.create_array("v", "int16", axes={"t": [1, 2, 3]}, chunks=(1, 2, 16, 16), fill_value=-9,
+                           overview="max")
+        for runs in ([1, 2], [3], [4, 5]):
+            a.append({"run": runs}, rng.integers(-500, 500, (len(runs), 3, 24, 40)).astype("int16"))
+            if len(ends) < 2:
+                f.flush()
+                ends.append(f._writer.pos)
+    b = read_bytes(p)  # close() made the third commit
+    ends.append(len(b))
+    assert b[16:36] == bytes(20)
+    out.case(name="stream", kind="file", path="files/stream.weft",
+             about="written as a stream with three commits: the header's footer pointer is zero, so "
+                   "readers use the trailer (§2.1)", expect=out.json("stream.json", file_json(out, "stream", p)))
+
+    with tempfile.TemporaryDirectory() as tmp:  # the state at the second commit
+        second = os.path.join(tmp, "second.weft")
+        write_bytes(second, b[: ends[1]])
+        exp = out.json("stream_cut.json", file_json(out, "stream_cut", second))
+    write_bytes(out.file("stream_cut.weft"), b[: ends[2] - 10])
+    out.case(name="stream_cut", kind="file", path="files/stream_cut.weft", expect=exp,
+             about="stream.weft cut off inside its last trailer, so its third FOOT has no trailer: "
+                   "readers find the second commit point by walking the records (§7)")
+
+    first_foot = next(o for o, t, _ in records(b) if t == b"FOOT")
+    write_bytes(out.file("stream_uncommitted.weft"), b[:first_foot])
+    out.case(name="stream_uncommitted", kind="error", path="files/stream_uncommitted.weft", stage="open",
+             about="stream.weft cut off before its first FOOT: a zero footer pointer and no commit "
+                   "point, so there is nothing to read (§2.1)")
+
+
 def journals(out: Out, rng):
     """In-place compactions interrupted before the journal was copied back (§4.3)."""
     g = weft.RegularGrid("EPSG:26915", [10.0, 0.0, 0.0, 0.0, -10.0, 640.0], (64, 64))
@@ -537,6 +574,7 @@ def build(root):
     grid_mismatch(out, rng)
     collections(out, rng)
     journals(out, rng)
+    streams(out, rng)
     out.finish()
 
 

@@ -1208,7 +1208,7 @@ class File:
             size, man, foot = self._writer.pos, self._manifest, self._footer
         else:
             size = self._reader.size
-            _, info = C.read_manifest(self._reader)
+            info = C.read_manifest(self._reader)
             man, foot = info["manifest"], info["footer"]
         live = C.HEADER_SIZE + foot["length"] + C.TRAILER.size + _sum_refs(man.get("grid")) * ("href" not in man["grid"])
         for name, a in self.arrays.items():
@@ -1245,7 +1245,7 @@ def _resolve_grid(f: File, gdef: dict, base: str):
     if "href" in gdef:
         path = C.join(base, gdef["href"])
         gr = C.open_reader(path)
-        _, info = C.read_manifest(gr)
+        info = C.read_manifest(gr)
         inner = info["manifest"]["grid"]
         if inner.get("fingerprint") != gdef["fingerprint"]:
             raise C.FormatError(f"grid file {path} fingerprint does not match")
@@ -1255,10 +1255,16 @@ def _resolve_grid(f: File, gdef: dict, base: str):
 
 
 def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=None, attrs=None,
-           workers=None, max_memory=None) -> File:
+           workers=None, max_memory=None, stream=False) -> File:
     """Create a file with an embedded ``grid`` or a reference to an external ``grid_file``.
     ``workers`` is the number of threads that encode chunks (default ``DEFAULT_WORKERS``);
-    ``max_memory`` limits them as in ``open_file``."""
+    ``max_memory`` limits them as in ``open_file``.
+
+    With ``stream=True`` the file is written as a stream (SPEC §7): bytes are only ever
+    appended, and the header's footer pointer stays zero, so the file can be sent (an HTTP
+    response, say) while it is written. Each ``flush`` is a commit point that a reader of a
+    cut-off copy can recover. Appending later with ``open_file(path, "a")`` commits
+    normally."""
     if (grid is None) == (grid_file is None):
         raise ValueError("give exactly one of grid= or grid_file=")
     f = File()
@@ -1266,7 +1272,7 @@ def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=N
     f.workers, f.max_memory = workers or DEFAULT_WORKERS, max_memory
     if os.path.exists(C.journal_path(path)):
         os.remove(C.journal_path(path))  # a journal for a file we are replacing
-    f._writer = C.Writer(path, "w")
+    f._writer = C.Writer(path, "w", stream=stream)
     f.attrs = attrs or {}
     if grid is not None:
         f.grid_def = _embed_grid(grid, f._writer)
@@ -1358,7 +1364,7 @@ def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reade
     if remote and max_memory:  # leave half for chunk work
         opts = {"cache": min(128 << 20, max_memory // 4), "max_request": min(8 << 20, max(1 << 20, max_memory // 16))}
     f._reader = C.open_reader(f.path, **{**opts, **(reader_options or {})})
-    _, info = C.read_manifest(f._reader)
+    info = C.read_manifest(f._reader)
     man = info["manifest"]
     f.grid_def = man["grid"]
     f.attrs = man.get("attrs", {})
@@ -1432,7 +1438,7 @@ def _plan(s: File, merge) -> dict:
     directories, which are always rewritten), index pages, chunks the pages reference, pending
     slices, and the stream-order GRID/SCHM/CATL records. A chunk that ``merge`` selects
     (``_merge_keys``) is rebuilt, so its old CHNK and its SLCEs count as dead."""
-    _, info = C.read_manifest(s._reader)
+    info = C.read_manifest(s._reader)
     man, foot = info["manifest"], info["footer"]
     end = foot["offset"] + foot["length"] + C.TRAILER.size
     blobs = set()
