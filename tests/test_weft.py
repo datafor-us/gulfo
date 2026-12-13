@@ -4,7 +4,6 @@ import os
 import struct
 
 import numpy as np
-import polars as pl
 import pytest
 import shapely
 
@@ -261,6 +260,7 @@ def test_crash_after_uncommitted_append_is_ignored(tmp_path):
     with weft.open(p) as f:
         assert f["v"].shape() == (1, 70, 90)
     with weft.open(p, "a") as f:  # resuming truncates the garbage
+        assert p.stat().st_size == size
         f["v"].append({"k": [2]}, np.full((1, 70, 90), 2, "float32"))
     with weft.open(p) as f:
         assert np.nanmax(f["v"].read(k=2).data) == 2
@@ -670,6 +670,9 @@ def test_collection_union_read_and_index(tmp_path):
 
     idx = tmp_path / "elev.weftc"
     weft.write_collection_index(idx, members)
+    _, h = C.read_manifest(C.open_reader(str(idx)))
+    sig = h["manifest"]["collection"]["arrays"]["elev"]["signature"]
+    assert sig["catalog"] == [["run", "int64"]] and sig["axes"] == [["year", "int64", True]]  # table types
     with weft.open_collection(idx) as c:
         a = c["elev"]
         assert c.io_stats["files_open"] == 0  # the catalog comes from the index alone

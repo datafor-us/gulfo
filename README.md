@@ -1,6 +1,6 @@
 # weft
 
-A single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a Parquet band catalog, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files and append support.
+A single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files and append support.
 
 - [SPEC.md](SPEC.md): format specification, draft 0.1
 - [src/weft](src/weft): Python prototype (reference reader/writer)
@@ -25,7 +25,7 @@ with weft.create("temp_daily.weft", grid_file="zones_v001.weft") as f:
 
 with weft.open("temp_daily.weft", "a") as f:  # later: more runs, or later years of existing runs
     f["temp"].append(more_catalog)                           # rows only; data comes later
-    f["temp"].write(one_year,entry=4, calendar_day=366)      # region write at axis positions
+    f["temp"].write(one_year, entry=4, calendar_day=366)     # region write at axis positions
     f["temp"].extent()                      # catalog + first/last day written per entry
 weft.compact("temp_daily.weft")             # once the run is complete: rewrites only the tail
 
@@ -102,7 +102,7 @@ f = weft.open("https://example.org/elev/elev_000.weft",
 
 - The first request fetches the last `tail` bytes. Writers and compaction place all the metadata needed to open a file just before the footer, so this one request usually holds everything.
 - Chunk reads whose ranges are less than `gap` apart are merged into requests of up to `max_request` bytes, and up to `workers` requests run in parallel. The cap spreads a large read (a whole map at full resolution) over the connections instead of sending it as one long response.
-- Chunk ranges read are kept in an LRU cache of up to `cache` bytes. A chunk spans several steps of the entry axes, so stepping through them (the next year of the same window) usually needs no requests.
+- Chunk ranges read are kept in an LRU cache of up to `cache` bytes. A chunk spans several positions of the named axes, so stepping along them (the next year of the same window) usually needs no requests.
 - `f.io_stats()` reports requests and bytes.
 
 Remote files are read-only. Don't compact a file in place while it is being served (§6.1 in SPEC.md); compact it to a new name and swap.

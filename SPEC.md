@@ -1,6 +1,6 @@
 # weft File Format Specification
 
-**Version 0.1 (draft)**, 2026-12-12
+**Version 0.1 (draft)**, 2026-12-13
 
 weft is a single-file format for data on a fixed grid. One file holds:
 
@@ -30,7 +30,7 @@ A grid defines a fixed, ordered set of **cells**. Every array in a file is store
 **Overview levels.** A grid has levels `0..L`. Level 0 is the native grid, and each level above it is a coarser grid that nests in the level below:
 
 - *Regular:* level `k` has shape `ceil(H / 2^k) × ceil(W / 2^k)`, and each cell covers a 2×2 block of level `k-1` cells, as in COG.
-- *Irregular:* level `k` is itself an irregular cell set, defined in the grid as a **parent** array that maps every level `k-1` cell to one level `k` cell, plus geometry for each level `k` cell. Overview cells are part of the grid definition, so every array on the grid shares them and an external grid file (§1.6) carries them.
+- *Irregular:* level `k` is itself an irregular cell set, defined in the grid as a **parent** array that maps every level `k-1` cell to one level `k` cell, plus geometry for each level `k` cell. Overview cells are part of the grid definition, so every array on the grid shares them and an external grid file (§1.5) carries them.
 
 ### 1.2 Arrays
 
@@ -65,11 +65,11 @@ An axis is a name, a one-column table (§2.5) of **values** (integers, dates, ti
 
 Extending an axis appends values at the end and never moves existing positions, so chunks already written stay valid (§2.3, §4.2).
 
-### 1.6 External grids
+### 1.5 External grids
 
 A grid can be embedded in the data file or stored in a separate **grid file**: a weft file with a grid and no arrays. A data file that uses an external grid records the grid file's `href` (a relative path or URL) and the grid's **fingerprint** (§3.6). Readers MUST check that the referenced grid's fingerprint matches, because storage order and overview definitions have to be identical.
 
-### 1.7 Overviews of arrays
+### 1.6 Overviews of arrays
 
 An array MAY store overview levels `1..L` (up to the grid's number of levels). Overview values are computed when the data is written, by aggregating level `k-1` values into level `k` cells with the array's **overview method**:
 
@@ -80,7 +80,7 @@ An array MAY store overview levels `1..L` (up to the grid's number of levels). O
 | `mode` | most frequent valid child value (for categorical data) | most frequent, weighted by area |
 | `nearest` | the first valid child in the order upper-left, upper-right, lower-left, lower-right | the valid child with the largest area |
 
-A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer.
+A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer, ties to even.
 
 ---
 
@@ -204,6 +204,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 - `fill_value` is a JSON number, or one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`.
 - `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
 - `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information.
+- `codec_selection` is how writers choose among `pipelines` for new and merged chunks: `"ranked"`, `"smallest"` or `"first"` (§5). It only matters to writers; readers MAY ignore it.
 - `index[k]` points to the page directory BLOB of overview level `k`, which locates its chunk and slice indexes (§4.6).
 - `extent` points to a BLOB of zstd-compressed `int64` values with shape `(entries, max(1, axes), 2)`: for each entry and axis, the half-open range `[first, last + 1)` of positions written, or `(0, 0)` if nothing has been written. It is a hull: positions inside it that were never written read as fill. An array without axes stores `(0, 1)` for written entries.
 
@@ -436,7 +437,7 @@ For a 9000×19000 raster with chunks `(1, 15, 512, 512)`, 55 years and 8 levels,
 
 ## 5. Codecs
 
-All codecs are **lossless**. An array declares a list of **pipelines**. Each chunk records which pipeline encoded it (§2.3). A writer MAY try every pipeline and keep the smallest result. By default the reference writer ranks them instead: it estimates each pipeline's size with zstd at level 1 (pipelines without zstd are encoded as they are), encodes in full only those within 10% of the best estimate, and uses the last pipeline only when no other applies. On test data this was about 3× faster than trying every pipeline and within 0.01% of its size. Slices use the first pipeline that applies (§4.2), so writers SHOULD list first the pipeline expected to win most chunks; for integer arrays with a time axis, the reference writer lists `delta` + `pcodec` first. An array MAY declare a single pipeline, which makes compaction faster at some cost in size. A pipeline is a list of steps in three phases:
+All codecs are **lossless**. An array declares a list of **pipelines**. Each chunk records which pipeline encoded it (§2.3). A writer MAY try every pipeline and keep the smallest result. By default the reference writer ranks them instead: it estimates each pipeline's size with zstd at level 1 (pipelines without zstd are encoded as they are), encodes in full only those within 10% of the best estimate, and uses the last pipeline only when no other applies. On test data this was about 3× faster than trying every pipeline and within 0.01% of its size. When compaction merges a chunk whose predecessor along the delta axis is already stored and isn't being merged, the reference writer reuses that chunk's pipeline without ranking, unless the result is more than 25% larger per value. On a 55-year raster 99% of chunks chose the same pipeline as the time block before them. The array's `codec_selection` (§2.4) records the mode: `"ranked"`, `"smallest"` (try every pipeline) or `"first"` (the first that applies). Slices use the first pipeline that applies (§4.2), so writers SHOULD list first the pipeline expected to win most chunks; for integer arrays with a time axis, the reference writer lists `delta` + `pcodec` first. An array MAY declare a single pipeline, which makes compaction faster at some cost in size. A pipeline is a list of steps in three phases:
 
 1. zero or more **array → array** filters;
 2. exactly one **array → bytes** serializer;
@@ -481,7 +482,7 @@ Readers over HTTP range requests (or object-store GETs) SHOULD:
 
 - **Read the tail first.** Fetch the last N bytes of the file (a suffix range such as `bytes=-1048576`) instead of the 64-byte header. If the file ends with a trailer whose footer ends exactly at the trailer, a reader MAY use that footer. This sees one more state than the header when a writer died between writing the trailer and updating the header. That state is complete: its records were flushed before the trailer. With the placement rule (§2.4), the same request usually also holds the axis values, catalog, extent, page directories and recently written index pages; older pages are fetched when a read needs them.
 - **Batch chunk reads.** Merge ranges separated by small gaps into one request, and issue independent requests in parallel. Cap the size of a merged request, so that a large read is spread over parallel requests.
-- **Cache chunk ranges.** A chunk usually covers several steps of the entry axes, so successive reads along them hit the same ranges.
+- **Cache chunk ranges.** A chunk usually covers several positions of the named axes (several years, say), so successive reads along them hit the same ranges.
 - **Not read files while they are compacted in place.** The journal that makes an in-place tail rewrite safe (§4.3) is only available to local readers. Publish remote files after compacting them, or use a copy compaction to a new name.
 
 ## 7. Streaming
@@ -490,7 +491,7 @@ A **stream** is a weft file read or written sequentially, without seeking:
 
 - the header has the `STREAMED` flag set and a zero footer pointer;
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
-- the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition except `catalog`, `extent`, `index` and `shape[0]`;
+- the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `extent` and `index`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
 - `CATL` records carry catalog rows and MAY come before or after the chunks of those entries.
 - A later `SCHM` with the same array id replaces the earlier one. Only axis values may change, and only by extending them (§4.2).
 - A chunk key (array, level, coordinates) MAY appear more than once, for example after a merge or after overviews are recomputed, and `SLCE` records write parts of chunks. A reader applies `CHNK` and `SLCE` records in stream order: a `CHNK` replaces the whole chunk, a `SLCE` its box. Writers keep a chunk's live slices after its live `CHNK`, including through compaction (§4.3).
@@ -537,7 +538,7 @@ A **collection index** is an optional weft file (suggested extension `.weftc`) t
   "arrays": {
     "elev": {
       "signature": {"dtype": "int32", "fill_value": "-2147483648",
-                    "catalog": [["run_id", "Int64"], ["scenario_id", "Int64"]],
+                    "catalog": [["run_id", "int64"], ["scenario_id", "int64"]],
                     "axes": [["calendar_year", "int16", true]]},
       "levels": 7,
       "axes": [{"name": "calendar_year", "sorted": true, "values": {"offset": 64, "length": 600}}],
@@ -547,6 +548,7 @@ A **collection index** is an optional weft file (suggested extension `.weftc`) t
 }
 ```
 
+- `signature` is what members must share (§8.1): the array's dtype, its fill value as JSON text, the catalog's column names and table types (§2.5), and each axis as `[name, dtype, sorted]`.
 - `catalog` is the union catalog in collection entry order. It has two extra columns: `__member` (index into `members`) and `__entry` (the entry index within that member).
 - `axes` holds the collection's axis values (the longest member's, for sorted axes).
 - `footer` records each member's committed footer pointer and crc (from its header) when the index was written.

@@ -178,7 +178,7 @@ def encode(table) -> bytes:
     for field, col in zip(table.schema, table.columns):
         arr = _normalize(col.combine_chunks() if col.num_chunks != 1 else col.chunk(0))
         tname = type_name(arr.type)
-        parts, start = [], len(data)
+        parts = []
         if arr.null_count and tname != "null":
             valid = _valid(arr)
             _part(np.packbits(valid, bitorder="big"), parts, data)

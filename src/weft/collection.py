@@ -19,6 +19,7 @@ import os
 
 import numpy as np
 import polars as pl
+import pyarrow as pa
 
 from . import container as C
 from . import table
@@ -38,7 +39,9 @@ def _signature(a: Array, catalog_schema) -> dict:
 
 
 def _schema_of(cat: pl.DataFrame):
-    return [(n, str(t)) for n, t in cat.schema.items()]
+    """Catalog column names and types, as table types (SPEC §2.5)."""
+    t = cat.to_arrow()
+    return [(f.name, table.type_name(table._normalize(pa.array([], f.type)).type)) for f in t.schema]
 
 
 class _Member:

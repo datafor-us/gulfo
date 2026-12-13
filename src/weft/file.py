@@ -942,7 +942,7 @@ class Array:
 
     def build_overviews(self):
         """Recompute overview levels for the positions written in each (entry, *axes) chunk:
-        overview slices for part of a chunk, overview chunks for a whole one (§1.7, §4.2)."""
+        overview slices for part of a chunk, overview chunks for a whole one (§1.6, §4.2)."""
         method = self.overview.get("method")
         if not method or not self.levels or not self._dirty:
             self._dirty.clear()
@@ -1220,7 +1220,7 @@ def _embed_grid(grid, w: C.Writer) -> dict:
 
 
 def write_grid(path, grid) -> File:
-    """Write a grid-only file, for use as an external grid (SPEC §1.6)."""
+    """Write a grid-only file, for use as an external grid (SPEC §1.5)."""
     f = create(path, grid)
     f.close()
     return open_file(path)
