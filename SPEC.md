@@ -90,7 +90,7 @@ A child is **valid** if it is not the fill value, not NaN, and (for regular grid
 +--------------------+  offset 0
 | Header (64 bytes)  |
 +--------------------+
-| Record             |  GRID, BLOB, SCHM, CATL, CHNK, ... in any order
+| Record             |  GRID, BLOB, SCHM, CATL, CHNK, SLCE, ... in any order
 | Record             |
 | ...                |
 | FOOT record        |  manifest: everything needed to read the file
@@ -134,6 +134,7 @@ Everything after the header is a sequence of records:
 | `SCHM` | UTF-8 JSON array definition (§4) | declares an array before any of its chunks |
 | `CATL` | `u16` array id, `u64` first entry, table payload (§2.5) | catalog rows for streaming readers |
 | `CHNK` | chunk key + encoded chunk (§2.3) | data |
+| `SLCE` | chunk key + box + encoded box (§2.3) | part of a chunk, until compaction merges it (§4.2) |
 | `FOOT` | zstd-compressed UTF-8 JSON manifest (§2.4) | index of the file |
 
 Readers MUST skip record types they don't recognize. BLOBs and other records are referenced by `{"offset": o, "length": n}`, where `o` is the absolute offset of the record header and `n` is the full record length (16 + payload length). Every referenced item can therefore be fetched with one read.
@@ -152,6 +153,21 @@ A `CHNK` payload is:
 | … | encoded bytes |
 
 A chunk holds the values of a hyper-rectangle of the array in C order: entry, then the axes in order, then the spatial dimensions. Edge chunks along the spatial axes are **not padded**; their shape is clipped to the array's bounds. Along the **entry axis and the named axes**, which can grow, chunks **always have the full chunk size**. Positions past the current entry count or axis length hold the fill value. A chunk's decoded shape therefore doesn't depend on how many entries or axis values existed when it was written (§4.1).
+
+A `SLCE` (slice) payload holds part of a chunk: a box in the chunk's own coordinates.
+
+| Size | Field |
+|---|---|
+| 2 | `u16` array id |
+| 1 | `u8` overview level |
+| 1 | `u8` number of dimensions `d` |
+| 4·d | `u32` chunk coordinates |
+| 4·d | `u32` box start, relative to the chunk's first element |
+| 4·d | `u32` box shape |
+| 1 | `u8` pipeline index (§5) |
+| … | encoded bytes of the box's values, in C order |
+
+A chunk's value is its `CHNK` record (or the fill value if it has none) with its pending slices (§4.6) applied in order, each replacing the values in its box. Later slices win where boxes overlap.
 
 ### 2.4 Footer manifest
 
@@ -178,6 +194,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
                     [{"name": "bytes"}, {"name": "zstd", "level": 5}]],
       "overview": {"method": "mean", "levels": 3},
       "chunk_index": [{"offset": 789, "length": 912}, ...],
+      "slices": [{"offset": 1701, "length": 96}, null, ...],
       "attrs": {}
     }
   },
@@ -189,9 +206,10 @@ The FOOT record payload is a zstd frame containing a JSON object:
 - `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
 - `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information.
 - `chunk_index[k]` points to the chunk index BLOB for overview level `k` (§4.6).
+- `slices[k]`, if present, points to the slice index BLOB for level `k`, or is null if that level has no pending slices (§4.6). The key is omitted when no level has any.
 - `extent` points to a BLOB of zstd-compressed `int64` values with shape `(entries, max(1, axes), 2)`: for each entry and axis, the half-open range `[first, last + 1)` of positions written, or `(0, 0)` if nothing has been written. It is a hull: positions inside it that were never written read as fill. An array without axes stores `(0, 1)` for written entries.
 
-**Placement.** At each commit, writers SHOULD write every BLOB that opening the file needs immediately before the FOOT record: the axis values, catalog, extent and chunk indexes of every array. This includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Compaction (§4.3) keeps this order. A remote reader can then open a file with one read of its last few hundred kilobytes (§6.1). The grid is the exception: an embedded grid's BLOBs stay where they were written, and an external grid is a separate file.
+**Placement.** At each commit, writers SHOULD write every BLOB that opening the file needs immediately before the FOOT record: the axis values, catalog, extent, chunk indexes and slice indexes of every array. This includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Compaction (§4.3) keeps this order. A remote reader can then open a file with one read of its last few hundred kilobytes (§6.1). The grid is the exception: an embedded grid's BLOBs stay where they were written, and an external grid is a separate file.
 
 ### 2.5 Tables
 
@@ -339,7 +357,7 @@ Canonical JSON means sorted keys, no whitespace, UTF-8, and non-finite floats as
 
 `chunks` gives the chunk shape for every dimension. Chunk `(c0, c1, …)` covers indexes `[ci·chunks[i], min((ci+1)·chunks[i], shape[i]))` on the spatial axes, and `[ci·chunks[i], (ci+1)·chunks[i])` on the entry axis and the named axes (§2.3). Overview level `k` uses the same chunk shape over that level's spatial shape.
 
-**Guidance:** for an ensemble read both as maps and as time series, choose chunks that hold several entries, a long run of time steps (all of a short categorical axis) and a moderate spatial block. For example, `(4, 366, 256)` for daily data on 1,657 polygons, `(1, 5, 6, 8192)` for five asset types × six decades on 126,174 polygons, or `(1, 13, 256, 256)` for annual rasters. Aim for 0.5–8 MB per uncompressed chunk. The entry chunk size should be no larger than a typical append, because a partly filled last entry-chunk is rewritten on every append. Likewise, when runs are delivered a few time steps at a time, the time chunk should be no longer than a typical delivery, or the file should be compacted once each run is complete (see §4.2, §4.3).
+**Guidance:** for an ensemble read both as maps and as time series, choose chunks that hold several entries, a long run of time steps (all of a short categorical axis) and a moderate spatial block. For example, `(4, 366, 256)` for daily data on 1,657 polygons, `(1, 5, 6, 8192)` for five asset types × six decades on 126,174 polygons, or `(1, 13, 256, 256)` for annual rasters. Aim for 0.5–8 MB per uncompressed chunk. Writes that fill part of a chunk are stored as slices until compaction (§4.2), so the time chunk can be much longer than a typical delivery. Reads of a chunk that still has slices cost one more record per slice, until it is merged.
 
 ### 4.2 Appending
 
@@ -351,15 +369,22 @@ A file grows in three ways:
 
 In every case the writer:
 
-1. writes new `CHNK` records at the end of the file. A partly filled existing chunk is decoded, merged with the new data and written as a new record (the old record becomes unreferenced). Overview chunks covering the changed region are recomputed;
-2. writes new chunk index, catalog, extent and (if changed) axis BLOBs, then a new `FOOT` record and trailer;
-3. updates the header's footer pointer last.
+1. writes the new data at the end of the file, chunk by chunk:
+   - where it covers a whole chunk, as a `CHNK` record. The chunk's pending slices and any earlier `CHNK` become unreferenced;
+   - where it covers part of a chunk, as a `SLCE` record holding just that part (§2.3), without reading the chunk. Writers SHOULD use a fast pipeline for slices; the reference writer uses the first of the array's pipelines that applies;
+2. recomputes overviews for the positions written: as overview slices where they cover part of an overview chunk, as `CHNK` records where they cover all of it;
+3. writes new chunk index, slice index, catalog, extent and (if changed) axis BLOBs, then a new `FOOT` record and trailer;
+4. updates the header's footer pointer last.
 
-Unreferenced records are dead space. Filling a chunk a little at a time rewrites it repeatedly: filling a 52-year raster one year per session, with 52-year time chunks, left 28× the compacted size on disk; with 4-year chunks, 2.7×. The dead space is reclaimed by compaction (§4.3), normally once a run is complete.
+So a run written one time step per session costs about one time step of writing per session. Slices are kept even once they cover their chunk: merging during the run would write each chunk twice and leave the slices as dead space. Compaction merges them (§4.3), so each chunk is fully encoded once, normally when the run is complete. Writers MAY encode chunks and slices in parallel.
+
+Unreferenced records (replaced chunks and slices, old metadata) are dead space, reclaimed by compaction (§4.3), normally once a run is complete.
 
 ### 4.3 Compaction
 
-A record is **live** if the current manifest references it (BLOBs, and chunks through the chunk index) or if it is a stream-order `GRID`, `SCHM` or `CATL` record. Everything else (superseded chunks, old footers, old index, catalog and extent BLOBs) is dead. Two ways to compact:
+A record is **live** if the current manifest references it (BLOBs, chunks through the chunk index, slices through the slice index) or if it is a stream-order `GRID`, `SCHM` or `CATL` record. Everything else (superseded chunks and slices, old footers, old index, catalog and extent BLOBs) is dead.
+
+Compaction normally also **merges** every chunk that has pending slices: its `CHNK` (if any) and its slices are decoded, combined and written as one `CHNK`, and both count as dead. A compaction in the middle of a run SHOULD NOT merge, so chunks still filling keep their slices; the reference writer does this for automatic compaction (`merge=False`). Two ways to compact:
 
 - **Copy.** Write every live record to a new file, then atomically rename it over the original. Readers that have the old file open keep reading it. The cost is the whole file.
 - **Tail rewrite (in place).** Find the first offset `cut` such that the dead bytes before it are within a slack (the reference writer allows 1% of the live bytes). Records before `cut` keep their offsets and are not touched. Live records from `cut` onward are rewritten contiguously starting at `cut`, followed by new chunk indexes and a new `FOOT` and trailer; references to moved records are remapped. The cost is the tail, not the file.
@@ -368,7 +393,7 @@ Since appends only add records at the end, dead space accumulates after the poin
 
 A tail rewrite modifies bytes that readers may be using, so it requires exclusive access. For crash safety, the writer first writes the new tail to a **journal** next to the file (`<file>.weft-journal`): a 48-byte header (`"WEFTJRNL"`, `u64 cut`, `u64` tail length, `u32` CRC-32 of the tail, `u64` footer offset, `u64` footer length, `u32` footer CRC), then the tail bytes. It flushes the journal to stable storage, copies the tail into the file at `cut`, truncates the file to `cut + length`, flushes, updates the header's footer pointer, flushes, and deletes the journal. A writer or reader that finds a journal whose CRC checks MUST replay it before using the file; a journal that doesn't check is incomplete, means the file was never modified, and is deleted.
 
-Rewritten tails keep stream order: a moved `GRID` follows its BLOBs, each array that had a `SCHM` in the tail gets one `SCHM` with its current definition (after its axis BLOBs) in place of the first, `CATL` records keep their order, and chunks follow in chunk-index order.
+Rewritten tails keep stream order: a moved `GRID` follows its BLOBs, each array that had a `SCHM` in the tail gets one `SCHM` with its current definition (after its axis BLOBs) in place of the first, `CATL` records keep their order, and chunks follow in chunk-index order, then merged chunks, then each level's remaining slices after the chunks they belong to.
 
 Writers MAY compact automatically when a session leaves the file larger than a threshold times its live size; the reference writer supports this as an option (`compact_threshold`) but does not do it by default.
 
@@ -383,6 +408,8 @@ The catalog BLOB is a table (§2.5) whose row order is entry order. Each commit 
 ### 4.6 Chunk index
 
 For each level there is one BLOB: zstd-compressed `u64` pairs `(offset, length)` in C order over the chunk grid, where `offset` and `length` describe the whole `CHNK` record. `(0, 0)` marks a missing chunk.
+
+The **slice index** for a level is a BLOB of zstd-compressed `i64` rows of `3·d + 2` values: chunk coordinates, box start, box shape (as in the `SLCE` record) and the record's `offset` and `length`. Rows for the same chunk are in write order. Readers apply a chunk's slices in that order on top of its `CHNK` (§2.3); a reader that only needs part of a chunk MAY skip slices whose box doesn't overlap it.
 
 The index grows with the number of chunk slots, and every reader of a level loads all of it. For a 9000×19000 raster with chunks `(1, 4, 512, 512)` and 52 years, one entry has 12,090 slots over 8 levels, about 43 KB with zstd. At 300 entries the index is about 11.6 MB, and every commit rewrites it. Files that will hold more than a few dozen entries of a large raster SHOULD be split into one file per entry (or per small group of entries) and read as a collection (§8.1). A paged index is an open question (§9).
 
@@ -443,10 +470,10 @@ A **stream** is a weft file read or written sequentially, without seeking:
 
 - the header has the `STREAMED` flag set and a zero footer pointer;
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
-- the `SCHM` for an array MUST come before its `CHNK`s; it contains the array definition except `catalog`, `chunk_index` and `shape[0]`;
+- the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition except `catalog`, `chunk_index` and `shape[0]`;
 - `CATL` records carry catalog rows and MAY come before or after the chunks of those entries.
 - A later `SCHM` with the same array id replaces the earlier one. Only axis values may change, and only by extending them (§4.2).
-- A chunk key (array, level, coordinates) MAY appear more than once, for example after an append rewrites a partly filled entry-chunk or recomputes overviews. The **last** occurrence wins.
+- A chunk key (array, level, coordinates) MAY appear more than once, for example after a merge or after overviews are recomputed, and `SLCE` records write parts of chunks. A reader applies `CHNK` and `SLCE` records in stream order: a `CHNK` replaces the whole chunk, a `SLCE` its box. Writers keep a chunk's live slices after its live `CHNK`, including through compaction (§4.3).
 - A `FOOT` record followed by a trailer is a commit point. A stream reader MAY stop at the last commit point, or continue reading records that follow it, such as an append in progress.
 
 A stream that ends with a `FOOT` record and a trailer is also a valid random-access file. The reference writer always writes in stream order, so every file it produces can also be read as a stream.
@@ -516,6 +543,7 @@ A reader MUST NOT read a member through the recorded footer without checking the
 - Collections and the collection index (§8.1, §8.2).
 - Metadata placement for one-request opens, and remote reading (§2.4, §6.1).
 - Tables in weft's own encoding (§2.5) instead of Apache Parquet and Arrow IPC, for catalogs, axis values, `CATL` rows, grid cell tables and the collection index.
+- Slices (`SLCE`, §2.3, §4.2, §4.6): writes that fill part of a chunk no longer rewrite it; compaction merges them into chunks.
 
 ### Open questions
 

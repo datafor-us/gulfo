@@ -50,6 +50,16 @@ class ChunkEvent:
 
 
 @dataclass
+class SliceEvent:
+    """Part of a chunk (SPEC §2.3): ``data`` replaces the box starting at ``start``."""
+    name: str
+    level: int
+    coords: tuple
+    start: tuple  # absolute index of the box's first element
+    data: np.ndarray
+
+
+@dataclass
 class EndEvent:
     manifest: dict | None  # None if the stream had no footer
 
@@ -96,7 +106,7 @@ def iter_stream(f, grid=None, base_dir=None, decode=True):
 
     ``grid`` supplies the grid when the stream references an external grid file; otherwise
     ``href`` is resolved against ``base_dir``. A chunk key can appear more than once (after
-    appends); the last occurrence wins, as in the random-access index.
+    appends), and slices write parts of chunks: apply CHNK and SLCE events in order.
     """
     head = _read_exact(f, C.HEADER_SIZE)
     C.unpack_header(head)
@@ -157,6 +167,14 @@ def iter_stream(f, grid=None, base_dir=None, decode=True):
             if decode:
                 arr = codecs.decode(data, meta["pipelines"][pidx], np.dtype(meta["dtype"]), shape)
             yield ChunkEvent(meta["name"], level, tuple(coords), start, arr)
+        elif rtype == b"SLCE":
+            aid, level, coords, bs, bn, pidx, data = C.parse_slice_payload(payload)
+            meta = arrays_by_id.get(aid)
+            if meta is None:
+                raise C.FormatError("SLCE before its SCHM")
+            start = tuple(c * s + b for c, s, b in zip(coords, meta["chunks"], bs))
+            arr = codecs.decode(data, meta["pipelines"][pidx], np.dtype(meta["dtype"]), tuple(bn)) if decode else None
+            yield SliceEvent(meta["name"], level, tuple(coords), start, arr)
         elif rtype == b"FOOT":
             man = json.loads(zstandard.ZstdDecompressor().decompress(payload))
             # a footer is a commit point; later records may follow (appends)
@@ -191,11 +209,11 @@ def read_stream(f, grid=None, base_dir=None):
             grid_obj = ev.grid
         elif isinstance(ev, SchemaEvent):
             # a later SCHM for the same array (an axis extended) replaces meta and axes only
-            out.setdefault(ev.name, {"catalog": [], "chunks": {}}).update(meta=ev.meta, axes=ev.axes)
+            out.setdefault(ev.name, {"catalog": [], "chunks": []}).update(meta=ev.meta, axes=ev.axes)
         elif isinstance(ev, CatalogEvent):
             out[ev.name]["catalog"].append((ev.start, ev.rows))
-        elif isinstance(ev, ChunkEvent):
-            out[ev.name]["chunks"][(ev.level, ev.coords)] = (ev.start, ev.data)
+        elif isinstance(ev, (ChunkEvent, SliceEvent)):
+            out[ev.name]["chunks"].append((ev.level, ev.start, ev.data))  # applied in stream order
     result = {}
     for name, a in out.items():
         parts = {}
@@ -209,7 +227,7 @@ def read_stream(f, grid=None, base_dir=None):
         alens = [len(v) for v in a["axes"].values()]
         levels = {}
         fill = m["fill_value"] if m["fill_value"] is not None else 0
-        for (level, coords), (start, data) in a["chunks"].items():
+        for level, start, data in a["chunks"]:
             if level not in levels:
                 levels[level] = np.full((n, *alens, *grid_obj.spatial_shape(level)), fill, np.dtype(m["dtype"]))
             dst = levels[level]

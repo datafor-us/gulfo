@@ -452,7 +452,9 @@ def test_space_and_explicit_compaction(tmp_path):
     _session_writes(p, d, years, [0])  # run 1, year by year: no automatic compaction
     with weft.open(p) as f:
         sp = f.space()
-        assert sp["size"] == p.stat().st_size and sp["dead"] > 3 * sp["live"]
+        # year slices stay live until compaction; only per-session metadata is dead
+        assert sp["size"] == p.stat().st_size and 0 < sp["dead"] < sp["live"]
+        assert f["v"].slices(0)
     weft.compact(p)  # run 1 finished
     head = p.read_bytes()
     with weft.open(p) as f:
@@ -475,7 +477,7 @@ def test_space_and_explicit_compaction(tmp_path):
     _, res = read_stream(open(p, "rb"))  # stream order survives in-place compaction
     assert np.array_equal(res["v"]["levels"][0], exp, equal_nan=True)
     assert np.array_equal(res["v"]["levels"][1], lv1, equal_nan=True)
-    with weft.open(p, "a", compact_threshold=2.0) as f:  # opt-in compaction on close
+    with weft.open(p, "a", compact_threshold=1.01) as f:  # opt-in compaction on close
         for y in range(20):
             f["v"].write(d[:1, y : y + 1], entry=0, year=y)
             f.flush()

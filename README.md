@@ -52,7 +52,9 @@ For regular grids, use `weft.RegularGrid(crs, transform, (h, w), mask=...)` with
 
 ### Compaction
 
-Writes that fill part of a chunk rewrite the whole chunk, so a run written one year per session leaves dead space. Compact explicitly once a run is complete (automatic compaction on close is available with `weft.open(path, "a", compact_threshold=2.0)`, but off by default):
+Chunks, slices, overview tiles and compaction merges are encoded, and chunks read are decoded, on a thread pool (`workers=` on `weft.create`, `weft.open` and `weft.compact`; default up to 8). The records are written in the same order as with one thread, so the file is byte-identical.
+
+Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete (automatic compaction on close is available with `weft.open(path, "a", compact_threshold=2.0)`, but off by default, and doesn't merge):
 
 - `weft.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
 - `weft.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.

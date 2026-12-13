@@ -145,18 +145,38 @@ SERIALIZERS = {"bytes": (_bytes_enc, _bytes_dec), "pcodec": (_pcodec_enc, _pcode
 
 # --- bytes -> bytes compressors -----------------------------------------------------------
 
+_SHUFFLE_BLOCK = 65536  # elements per pass, so a block's output stays in cache
+
+
 def _shuffle_enc(b, step):
     """Byte shuffle: byte k of every element, for k = 0..s-1. Trailing bytes that don't make a
     whole element are copied unchanged, so the output has the input's length."""
-    s = step["element_size"]
-    n = len(b) // s
-    return np.ascontiguousarray(np.frombuffer(b, np.uint8, n * s).reshape(n, s).T).tobytes() + bytes(b[n * s :])
+    return _shuffle(b, step["element_size"], True)
 
 
 def _shuffle_dec(b, step):
-    s = step["element_size"]
-    n = len(b) // s
-    return np.ascontiguousarray(np.frombuffer(b, np.uint8, n * s).reshape(s, n).T).tobytes() + bytes(b[n * s :])
+    return _shuffle(b, step["element_size"], False)
+
+
+def _shuffle(b, s, enc):
+    """One strided copy per byte position, in cache-sized blocks: about twice as fast as a
+    numpy transpose, and it scales on threads. Returns a memoryview of the new buffer."""
+    src = np.frombuffer(b, np.uint8)
+    n = len(src) // s
+    out = np.empty(len(src), np.uint8)
+    out[n * s :] = src[n * s :]
+    if enc:
+        elems, planes = src[: n * s].reshape(n, s), out[: n * s].reshape(s, n)
+    else:
+        planes, elems = src[: n * s].reshape(s, n), out[: n * s].reshape(n, s)
+    for i in range(0, n, _SHUFFLE_BLOCK):
+        j = min(i + _SHUFFLE_BLOCK, n)
+        for k in range(s):
+            if enc:
+                planes[k, i:j] = elems[i:j, k]
+            else:
+                elems[i:j, k] = planes[k, i:j]
+    return memoryview(out)
 
 
 def _zstd_enc(b, step):
@@ -213,7 +233,7 @@ def encode(a: np.ndarray, pipeline) -> bytes:
     b = SERIALIZERS[ser["name"]][0](a, ser)
     for s in comps:
         b = COMPRESSORS[s["name"]][0](b, s)
-    return b"".join(sides) + b
+    return b"".join([*sides, b])  # b may be a memoryview
 
 
 def decode(b: bytes, pipeline, dtype, shape) -> np.ndarray:

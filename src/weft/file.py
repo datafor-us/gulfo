@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import collections
 import itertools
 import json
 import math
 import os
+import threading
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -18,6 +21,27 @@ from . import codecs
 from . import container as C
 from . import table
 from .grid import IrregularGrid, RegularGrid, aggregate_regular, read_grid
+
+DEFAULT_WORKERS = min(8, os.cpu_count() or 1)  # encoding scales ~2.5-3x on threads, flat past 8
+_pools: dict[int, ThreadPoolExecutor] = {}
+
+
+def _pmap(fn, items, workers):
+    """``map(fn, items)`` on a thread pool, in order, with at most 4 x workers items in flight.
+    ``items`` is consumed lazily in the calling thread (so it may do the I/O). Called from a
+    pool thread (e.g. a read inside an overview tile), it runs serially: waiting on the same
+    pool from inside it could deadlock."""
+    if not workers or workers <= 1 or threading.current_thread().name.startswith("weft-pool"):
+        yield from map(fn, items)
+        return
+    pool = _pools.get(workers) or _pools.setdefault(workers, ThreadPoolExecutor(workers, "weft-pool"))
+    pending = collections.deque()
+    for it in items:
+        pending.append(pool.submit(fn, it))
+        if len(pending) >= 4 * workers:
+            yield pending.popleft().result()
+    while pending:
+        yield pending.popleft().result()
 
 # --------------------------------------------------------------------------------------
 # small helpers
@@ -227,8 +251,12 @@ class Array:
         self._catalog_ref = meta.get("catalog")
         self._index: dict[int, np.ndarray] = {}
         self._index_refs = meta.get("chunk_index", [])
+        # pending slices per level: chunk coords -> [(offset, length, box_start, box_shape)], write order
+        self._slices: dict[int, dict[tuple, list]] = {}
+        self._slice_refs = meta.get("slices") or []
         self._schema_written = bool(meta.get("_schema_written", False))
-        self._dirty: set[tuple] = set()
+        # chunk key (entry and axis chunk coords) -> hull [[lo, hi), ...] of positions written this session
+        self._dirty: dict[tuple, list] = {}
         self.axes: list[_AxisState] = []
         for a in meta.get("axes", []):
             vals = a["array"] if "array" in a else \
@@ -324,16 +352,55 @@ class Array:
             b[axis] = (coords[axis] * self.chunks[axis], (coords[axis] + 1) * self.chunks[axis])
         return tuple(b)
 
+    def slices(self, level) -> dict:
+        """Pending slices of level ``level``: chunk coords -> [(offset, length, box_start,
+        box_shape)] in write order (SPEC §4.2). Empty once every chunk is merged."""
+        if level not in self._slices:
+            d = {}
+            ref = self._slice_refs[level] if level < len(self._slice_refs) else None
+            if ref:
+                nd = len(self.chunks)
+                raw = zstandard.ZstdDecompressor().decompress(self.file._reader.record(ref))
+                for r in np.frombuffer(raw, "<i8").reshape(-1, 3 * nd + 2).tolist():
+                    d.setdefault(tuple(r[:nd]), []).append((r[3 * nd], r[3 * nd + 1], tuple(r[nd : 2 * nd]),
+                                                            tuple(r[2 * nd : 3 * nd])))
+            self._slices[level] = d
+        return self._slices[level]
+
+    def _slice_rows(self, level) -> np.ndarray:
+        rows = [(*c, *bs, *bn, o, n) for c, items in self.slices(level).items() for o, n, bs, bn in items]
+        return np.asarray(rows, np.int64).reshape(-1, 3 * len(self.chunks) + 2)
+
+    def _chunk_shape(self, coords, level):
+        return tuple(b - a for a, b in self.chunk_bounds(coords, level))
+
     def read_chunk(self, coords, level=0) -> np.ndarray:
-        bounds = self.chunk_bounds(coords, level)
-        shape = tuple(b - a for a, b in bounds)
-        off, ln = self.index(level)[tuple(coords)]
-        if ln == 0:
-            return np.full(shape, self.fill_value if self.fill_value is not None else 0, dtype=self.dtype)
-        return self._decode_chunk(self.file._read_record(int(off), int(ln)), coords, level)
+        coords = tuple(coords)
+        off, ln = self.index(level)[coords]
+        base = self.file._read_record(int(off), int(ln)) if ln else None
+        pend = [self.file._read_record(int(o), int(n)) for o, n, _, _ in self.slices(level).get(coords, ())]
+        return self._assemble(coords, level, base, pend)
+
+    def _assemble(self, coords, level, base, slices) -> np.ndarray:
+        """A chunk from its CHNK payload (or fill if None) with SLCE payloads applied in order."""
+        if base is not None:
+            out = self._decode_chunk(base, coords, level)
+            if not slices:
+                return out
+            out = np.array(out)
+        else:
+            fill = self.fill_value if self.fill_value is not None else 0
+            out = np.full(self._chunk_shape(coords, level), fill, dtype=self.dtype)
+        for p in slices:
+            aid, lv, cc, bs, bn, pidx, data = C.parse_slice_payload(p)
+            if aid != self.id or lv != level or tuple(cc) != tuple(coords):
+                raise C.FormatError(f"slice key mismatch at {coords}")
+            out[tuple(slice(s, s + n) for s, n in zip(bs, bn))] = \
+                codecs.decode(data, self.pipelines[pidx], self.dtype, tuple(bn))
+        return out
 
     def _decode_chunk(self, payload, coords, level) -> np.ndarray:
-        shape = tuple(b - a for a, b in self.chunk_bounds(coords, level))
+        shape = self._chunk_shape(coords, level)
         aid, lv, cc, pidx, data = C.parse_chunk_payload(payload)
         if aid != self.id or lv != level or tuple(cc) != tuple(coords):
             raise C.FormatError(f"chunk key mismatch at {coords}")
@@ -397,22 +464,48 @@ class Array:
                 groups[c][1].append(i - c * self.chunks[ax])
             per_axis.append(groups)
         idx = self.index(level)
+        sl = self.slices(level)
         todo = []
         for combo in itertools.product(*[sorted(g.items()) for g in per_axis]):
             coords = tuple(c for c, _ in combo)
             off, ln = idx[coords]
-            if ln:
-                todo.append((combo, coords, int(off), int(ln)))
+            recs = [(int(off), int(ln))] if ln else []
+            pend = sl.get(coords)
+            if pend:  # only the slices that overlap what is asked for
+                span = [(min(l), max(l) + 1) for _, (_, l) in combo]
+                recs += [(int(o), int(n)) for o, n, bs, bn in pend
+                         if all(s < hi and s + k > lo for s, k, (lo, hi) in zip(bs, bn, span))]
+            if recs:
+                todo.append((combo, coords, bool(ln), recs))
         src = self.file._writer if self.file._writer is not None else self.file._reader
         for start in range(0, len(todo), 256):  # bounded batches keep memory flat on big reads
             batch = todo[start : start + 256]
-            blobs = src.read_many([(o, n) for _, _, o, n in batch])
-            for (combo, coords, _, _), rec in zip(batch, blobs):
-                chunk = self._decode_chunk(C.unpack_record(rec)[1], coords, level)
-                local = np.ix_(*[np.asarray(l) for _, (_, l) in combo])
-                dest = np.ix_(*[np.asarray(p) for _, (p, _) in combo])
-                out[dest] = chunk[local]
+            blobs = iter(src.read_many([r for *_, recs in batch for r in recs]))
+            items = [(combo, coords, has_base, [next(blobs) for _ in recs]) for combo, coords, has_base, recs in batch]
+            for _ in _pmap(lambda it: self._place(out, level, *it), items, self.file.workers):
+                pass
         return out
+
+    def _place(self, out, level, combo, coords, has_base, records):
+        """Decode one chunk's records and copy the part asked for into ``out``; chunks write
+        disjoint parts, so this runs on the pool. The chunk itself is never built: ``out``
+        starts as fill, the base (if any) is copied in, then each slice's overlap with the
+        request, in write order."""
+        payloads = [C.unpack_record(r)[1] for r in records]
+        pos = [np.asarray(p) for _, (p, _) in combo]  # positions in out, per axis
+        loc = [np.asarray(l) for _, (_, l) in combo]  # positions in the chunk, per axis
+        if has_base:
+            out[np.ix_(*pos)] = self._decode_chunk(payloads.pop(0), coords, level)[np.ix_(*loc)]
+        for p in payloads:
+            aid, lv, cc, bs, bn, pidx, data = C.parse_slice_payload(p)
+            if aid != self.id or lv != level or tuple(cc) != tuple(coords):
+                raise C.FormatError(f"slice key mismatch at {coords}")
+            inside = [(l >= b) & (l < b + n) for l, b, n in zip(loc, bs, bn)]
+            if not all(m.any() for m in inside):
+                continue
+            box = codecs.decode(data, self.pipelines[pidx], self.dtype, tuple(bn))
+            out[np.ix_(*[q[m] for q, m in zip(pos, inside)])] = \
+                box[np.ix_(*[l[m] - b for l, m, b in zip(loc, inside, bs)])]
 
     # writing ------------------------------------------------------------------------------
     def _require_writable(self):
@@ -471,9 +564,18 @@ class Array:
             empty = e[:, 1] == 0
             e[:, 0] = np.where(empty, lo, np.minimum(e[:, 0], lo))
             e[:, 1] = np.maximum(e[:, 1], hi)
-        ranges = [range(s // c, (s + n - 1) // c + 1)
-                  for s, n, c in zip(start[: 1 + self._k], data.shape, self.chunks)]
-        self._dirty.update(itertools.product(*ranges))
+        self._mark_dirty(start[: 1 + self._k], data.shape[: 1 + self._k])
+
+    def _mark_dirty(self, start, shape):
+        """Record, per (entry, *axes) chunk key, the hull of positions written, so overviews are
+        rebuilt for just those positions."""
+        ranges = [range(s // c, (s + n - 1) // c + 1) for s, n, c in zip(start, shape, self.chunks)]
+        for key in itertools.product(*ranges):
+            box = [[max(s, k * c), min(s + n, (k + 1) * c)] for s, n, c, k in zip(start, shape, self.chunks, key)]
+            hull = self._dirty.get(key)
+            if hull is not None:
+                box = [[min(a[0], b[0]), max(a[1], b[1])] for a, b in zip(hull, box)]
+            self._dirty[key] = box
 
     def extend_axis(self, name, values):
         """Append values to an axis: later values for a sorted axis, new unique values for a
@@ -557,9 +659,16 @@ class Array:
         return bool((block == fv).all())
 
     def _write_region(self, data, start, level):
-        w = self.file._writer
-        idx = self.index(level)
+        """Whole chunks are encoded with every pipeline and written as CHNK records. Parts of
+        chunks are written as SLCE records with the first pipeline that applies, without
+        reading the chunk; compaction merges them (§4.2). Blocks are encoded on the file's
+        worker threads and written in chunk order."""
+        self._store(level, _pmap(self._encode_block, self._blocks(data, start, level), self.file.workers))
+
+    def _blocks(self, data, start, level):
+        """The region's part of each chunk it touches: (coords, chunk bounds, box or None if whole, data)."""
         ranges = [range(s // c, (s + n - 1) // c + 1) for s, n, c in zip(start, data.shape, self.chunks)]
+
         for coords in itertools.product(*ranges):
             bounds = self.chunk_bounds(coords, level)
             # intersection of region and chunk, in chunk-local and data-local coordinates
@@ -569,31 +678,51 @@ class Array:
                 src.append(slice(lo - s, hi - s))
                 dst.append(slice(lo - a, hi - a))
                 full &= lo == a and hi == b
-            if full:
-                block = np.ascontiguousarray(data[tuple(src)], dtype=self.dtype)
-            else:
-                block = self.read_chunk(coords, level).copy()
-                block[tuple(dst)] = data[tuple(src)]
-            chunk_start = tuple(a for a, _ in bounds)
-            block = self._apply_mask(block, chunk_start, level)
-            if self._is_all_fill(block):
-                idx[coords] = (0, 0)
+            box = None if full else tuple(d.start for d in dst)
+            yield coords, level, bounds, box, data[tuple(src)]
+
+    def _encode_block(self, item):
+        """Mask and encode one block from ``_blocks`` (thread-safe)."""
+        coords, level, bounds, box, block = item
+        block = np.ascontiguousarray(block, dtype=self.dtype)
+        origin = tuple(a + (box[i] if box else 0) for i, (a, _) in enumerate(bounds))
+        block = self._apply_mask(block, origin, level)
+        fill = self._is_all_fill(block)
+        if fill and box is None:
+            return coords, box, block.shape, fill, None
+        return coords, box, block.shape, fill, codecs.encode_best(
+            block, self.pipelines, "first" if box else self.codec_selection)
+
+    def _store(self, level, encoded):
+        """Write encoded blocks (in the order given) as CHNK or SLCE records."""
+        w = self.file._writer
+        idx = self.index(level)
+        sl = self.slices(level)
+        for coords, box, shape, fill, enc in encoded:
+            if box is None:  # whole chunk: replaces the chunk and its slices
+                sl.pop(coords, None)
+                if fill:
+                    idx[coords] = (0, 0)
+                else:
+                    r = w.write_record(b"CHNK", C.chunk_payload(self.id, level, coords, *enc))
+                    idx[coords] = (r["offset"], r["length"])
                 continue
-            pidx, enc = codecs.encode_best(block, self.pipelines, self.codec_selection)
-            r = w.write_record(b"CHNK", C.chunk_payload(self.id, level, coords, pidx, enc))
-            idx[coords] = (r["offset"], r["length"])
+            if fill and not idx[coords][1] and coords not in sl:
+                continue  # nothing stored there yet, and nothing to store
+            r = w.write_record(b"SLCE", C.slice_payload(self.id, level, coords, box, shape, *enc))
+            sl.setdefault(coords, []).append((r["offset"], r["length"], box, shape))
 
     def build_overviews(self):
-        """Recompute overview levels for every dirty block of (entry, *axes) chunks."""
+        """Recompute overview levels for the positions written in each (entry, *axes) chunk:
+        overview slices for part of a chunk, overview chunks for a whole one (§1.7, §4.2)."""
         method = self.overview.get("method")
         if not method or not self.levels or not self._dirty:
             self._dirty.clear()
             return
-        shp = self.shape(0)[: 1 + self._k]
         ns = len(self.grid.spatial_dims)
         regular = isinstance(self.grid, RegularGrid)
         for key in sorted(self._dirty):
-            rngs = [np.arange(c * cs, min((c + 1) * cs, n)) for c, cs, n in zip(key, self.chunks, shp)]
+            rngs = [np.arange(lo, hi) for lo, hi in self._dirty[key]]
             starts = tuple(int(r[0]) for r in rngs)
             if regular:
                 self._build_overviews_tiled(rngs, starts, method)
@@ -612,15 +741,21 @@ class Array:
         for level in range(1, self.levels + 1):
             H, W = self.grid.spatial_shape(level)
             ph, pw = self.grid.spatial_shape(level - 1)
-            for r0 in range(0, H, ch):
-                for c0 in range(0, W, cw):
-                    r1, c1 = min(r0 + ch, H), min(c0 + cw, W)
-                    rows = np.arange(2 * r0, min(2 * r1, ph))
-                    cols = np.arange(2 * c0, min(2 * c1, pw))
-                    prev = self._gather([*rngs, rows, cols], level - 1)
-                    valid = self._valid_mask(prev, (*starts, 2 * r0, 2 * c0), level - 1)
-                    agg, _ = aggregate_regular(prev, valid, method, self.fill_value, (r1 - r0, c1 - c0))
-                    self._write_region(agg, (*starts, r0, c0), level)
+
+            def tile(rc, level=level, H=H, W=W, ph=ph, pw=pw):
+                # reads only level - 1, which is complete; tiles run on the worker threads
+                r0, c0 = rc
+                r1, c1 = min(r0 + ch, H), min(c0 + cw, W)
+                rows = np.arange(2 * r0, min(2 * r1, ph))
+                cols = np.arange(2 * c0, min(2 * c1, pw))
+                prev = self._gather([*rngs, rows, cols], level - 1)
+                valid = self._valid_mask(prev, (*starts, 2 * r0, 2 * c0), level - 1)
+                agg, _ = aggregate_regular(prev, valid, method, self.fill_value, (r1 - r0, c1 - c0))
+                return [self._encode_block(b) for b in self._blocks(agg, (*starts, r0, c0), level)]
+
+            tiles = itertools.product(range(0, H, ch), range(0, W, cw))
+            for encoded in _pmap(tile, tiles, self.file.workers):
+                self._store(level, encoded)
 
     # manifest -----------------------------------------------------------------------------
     def _meta(self, schema_only=False) -> dict:
@@ -640,6 +775,14 @@ class Array:
             m["shape"] = list(self.shape(0))
         return m
 
+    def _slice_index_refs(self, w: C.Writer) -> list:
+        """One slice index BLOB (or null) per level; an empty list if nothing is pending."""
+        refs = []
+        for lv in range(self.levels + 1):
+            rows = self._slice_rows(lv)
+            refs.append(w.write_record(b"BLOB", _zstd_i8(rows)) if len(rows) else None)
+        return refs if any(refs) else []
+
     def _commit_meta(self, w: C.Writer) -> dict:
         # Everything an open needs is written together just before the footer, so a reader
         # can get it with one read of the file's tail (SPEC §2.4). That includes fresh copies
@@ -651,7 +794,11 @@ class Array:
         m["chunk_index"] = [w.write_record(b"BLOB", _zstd_i8(self.index(lv).astype("<u8").view("<i8")))
                             for lv in range(self.levels + 1)]
         m["extent"] = w.write_record(b"BLOB", _zstd_i8(self._extent[: self.n_entries]))
+        m["slices"] = self._slice_index_refs(w)
+        if not m["slices"]:
+            del m["slices"]
         self._catalog_ref, self._index_refs = m["catalog"], m["chunk_index"]
+        self._slice_refs = m.get("slices", [])
         self._index_axes = [len(a.values) for a in self.axes]
         return m
 
@@ -672,6 +819,7 @@ class File:
         self._writer: C.Writer | None = None
         self._grid_reader = None
         self.compact_threshold = None
+        self.workers = DEFAULT_WORKERS  # threads that encode chunks and slices (1: none)
         self._manifest = self._footer = None
 
     def __getitem__(self, name) -> Array:
@@ -764,6 +912,7 @@ class File:
             m = man["arrays"][name]
             live += _sum_refs({k: v for k, v in m.items() if k != "chunk_index"}) + _sum_refs(m["chunk_index"])
             live += int(sum(a.index(lv)[..., 1].sum() for lv in range(a.levels + 1)))
+            live += sum(n for lv in range(a.levels + 1) for items in a.slices(lv).values() for _, n, _, _ in items)
         return {"size": size, "live": live, "dead": size - live}
 
     def close(self):
@@ -776,7 +925,7 @@ class File:
                 if self._reader is not None:
                     self._reader.close()
                     self._reader = None
-                compact(self.path)
+                compact(self.path, merge=False, workers=self.workers)  # mid-run: keep slices of unfilled chunks
         if self._reader is not None:
             self._reader.close()
             self._reader = None
@@ -798,12 +947,15 @@ def _resolve_grid(f: File, gdef: dict, base: str):
     return read_grid(gdef, f._reader)
 
 
-def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=None, attrs=None) -> File:
-    """Create a file with an embedded ``grid`` or a reference to an external ``grid_file``."""
+def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=None, attrs=None,
+           workers=None) -> File:
+    """Create a file with an embedded ``grid`` or a reference to an external ``grid_file``.
+    ``workers`` is the number of threads that encode chunks (default ``DEFAULT_WORKERS``)."""
     if (grid is None) == (grid_file is None):
         raise ValueError("give exactly one of grid= or grid_file=")
     f = File()
     f.path = os.fspath(path)
+    f.workers = workers or DEFAULT_WORKERS
     if os.path.exists(C.journal_path(path)):
         os.remove(C.journal_path(path))  # a journal for a file we are replacing
     f._writer = C.Writer(path, "w")
@@ -869,11 +1021,12 @@ def _map_refs(obj, fn):
     return obj
 
 
-def open_file(path, mode="r", *, compact_threshold=None, reader_options=None) -> File:
+def open_file(path, mode="r", *, compact_threshold=None, reader_options=None, workers=None) -> File:
     """Open a path or an http(s) URL (read-only) for reading ("r") or appending ("a").
     ``reader_options`` go to the HTTP reader (tail, gap, workers). With ``compact_threshold`` set, an append
     session compacts the file on close when its size exceeds that multiple of the live bytes;
-    by default compaction is explicit (``weft.compact``), e.g. once a run is complete."""
+    by default compaction is explicit (``weft.compact``), e.g. once a run is complete.
+    ``workers`` is the number of threads that encode chunks (default ``DEFAULT_WORKERS``)."""
     remote = C.is_url(path)
     if remote and mode != "r":
         raise ValueError("remote files are read-only")
@@ -881,6 +1034,7 @@ def open_file(path, mode="r", *, compact_threshold=None, reader_options=None) ->
         C.replay_journal(path)  # finish an interrupted in-place compaction
     f = File()
     f.path = path if remote else os.fspath(path)
+    f.workers = workers or DEFAULT_WORKERS
     f._reader = C.open_reader(f.path, **(reader_options or {}))
     _, info = C.read_manifest(f._reader)
     man = info["manifest"]
@@ -897,6 +1051,7 @@ def open_file(path, mode="r", *, compact_threshold=None, reader_options=None) ->
             _ = a.catalog
             for level in range(a.levels + 1):
                 a.index(level)
+                a.slices(level)
         f._writer = C.Writer(path, "a")
         f.compact_threshold = compact_threshold
     elif mode != "r":
@@ -920,27 +1075,35 @@ def _records(reader: C.Reader, end: int):
     return out
 
 
-def _plan(s: File) -> dict:
-    """Classify records as live or dead. Live: BLOBs the manifest references (except chunk
-    indexes, which are always rewritten), chunks the indexes reference, and the stream-order
-    GRID/SCHM/CATL records."""
+def _plan(s: File, merge: bool) -> dict:
+    """Classify records as live or dead. Live: BLOBs the manifest references (except chunk and
+    slice indexes, which are always rewritten), chunks the indexes reference, pending slices,
+    and the stream-order GRID/SCHM/CATL records. With ``merge``, a chunk that has slices is
+    rebuilt, so its old CHNK and its SLCEs count as dead."""
     _, info = C.read_manifest(s._reader)
     man, foot = info["manifest"], info["footer"]
     end = foot["offset"] + foot["length"] + C.TRAILER.size
     blobs = set()
     if "href" not in man["grid"]:
         blobs |= {r["offset"] for r in _iter_refs(man["grid"])}
-    chunks = set()
+    chunks, slices = set(), set()
     for name, a in s.arrays.items():
         m = man["arrays"][name]
-        blobs |= {r["offset"] for r in _iter_refs({k: v for k, v in m.items() if k != "chunk_index"})}
+        blobs |= {r["offset"] for r in _iter_refs({k: v for k, v in m.items() if k not in ("chunk_index", "slices")})}
         for lv in range(a.levels + 1):
-            idx = a.index(lv).reshape(-1, 2)
-            chunks |= set(idx[idx[:, 1] > 0, 0].tolist())
+            idx = a.index(lv)
+            sl = a.slices(lv)
+            if not merge:
+                slices |= {o for items in sl.values() for o, *_ in items}
+            flat = idx.reshape(-1, 2)
+            live_chunks = set(flat[flat[:, 1] > 0, 0].tolist())
+            if merge:
+                live_chunks -= {int(idx[c][0]) for c in sl if idx[c][1]}
+            chunks |= live_chunks
     recs = _records(s._reader, end)
     live = [(t in (b"GRID", b"SCHM", b"CATL")) or (t == b"BLOB" and o in blobs) or (t == b"CHNK" and o in chunks)
-            for o, _, t in recs]
-    return {"manifest": man, "recs": recs, "live": live, "end": end}
+            or (t == b"SLCE" and o in slices) for o, _, t in recs]
+    return {"manifest": man, "recs": recs, "live": live, "end": end, "merge": merge}
 
 
 def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
@@ -981,17 +1144,50 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
             meta = _map_refs(a._meta(schema_only=True), remap)
             w.write_record(b"SCHM", C.dumps({"name": name, **meta}))
     # chunks of every level, then the metadata an open needs, then the footer (SPEC §2.4)
-    indexes = {}
+    # With merge, chunks that have slices are rebuilt (base + slices, every pipeline) after the
+    # copied chunks of their level; without, their slices are copied after them (§4.2).
+    indexes, slice_rows = {}, {}
     for name, a in s.arrays.items():
-        indexes[name] = []
+        indexes[name], slice_rows[name] = [], []
         for lv in range(a.levels + 1):
             idx = a.index(lv).copy()
+            sl = a.slices(lv)
             flat = idx.reshape(-1, 2)
+            rebuilt = {int(np.ravel_multi_index(c, idx.shape[:-1])) for c in sl} if plan["merge"] else set()
             for i in np.flatnonzero((flat[:, 1] > 0) & (flat[:, 0] >= cut)):
+                if int(i) in rebuilt:
+                    continue
                 off = int(flat[i, 0])
                 r = copy(off, by_off[off])
                 flat[i] = (r["offset"], r["length"])
+            rows = []
+            if plan["merge"]:
+                def reads(a=a, lv=lv, idx=idx, sl=sl):  # in this thread, in file order per chunk
+                    for coords in sorted(sl):
+                        off, ln = idx[coords]
+                        yield (coords, s._read_record(int(off), int(ln)) if ln else None,
+                               [s._read_record(int(o), int(n)) for o, n, _, _ in sl[coords]])
+
+                def merge(item, a=a, lv=lv):
+                    coords, base, parts = item
+                    block = a._assemble(coords, lv, base, parts)
+                    if a._is_all_fill(block):
+                        return coords, None
+                    return coords, codecs.encode_best(block, a.pipelines, a.codec_selection)
+
+                for coords, enc in _pmap(merge, reads(), s.workers):
+                    if enc is None:
+                        idx[coords] = (0, 0)
+                        continue
+                    r = w.write_record(b"CHNK", C.chunk_payload(a.id, lv, coords, *enc))
+                    idx[coords] = (r["offset"], r["length"])
+            else:
+                for coords in sorted(sl):
+                    for o, n, bs, bn in sl[coords]:
+                        r = copy(o, n) if o >= cut else {"offset": o, "length": n}
+                        rows.append((*coords, *bs, *bn, r["offset"], r["length"]))
             indexes[name].append(idx)
+            slice_rows[name].append(rows)
     arrays = {}
     for name, a in s.arrays.items():
         src_meta = man["arrays"][name]
@@ -1006,13 +1202,19 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
                 m[key] = fresh(src_meta[key])
         m["chunk_index"] = [w.write_record(b"BLOB", _zstd_i8(idx.astype("<u8").view("<i8")))
                             for idx in indexes[name]]
+        m.pop("slices", None)
+        if any(slice_rows[name]):
+            m["slices"] = [w.write_record(b"BLOB", _zstd_i8(np.asarray(rows, np.int64))) if rows else None
+                           for rows in slice_rows[name]]
         arrays[name] = m
     w.commit({**man, "grid": _map_refs(man["grid"], remap) if "href" not in man["grid"] else man["grid"],
               "arrays": arrays})
 
 
-def compact(src, dst=None, *, slack=0.01) -> dict:
-    """Reclaim dead space (SPEC §4.3).
+def compact(src, dst=None, *, slack=0.01, merge=True, workers=None) -> dict:
+    """Reclaim dead space (SPEC §4.3) and, with ``merge`` (the default), merge every chunk's
+    pending slices into a single chunk record (§4.2). Pass ``merge=False`` to compact in the
+    middle of a run, so chunks that are still filling keep their slices.
 
     ``compact(path)`` works in place and rewrites only the tail of the file: everything from
     the first dead record past ``slack`` (a fraction of the live bytes that may stay dead)
@@ -1023,11 +1225,14 @@ def compact(src, dst=None, *, slack=0.01) -> dict:
     ``compact(src, dst)`` writes a fully compacted copy to ``dst`` and leaves ``src`` alone;
     use it (then ``os.replace``) when readers may be active.
 
+    Merged chunks are encoded on ``workers`` threads (default ``DEFAULT_WORKERS``).
+
     Returns {"size_before", "size_after", "rewritten"} in bytes."""
     C.replay_journal(src)
-    s = open_file(src)
+    s = open_file(src, workers=workers)
     try:
-        plan = _plan(s)
+        plan = _plan(s, merge)
+        pending = merge and any(a.slices(lv) for a in s.arrays.values() for lv in range(a.levels + 1))
         size = s._reader.size
         if dst is not None:
             w = C.Writer(dst, "w")
@@ -1041,6 +1246,8 @@ def compact(src, dst=None, *, slack=0.01) -> dict:
                     if dead > budget:
                         cut = off
                         break
+            if cut is None and pending:
+                cut = plan["end"]  # nothing worth moving, but merged chunks go at the end
             if cut is None:
                 if plan["end"] < size:
                     with open(src, "r+b") as f:

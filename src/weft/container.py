@@ -103,6 +103,26 @@ def parse_chunk_payload(p: bytes):
     return aid, level, coords, p[o], p[o + 1 :]
 
 
+def slice_payload(array_id: int, level: int, coords, box_start, box_shape, pipeline_index: int,
+                  data: bytes) -> bytes:
+    """SLCE: part of a chunk (a box in chunk-local coordinates), SPEC §2.3."""
+    nd = len(coords)
+    return (
+        CHUNK_KEY.pack(array_id, level, nd)
+        + struct.pack(f"<{3 * nd}I", *coords, *box_start, *box_shape)
+        + bytes([pipeline_index])
+        + data
+    )
+
+
+def parse_slice_payload(p: bytes):
+    aid, level, nd = CHUNK_KEY.unpack_from(p, 0)
+    o = CHUNK_KEY.size
+    v = struct.unpack_from(f"<{3 * nd}I", p, o)
+    o += 12 * nd
+    return aid, level, v[:nd], v[nd : 2 * nd], v[2 * nd :], p[o], p[o + 1 :]
+
+
 # --- file access ------------------------------------------------------------------------
 
 
