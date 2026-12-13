@@ -703,3 +703,26 @@ def test_shuffle_layout():
     from weft import codecs
     b = np.array([0x0201, 0x0403], "<u2").tobytes() + b"\x09"
     assert codecs._shuffle_enc(b, {"element_size": 2}) == bytes([1, 3, 2, 4, 9])
+
+
+@pytest.mark.parametrize("dtype,fill", [("int32", -9999), ("float32", math.nan), ("uint8", 255)])
+@pytest.mark.parametrize("shape", [(2, 6, 8), (1, 7, 9), (1, 1)])
+def test_regular_aggregation_matches_reference(dtype, fill, shape):
+    from weft.grid import _finish, aggregate_regular
+    rng = np.random.default_rng(2)
+    v = rng.integers(0, 200, shape).astype(dtype)
+    ok = rng.random(shape) > 0.3
+    out_shape = ((shape[-2] + 1) // 2, (shape[-1] + 1) // 2)
+    H2, W2 = out_shape
+    pad = [(0, 0)] * (len(shape) - 2) + [(0, 2 * H2 - shape[-2]), (0, 2 * W2 - shape[-1])]
+    four = lambda x: np.pad(x, pad).reshape(*shape[:-2], H2, 2, W2, 2).swapaxes(-3, -2).reshape(*shape[:-2], H2, W2, 4)
+    v4, ok4 = four(v).astype(np.float64), four(ok)
+    ref = {"mean": np.where(ok4, v4, 0).sum(-1) / np.maximum(ok4.sum(-1), 1),
+           "sum": np.where(ok4, v4, 0).sum(-1),
+           "min": np.where(ok4, v4, np.inf).min(-1),
+           "max": np.where(ok4, v4, -np.inf).max(-1),
+           "nearest": np.take_along_axis(v4, ok4.argmax(-1)[..., None], -1)[..., 0]}
+    for method, r in ref.items():
+        out, has = aggregate_regular(v, ok, method, fill, out_shape)
+        assert np.array_equal(has, ok4.any(-1))
+        assert np.array_equal(out, _finish(r, ok4.any(-1), fill, v.dtype), equal_nan=True), method

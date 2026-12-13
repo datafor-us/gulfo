@@ -26,6 +26,18 @@ DEFAULT_WORKERS = min(8, os.cpu_count() or 1)  # encoding scales ~2.5-3x on thre
 _pools: dict[int, ThreadPoolExecutor] = {}
 
 
+def _ix(idx):
+    """Index for the cross product of per-axis positions: slices where every axis is a run of
+    consecutive positions (a cheap view), else ``np.ix_`` (a gather)."""
+    sl = []
+    for i in idx:
+        if len(i) and i[-1] - i[0] == len(i) - 1 and (len(i) < 3 or np.all(np.diff(i) == 1)):
+            sl.append(slice(int(i[0]), int(i[-1]) + 1))
+        else:
+            return np.ix_(*idx)
+    return tuple(sl)
+
+
 def _pmap(fn, items, workers):
     """``map(fn, items)`` on a thread pool, in order, with at most 4 x workers items in flight.
     ``items`` is consumed lazily in the calling thread (so it may do the I/O). Called from a
@@ -495,7 +507,7 @@ class Array:
         pos = [np.asarray(p) for _, (p, _) in combo]  # positions in out, per axis
         loc = [np.asarray(l) for _, (_, l) in combo]  # positions in the chunk, per axis
         if has_base:
-            out[np.ix_(*pos)] = self._decode_chunk(payloads.pop(0), coords, level)[np.ix_(*loc)]
+            out[_ix(pos)] = self._decode_chunk(payloads.pop(0), coords, level)[_ix(loc)]
         for p in payloads:
             aid, lv, cc, bs, bn, pidx, data = C.parse_slice_payload(p)
             if aid != self.id or lv != level or tuple(cc) != tuple(coords):
@@ -504,8 +516,8 @@ class Array:
             if not all(m.any() for m in inside):
                 continue
             box = codecs.decode(data, self.pipelines[pidx], self.dtype, tuple(bn))
-            out[np.ix_(*[q[m] for q, m in zip(pos, inside)])] = \
-                box[np.ix_(*[l[m] - b for l, m, b in zip(loc, inside, bs)])]
+            out[_ix([q[m] for q, m in zip(pos, inside)])] = \
+                box[_ix([l[m] - b for l, m, b in zip(loc, inside, bs)])]
 
     # writing ------------------------------------------------------------------------------
     def _require_writable(self):
@@ -646,7 +658,7 @@ class Array:
 
     def _apply_mask(self, block, start, level):
         m = self._spatial_mask(block, start, level)
-        if m is None or self.fill_value is None:
+        if m is None or self.fill_value is None or m.all():
             return block
         return np.where(m, block, np.asarray(self.fill_value, dtype=self.dtype))
 

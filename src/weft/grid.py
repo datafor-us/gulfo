@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
 
 import numpy as np
 import pyarrow as pa
@@ -83,28 +84,39 @@ def aggregate_regular(values: np.ndarray, valid: np.ndarray, method: str, fill, 
     """2x2 reduction over the last two axes; invalid children are ignored."""
     *lead, h, w = values.shape
     H2, W2 = out_shape
-    pad = [(0, 0)] * len(lead) + [(0, 2 * H2 - h), (0, 2 * W2 - w)]
-    v = np.pad(values, pad)
-    ok = np.pad(valid, pad)
-    v = v.reshape(*lead, H2, 2, W2, 2).swapaxes(-3, -2).reshape(*lead, H2, W2, 4)
-    ok = ok.reshape(*lead, H2, 2, W2, 2).swapaxes(-3, -2).reshape(*lead, H2, W2, 4)
-    has = ok.any(-1)
-    vf = v.astype(np.float64)
-    if method == "mean":
-        n = ok.sum(-1)
-        out = np.where(ok, vf, 0).sum(-1) / np.maximum(n, 1)
-    elif method == "sum":
-        out = np.where(ok, vf, 0).sum(-1)
-    elif method == "min":
-        out = np.where(ok, vf, np.inf).min(-1)
-    elif method == "max":
-        out = np.where(ok, vf, -np.inf).max(-1)
-    elif method == "mode":
+    if (h, w) != (2 * H2, 2 * W2):
+        pad = [(0, 0)] * len(lead) + [(0, 2 * H2 - h), (0, 2 * W2 - w)]
+        values, valid = np.pad(values, pad), np.pad(valid, pad)
+    if method == "mode":
+        v = values.reshape(*lead, H2, 2, W2, 2).swapaxes(-3, -2).reshape(*lead, H2, W2, 4)
+        ok = valid.reshape(*lead, H2, 2, W2, 2).swapaxes(-3, -2).reshape(*lead, H2, W2, 4)
+        vf = v.astype(np.float64)
         eq = (v[..., :, None] == v[..., None, :]) & ok[..., None, :]
         counts = np.where(ok, eq.sum(-1), -1)
         out = np.take_along_axis(vf, counts.argmax(-1)[..., None], -1)[..., 0]
+        return _finish(out, ok.any(-1), fill, values.dtype), ok.any(-1)
+    # the four children (UL, UR, LL, LR) as strided views, combined element-wise in that order:
+    # much faster than reducing a length-4 axis, and the same arithmetic
+    kids = [(values[..., i::2, j::2], valid[..., i::2, j::2]) for i in (0, 1) for j in (0, 1)]
+    has = kids[0][1] | kids[1][1] | kids[2][1] | kids[3][1]
+    if method in ("mean", "sum"):
+        out = np.where(kids[0][1], kids[0][0].astype(np.float64), 0.0)
+        for v, ok in kids[1:]:
+            out += np.where(ok, v.astype(np.float64), 0.0)
+        if method == "mean":
+            n = kids[0][1].astype(np.int64)
+            for _, ok in kids[1:]:
+                n += ok
+            out /= np.maximum(n, 1)
+    elif method in ("min", "max"):
+        f, bad = (np.minimum, np.inf) if method == "min" else (np.maximum, -np.inf)
+        out = np.where(kids[0][1], kids[0][0], bad).astype(np.float64)
+        for v, ok in kids[1:]:
+            f(out, np.where(ok, v.astype(np.float64), bad), out=out)
     elif method == "nearest":  # first valid child (UL, UR, LL, LR)
-        out = np.take_along_axis(vf, ok.argmax(-1)[..., None], -1)[..., 0]
+        out = kids[3][0].astype(np.float64)
+        for v, ok in kids[2::-1]:
+            out = np.where(ok, v, out)
     else:
         raise ValueError(method)
     return _finish(out, has, fill, values.dtype), has
@@ -181,6 +193,7 @@ class RegularGrid:
                 mask = None
         self._mask0 = mask
         self._mask_loader = None  # decodes the mask on first use (readers rarely need it)
+        self._mask_lock = threading.RLock()  # writers ask for masks from many threads at once
         if levels is None:
             levels = 0
             while max(self.spatial_shape(levels)) > min_size:
@@ -200,18 +213,25 @@ class RegularGrid:
         return (math.ceil(h / 2**level), math.ceil(w / 2**level))
 
     def mask(self, level=0):
+        if self._mask_loader is None and level in self._masks:
+            return self._masks[level]
+        with self._mask_lock:  # decode and downsample once, not once per thread
+            return self._mask(level)
+
+    def _mask(self, level):
         if self._mask_loader is not None:
             self._mask0 = self._mask_loader()
             self._masks = {0: self._mask0}
             self._mask_loader = None
         if level not in self._masks:
-            m = self.mask(level - 1)
+            m = self._mask(level - 1)
             if m is None:
                 self._masks[level] = None
             else:
                 H2, W2 = self.spatial_shape(level)
-                p = np.pad(m, ((0, 2 * H2 - m.shape[0]), (0, 2 * W2 - m.shape[1])))
-                self._masks[level] = p.reshape(H2, 2, W2, 2).any(axis=(1, 3))
+                if m.shape != (2 * H2, 2 * W2):
+                    m = np.pad(m, ((0, 2 * H2 - m.shape[0]), (0, 2 * W2 - m.shape[1])))
+                self._masks[level] = m[0::2, 0::2] | m[0::2, 1::2] | m[1::2, 0::2] | m[1::2, 1::2]
         return self._masks[level]
 
     def level_transform(self, level):
