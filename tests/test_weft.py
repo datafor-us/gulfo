@@ -350,6 +350,30 @@ def test_topology_encoding(tmp_path):
     assert shapely.equals_exact(shapely.normalize(dec[have]), shapely.normalize(clean[have]), tolerance=1e-6).all()
 
 
+@pytest.mark.parametrize("bits, text", [
+    ("0000000000000000", "0"), ("8000000000000000", "0"), ("0000000000000001", "5e-324"),
+    ("7fefffffffffffff", "1.7976931348623157e+308"), ("4340000000000000", "9007199254740992"),
+    ("4430000000000000", "295147905179352830000"), ("44b52d02c7e14af6", "1e+23"),
+    ("444b1ae4d6e2ef50", "1e+21"), ("444b1ae4d6e2ef4e", "999999999999999700000"),
+    ("3eb0c6f7a0b5ed8d", "0.000001"), ("3eb0c6f7a0b5ed8c", "9.999999999999997e-7"),
+    ("41b3de4355555553", "333333333.3333332"),
+])
+def test_canonical_json_numbers(bits, text):
+    """RFC 8785 numbers, as ECMAScript writes them (checked against Node)."""
+    v = struct.unpack(">d", bytes.fromhex(bits))[0]
+    assert C.canonical_json(v) == C.canonical_json(np.float64(v)) == text.encode()
+
+
+def test_canonical_json():
+    obj = {"b": [1e-07, 500000.0, -0.25, 3, "é\n\x01\"\\"], "a": math.nan, "～": 1, "\U0001f600": 2,
+           "z": None, "t": True}
+    # keys by UTF-16 code units: U+1F600 (a surrogate pair, D83D) sorts before U+FF5E
+    assert C.canonical_json(obj) == ('{"a":"NaN","b":[1e-7,500000,-0.25,3,"é\\n\\u0001\\"\\\\"],"t":true,'
+                                     '"z":null,"\U0001f600":2,"～":1}').encode()
+    with pytest.raises(ValueError):
+        C.canonical_json(2**53 + 1)
+
+
 def test_external_grid_and_fingerprint(tmp_path):
     g, _ids, _ = irregular_grid(300)
     gp = tmp_path / "grid.weft"

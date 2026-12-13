@@ -268,7 +268,7 @@ class RegularGrid:
             payload = _zstd(np.packbits(self._mask0, bitorder="big").tobytes())
             d["mask"] = w.write_record(b"BLOB", payload)
             hashes["mask"] = _sha(payload)
-        self.fingerprint = "sha256:" + _sha(C.dumps({**d, **hashes}))
+        self.fingerprint = "sha256:" + _sha(C.canonical_json({**d, **hashes}))
         d["fingerprint"] = self.fingerprint
         self._def = d
         return d
@@ -581,7 +581,7 @@ class IrregularGrid:
             d["levels"].append(e)
         canon = {k: v for k, v in d.items() if k not in ("cells", "arcs", "levels")}
         canon["counts"] = self.counts
-        self.fingerprint = "sha256:" + _sha(C.dumps({"def": canon, "blobs": hashes}))
+        self.fingerprint = "sha256:" + _sha(C.canonical_json({"def": canon, "blobs": hashes}))
         d["fingerprint"] = self.fingerprint
         self._def = d
         # keep level-0 columns cached so the writer doesn't need to read them back

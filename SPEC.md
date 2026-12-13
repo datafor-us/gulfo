@@ -346,7 +346,7 @@ The writer computes the fingerprint and stores it in the grid definition's `fing
 - *Regular:* `"sha256:" + hex(SHA-256(canonical JSON of the definition without fingerprint, with "mask" also given as the hex SHA-256 of the mask BLOB payload))`.
 - *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of hex SHA-256 digests of the BLOB payloads in order: level-0 `cells` (and `arcs` for topology), then each level's `parent`, `cells` (and `arcs`).
 
-Canonical JSON means sorted keys, no whitespace, UTF-8, and non-finite floats as strings. Two grids with the same fingerprint have identical storage order and overview hierarchy.
+Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), applied after replacing non-finite floats with the strings `"NaN"`, `"Infinity"` and `"-Infinity"`: keys sorted by UTF-16 code units, no whitespace, UTF-8, strings escaping only `"`, `\` and control characters, and numbers as ECMAScript writes them (`1e-7`, `500000`, `0.25`, `1e+21`). Integers in a definition MUST be at most 2^53 in magnitude. Two grids with the same fingerprint have identical storage order and overview hierarchy.
 
 ---
 

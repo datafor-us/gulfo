@@ -46,6 +46,64 @@ def dumps(obj) -> bytes:
     return json.dumps(_jsonable(obj), sort_keys=True, separators=(",", ":")).encode()
 
 
+# --- canonical JSON (RFC 8785, for fingerprints) --------------------------------------------
+
+_JCS_ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r",
+                "\t": "\\t"}
+
+
+def _jcs_number(v) -> str:
+    """ECMAScript Number::toString of a double (RFC 8785 §3.2.2.3)."""
+    if isinstance(v, int):
+        if abs(v) > 2**53:
+            raise ValueError(f"integer {v} is not exactly representable in canonical JSON")
+        return str(v)
+    if v == 0:
+        return "0"  # also -0
+    sign = "-" if v < 0 else ""
+    # repr gives the shortest digits that round-trip, as ECMAScript does
+    mant, _, exp = float.__repr__(abs(float(v))).partition("e")  # float(): numpy's repr differs
+    whole, _, frac = mant.partition(".")
+    digits = (whole + frac).lstrip("0")
+    n = len(whole) + int(exp or 0) - (len(whole + frac) - len(digits))  # decimal point position
+    digits = digits.rstrip("0")
+    k = len(digits)
+    if k <= n <= 21:
+        out = digits + "0" * (n - k)
+    elif 0 < n <= 21:
+        out = digits[:n] + "." + digits[n:]
+    elif -6 < n <= 0:
+        out = "0." + "0" * -n + digits
+    else:
+        e = n - 1
+        out = digits[0] + ("." + digits[1:] if k > 1 else "") + "e" + ("+" if e >= 0 else "-") + str(abs(e))
+    return sign + out
+
+
+def _jcs(v) -> str:
+    if v is None:
+        return "null"
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if isinstance(v, str):
+        return '"' + "".join(_JCS_ESCAPES.get(c) or (f"\\u{ord(c):04x}" if c < " " else c) for c in v) + '"'
+    if isinstance(v, (int, float)):
+        return _jcs_number(v)
+    if isinstance(v, (list, tuple)):
+        return "[" + ",".join(_jcs(x) for x in v) + "]"
+    if isinstance(v, dict):
+        keys = sorted(v, key=lambda k: k.encode("utf-16-be"))  # by UTF-16 code units
+        return "{" + ",".join(_jcs(k) + ":" + _jcs(v[k]) for k in keys) + "}"
+    raise TypeError(f"{type(v).__name__} is not JSON")
+
+
+def canonical_json(obj) -> bytes:
+    """RFC 8785 (JCS) canonical JSON, after writing non-finite floats as strings (SPEC §3.6)."""
+    return _jcs(_jsonable(obj)).encode("utf-8")
+
+
 def parse_fill(v):
     if isinstance(v, str):
         return {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}[v]
