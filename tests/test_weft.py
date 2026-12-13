@@ -1052,13 +1052,26 @@ def test_overview_decimals(tmp_path):
     with weft.open(p) as f:
         assert f["auto"].overview["decimals"] == 2 and f["one"].overview["decimals"] == 1
         assert f["sum"].overview["decimals"] == 2
-        for name in ("exact", "max", "int"):
+        assert f["exact"].overview["decimals"] is None  # stored as null: exact, not "still to detect"
+        for name in ("max", "int"):
             assert "decimals" not in f[name].overview, name
         assert_rounded_mean(f["auto"].read(level=1).data, mean, 2)
         assert_rounded_mean(f["one"].read(level=1).data, mean, 1)
         assert_rounded_mean(f["sum"].read(level=1).data, total, 2)
         assert np.array_equal(f["exact"].read(level=1).data, mean.astype("float32"))
         assert f["auto"].read(level=1).data[0, 0, 0] == -9.5
+    # the choice survives a reopen before any data is written; "auto" still detects then
+    q = tmp_path / "later.weft"
+    with weft.create(q, g) as f:
+        f.create_array("exact", "float32", chunks=(1, 8, 8), overview="mean", fill_value=-9.5,
+                       overview_decimals=None).append({"k": [1]})
+        f.create_array("auto", "float32", chunks=(1, 8, 8), overview="mean", fill_value=-9.5).append({"k": [1]})
+    with weft.open(q, "a") as f:
+        f["exact"].write(d, entry=0)
+        f["auto"].write(d, entry=0)
+    with weft.open(q) as f:
+        assert f["exact"].overview["decimals"] is None and f["auto"].overview["decimals"] == 2
+        assert np.array_equal(f["exact"].read(level=1).data, mean.astype("float32"))
     with weft.create(tmp_path / "bad.weft", g) as f:
         for bad in ("yes", -1, 1.5, True):
             with pytest.raises(ValueError, match="overview_decimals"):

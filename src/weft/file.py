@@ -909,10 +909,9 @@ class Array:
             self.pipelines = chosen
         if self._auto_decimals and s is not None and s.size:
             self._auto_decimals = False
-            e = codecs.detect_decimal_exponent(s)
-            if e is not None:
-                self.overview = {**self.overview, "decimals": e}
-                changed = True
+            # null records that no exponent was found, so a reopened file doesn't detect again
+            self.overview = {**self.overview, "decimals": codecs.detect_decimal_exponent(s)}
+            changed = True
         if not changed:
             return
         for p in self.pipelines:
@@ -1214,10 +1213,11 @@ class File:
         auto = isinstance(overview_decimals, str)
         if auto and overview_decimals != "auto":
             raise ValueError(f"overview_decimals must be 'auto', None or an int, not {overview_decimals!r}")
-        if not auto and overview_decimals is not None and _wants_decimals(dtype, ov):
-            if isinstance(overview_decimals, bool) or not isinstance(overview_decimals, int) or overview_decimals < 0:
+        if not auto and _wants_decimals(dtype, ov):
+            if overview_decimals is not None and (isinstance(overview_decimals, bool)
+                                                  or not isinstance(overview_decimals, int) or overview_decimals < 0):
                 raise ValueError("overview_decimals must be a non-negative int")
-            ov["decimals"] = overview_decimals
+            ov["decimals"] = overview_decimals  # None is stored as null: exact results, not "still to detect"
         meta = {"id": len(self.arrays), "dtype": np.dtype(dtype).name, "fill_value": fill_value, "chunks": list(chunks),
                 "axes": ax_meta, "pipelines": pipelines, "codec_selection": codec_selection,
                 "overview": ov, "attrs": attrs or {}, "shape": [0]}
