@@ -154,6 +154,58 @@ def test_compact_without_merge_keeps_slices_then_base_plus_slices(tmp_path):
         assert n_slices(f) == 0
 
 
+def test_covers():
+    from weft.file import _covers
+
+    s = lambda *r: np.array(r, np.int64).reshape(len(r), -1)
+    assert _covers(s((0, 0)), s((4, 64)), (4, 64))
+    assert _covers(s((0, 0), (2, 0)), s((3, 64), (2, 64)), (4, 64))  # overlapping
+    assert not _covers(s((0, 0), (3, 0)), s((2, 64), (1, 64)), (4, 64))  # year 2 missing
+    assert not _covers(s((0, 0), (1, 0)), s((1, 64), (3, 63)), (4, 64))  # a column missing
+    assert _covers(s((0, 0), (0, 30)), s((4, 30), (4, 40)), (4, 64))  # past the edge
+    assert _covers(s(*[(y, 0) for y in range(4)]), s(*[(1, 64)] * 4), (4, 64))
+
+
+def test_compact_merging_full_chunks_only(tmp_path):
+    """merge="full" merges the chunks whose slices cover them (here, year blocks whose four
+    years are written), at every level, and leaves chunks still filling as slices. A later
+    compaction leaves the chunks it merged where they are."""
+    d = data("int32")
+    ref = levels(reference(tmp_path, d, "int32"))
+    with weft.open(tmp_path / "ref.weft") as f:  # which chunks hold data (not just fill)
+        stored = [f["v"].index(lv)[..., 1] > 0 for lv in range(3)]
+    p = tmp_path / "a.weft"
+    new_file(p, "int32")
+
+    def years(ys):
+        for y in ys:
+            with weft.open(p, "a") as f:
+                f["v"].write(d[:, y : y + 1], entry=0, year=y)
+
+    def pending(f):
+        a = f["v"]
+        return {lv: {c[1] for c in a.slices(lv)} for lv in range(a.levels + 1)}
+
+    years(range(6))
+    weft.compact(p, merge="full")
+    with weft.open(p) as f:
+        assert pending(f) == {0: {1}, 1: {1}, 2: {1}}
+        idx0 = [f["v"].index(lv)[:, 0].copy() for lv in range(3)]
+        assert all(np.array_equal(ix[..., 1] > 0, st[:, 0]) for ix, st in zip(idx0, stored))  # merged
+        assert np.array_equal(f["v"].read(year=slice(0, 6)).data, ref[0][:, :6])
+    years(range(6, 10))
+    weft.compact(p, merge="full")
+    with weft.open(p) as f:
+        assert pending(f) == {0: {2}, 1: {2}, 2: {2}}
+        assert all(np.array_equal(f["v"].index(lv)[:, 0], idx0[lv]) for lv in range(3))
+        assert all(np.array_equal(f["v"].index(lv)[:, 1][..., 1] > 0, stored[lv][:, 1]) for lv in range(3))
+    assert same(levels(p), ref)
+    weft.compact(p)
+    with weft.open(p) as f:
+        assert n_slices(f) == 0
+    assert same(levels(p), ref)
+
+
 def test_threaded_encoding_matches_serial(tmp_path):
     """Records are written in the same order whatever the number of encoding threads."""
     d = data("int32")
@@ -283,6 +335,8 @@ def test_random_write_sequences_match_a_model(tmp_path):
                     assert np.array_equal(f["v"].read().data, exp)
             with weft.open(p) as f:
                 assert np.array_equal(f["v"].read().data, exp)
+            if session == 1:
+                weft.compact(p, merge="full")
             if session == 2:
                 weft.compact(p, merge=False)
         weft.compact(p)

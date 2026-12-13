@@ -1142,7 +1142,7 @@ class File:
                 if self._reader is not None:
                     self._reader.close()
                     self._reader = None
-                compact(self.path, merge=False, workers=self.workers)  # mid-run: keep slices of unfilled chunks
+                compact(self.path, merge="full", workers=self.workers)  # mid-run: keep slices of unfilled chunks
         if self._reader is not None:
             self._reader.close()
             self._reader = None
@@ -1288,18 +1288,51 @@ def _records(reader: C.Reader, end: int):
     return out
 
 
-def _plan(s: File, merge: bool) -> dict:
+def _covers(starts, shapes, ext, limit=1 << 20) -> bool:
+    """Whether boxes (rows of ``starts`` and ``shapes``) together cover ``[0, ext)``. Each axis
+    is cut at the box edges, and the cells between cuts are marked; past ``limit`` cells the
+    answer is a conservative False."""
+    ext = np.asarray(ext, np.int64)
+    lo = np.minimum(starts, ext)
+    hi = np.minimum(starts + shapes, ext)
+    cuts = [np.unique(np.concatenate([[0, n], lo[:, j], hi[:, j]])) for j, n in enumerate(ext.tolist())]
+    if math.prod(len(c) - 1 for c in cuts) > limit:
+        return False
+    cov = np.zeros([len(c) - 1 for c in cuts], bool)
+    for a, b in zip(lo.tolist(), hi.tolist()):
+        cov[tuple(slice(int(np.searchsorted(c, x)), int(np.searchsorted(c, y))) for c, x, y in zip(cuts, a, b))] = True
+    return bool(cov.all())
+
+
+def _merge_keys(a: "Array", level, e, p: _Page, shape, merge) -> np.ndarray:
+    """Page-local keys of the chunks in settled page ``p`` whose slices compaction merges: all
+    of them (``merge=True``), none (``False``), or those whose slices cover the whole chunk
+    (``"full"``), which normally get no more writes."""
+    if not merge or not len(p.rows):
+        return np.zeros(0, np.int64)
+    keys = np.unique(p.keys)
+    if merge is True:
+        return keys
+    nd = len(a.chunks)
+    lo, hi = np.searchsorted(p.keys, keys), np.searchsorted(p.keys, keys, "right")
+    full = [_covers(p.rows[i:j, nd : 2 * nd], p.rows[i:j, 2 * nd : 3 * nd],
+                    a._chunk_shape((e, *map(int, np.unravel_index(k, shape))), level))
+            for k, i, j in zip(keys.tolist(), lo.tolist(), hi.tolist())]
+    return keys[np.asarray(full, bool)]
+
+
+def _plan(s: File, merge) -> dict:
     """Classify records as live or dead. Live: BLOBs the manifest references (except the page
     directories, which are always rewritten), index pages, chunks the pages reference, pending
-    slices, and the stream-order GRID/SCHM/CATL records. With ``merge``, a chunk that has
-    slices is rebuilt, so its old CHNK and its SLCEs count as dead."""
+    slices, and the stream-order GRID/SCHM/CATL records. A chunk that ``merge`` selects
+    (``_merge_keys``) is rebuilt, so its old CHNK and its SLCEs count as dead."""
     _, info = C.read_manifest(s._reader)
     man, foot = info["manifest"], info["footer"]
     end = foot["offset"] + foot["length"] + C.TRAILER.size
     blobs = set()
     if "href" not in man["grid"]:
         blobs |= {r["offset"] for r in _iter_refs(man["grid"])}
-    chunks, slices, pages = set(), set(), set()
+    chunks, slices, pages, merge_keys = set(), set(), set(), {}
     for name, a in s.arrays.items():
         m = man["arrays"][name]
         blobs |= {r["offset"] for r in _iter_refs({k: v for k, v in m.items() if k != "index"})}
@@ -1307,20 +1340,20 @@ def _plan(s: File, merge: bool) -> dict:
             lvi = a._level(lv)
             d = lvi.directory()
             pages |= set(d[d[:, 1] > 0, 0].tolist()) | set(d[d[:, 3] > 0, 2].tolist())
-            for p in lvi.all().values():
+            for e, p in lvi.all().items():
+                mk = merge_keys[name, lv, e] = _merge_keys(a, lv, e, p, lvi.shape(), merge)
                 flat = p.c.reshape(-1, 2)
                 live_chunks = set(flat[flat[:, 1] > 0, 0].tolist())
-                if merge and len(p.rows):
-                    has = np.unique(p.keys)
-                    base = flat[has]
+                if len(mk):
+                    base = flat[mk]
                     live_chunks -= set(base[base[:, 1] > 0, 0].tolist())
-                elif not merge:
-                    slices |= set(p.rows[:, -2].tolist())
+                slices |= set(p.rows[~np.isin(p.keys, mk), -2].tolist())
                 chunks |= live_chunks
     recs = _records(s._reader, end)
     live = [(t in (b"GRID", b"SCHM", b"CATL")) or (t == b"BLOB" and (o in blobs or o in pages))
             or (t == b"CHNK" and o in chunks) or (t == b"SLCE" and o in slices) for o, _, t in recs]
-    return {"manifest": man, "recs": recs, "live": live, "end": end, "merge": merge, "pages": pages}
+    return {"manifest": man, "recs": recs, "live": live, "end": end, "pages": pages,
+            "merge_keys": merge_keys, "pending": any(len(k) for k in merge_keys.values())}
 
 
 def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
@@ -1360,26 +1393,25 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
                     copy(ax.ref["offset"], ax.ref["length"])
             meta = _map_refs(a._meta(schema_only=True), remap)
             w.write_record(b"SCHM", C.dumps({"name": name, **meta}))
-    # chunks of every level, then the metadata an open needs, then the footer (SPEC §2.4)
-    # With merge, chunks that have slices are rebuilt (base + slices, every pipeline) after the
-    # copied chunks of their level; without, their slices are copied after them (§4.2).
+    # chunks of every level, then the remaining slices, then the metadata an open needs, then
+    # the footer (SPEC §2.4). Chunks selected for merging are rebuilt (base + slices, every
+    # pipeline) after the copied chunks of their entry chunk (§4.2).
     pages = {}  # (name, level) -> {entry chunk: (chunk array, slice rows, keep chunk ref, keep slice ref)}
     for name, a in s.arrays.items():
         for lv in range(a.levels + 1):
             lvi = a._level(lv)
-            d = lvi.directory()
             out = pages[name, lv] = {}
             for e, p in lvi.all().items():
                 c, rows = p.c.copy(), p.rows
                 flat = c.reshape(-1, 2)
-                merged = np.unique(p.keys) if plan["merge"] and len(rows) else np.zeros(0, np.int64)
+                merged = plan["merge_keys"][name, lv, e]
                 todo = np.flatnonzero((flat[:, 1] > 0) & (flat[:, 0] >= cut))
                 todo = todo[~np.isin(todo, merged)]
                 for i in todo.tolist():
                     off = int(flat[i, 0])
                     r = copy(off, by_off[off])
                     flat[i] = (r["offset"], r["length"])
-                if plan["merge"] and len(rows):
+                if len(merged):
                     def reads(e=e, p=p, c=c, merged=merged, shape=lvi.shape()):  # this thread, file order per chunk
                         for k in merged.tolist():
                             loc = np.unravel_index(k, shape)
@@ -1398,19 +1430,26 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
                     for coords, enc in _pmap(merge, reads(), s.workers):
                         r = w.write_record(b"CHNK", C.chunk_payload(a.id, lv, coords, *enc)) if enc else None
                         c[coords[1:]] = _pair(r)
-                    rows = rows[:0]
-                elif len(rows):
-                    rows = rows.copy()
-                    for i in np.flatnonzero(rows[:, -2] >= cut).tolist():
-                        r = copy(int(rows[i, -2]), int(rows[i, -1]))
-                        rows[i, -2:] = _pair(r)
-                # a page that is unchanged and before the cut stays where it is
-                row = d[e] if e < len(d) else np.zeros(4, np.int64)
-                keep_c = {"offset": int(row[0]), "length": int(row[1])} \
-                    if row[1] and row[0] < cut and np.array_equal(c, p.c) else None
-                keep_s = {"offset": int(row[2]), "length": int(row[3])} \
-                    if row[3] and row[2] < cut and np.array_equal(rows, p.rows) else None
-                out[e] = (c, rows, keep_c, keep_s)
+                    rows = rows[~np.isin(p.keys, merged)]
+                out[e] = (c, rows)
+    # then the remaining slices of every level: what is still filling goes last, so the next
+    # compaction's tail can start after the chunks written now
+    for (name, lv), out in pages.items():
+        d = s.arrays[name]._level(lv).directory()
+        for e, (c, rows) in out.items():
+            p = s.arrays[name]._level(lv).pages[e]
+            if len(rows):
+                rows = rows.copy()
+                for i in np.flatnonzero(rows[:, -2] >= cut).tolist():
+                    r = copy(int(rows[i, -2]), int(rows[i, -1]))
+                    rows[i, -2:] = _pair(r)
+            # a page that is unchanged and before the cut stays where it is
+            row = d[e] if e < len(d) else np.zeros(4, np.int64)
+            keep_c = {"offset": int(row[0]), "length": int(row[1])} \
+                if row[1] and row[0] < cut and np.array_equal(c, p.c) else None
+            keep_s = {"offset": int(row[2]), "length": int(row[3])} \
+                if row[3] and row[2] < cut and np.array_equal(rows, p.rows) else None
+            out[e] = (c, rows, keep_c, keep_s)
     arrays = {}
     for name, a in s.arrays.items():
         src_meta = man["arrays"][name]
@@ -1435,9 +1474,11 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
 
 
 def compact(src, dst=None, *, slack=0.01, merge=True, workers=None) -> dict:
-    """Reclaim dead space (SPEC §4.3) and, with ``merge`` (the default), merge every chunk's
-    pending slices into a single chunk record (§4.2). Pass ``merge=False`` to compact in the
-    middle of a run, so chunks that are still filling keep their slices.
+    """Reclaim dead space (SPEC §4.3) and merge pending slices into single chunk records
+    (§4.2): ``merge=True`` (the default) merges every chunk that has slices, for when a run is
+    complete; ``merge="full"`` only chunks whose slices cover the whole chunk, for compacting
+    in the middle of a run (chunks still filling keep their slices, so each chunk is merged
+    once); ``merge=False`` none.
 
     ``compact(path)`` works in place and rewrites only the tail of the file: everything from
     the first dead record past ``slack`` (a fraction of the live bytes that may stay dead)
@@ -1451,12 +1492,13 @@ def compact(src, dst=None, *, slack=0.01, merge=True, workers=None) -> dict:
     Merged chunks are encoded on ``workers`` threads (default ``DEFAULT_WORKERS``).
 
     Returns {"size_before", "size_after", "rewritten"} in bytes."""
+    if merge not in (True, False, "full"):
+        raise ValueError(f"merge must be True, False or 'full', not {merge!r}")
     C.replay_journal(src)
     s = open_file(src, workers=workers)
     try:
         plan = _plan(s, merge)
-        pending = merge and any(len(p.rows) for a in s.arrays.values() for lv in range(a.levels + 1)
-                                for p in a._level(lv).all().values())
+        pending = plan["pending"]
         size = s._reader.size
         if dst is not None:
             w = C.Writer(dst, "w")
