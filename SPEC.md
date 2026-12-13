@@ -187,7 +187,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
       "axes": [{"name": "calendar_day", "dtype": "date32", "sorted": true,
                 "values": {"offset": 123, "length": 4400}}],
       "shape": [4, 1096, 1657],
-      "chunks": [4, 366, 256],
+      "chunks": [1, 366, 256],
       "catalog": {"offset": 456, "length": 2048},
       "extent": {"offset": 500, "length": 40},
       "pipelines": [[{"name": "decimal", "exponent": 4, "nan": "mask"}, {"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}],
@@ -357,7 +357,14 @@ Canonical JSON means sorted keys, no whitespace, UTF-8, and non-finite floats as
 
 `chunks` gives the chunk shape for every dimension. Chunk `(c0, c1, …)` covers indexes `[ci·chunks[i], min((ci+1)·chunks[i], shape[i]))` on the spatial axes, and `[ci·chunks[i], (ci+1)·chunks[i])` on the entry axis and the named axes (§2.3). Overview level `k` uses the same chunk shape over that level's spatial shape.
 
-**Guidance:** for an ensemble read both as maps and as time series, choose chunks that hold several entries, a long run of time steps (all of a short categorical axis) and a moderate spatial block. For example, `(4, 366, 256)` for daily data on 1,657 polygons, `(1, 5, 6, 8192)` for five asset types × six decades on 126,174 polygons, or `(1, 13, 256, 256)` for annual rasters. Aim for 0.5–8 MB per uncompressed chunk. Writes that fill part of a chunk are stored as slices until compaction (§4.2), so the time chunk can be much longer than a typical delivery. Reads of a chunk that still has slices cost one more record per slice, until it is merged.
+**Guidance:** for an ensemble read both as maps and as time series, choose chunks that hold a long run of time steps (all of a short categorical axis) and a moderate spatial block. For example, `(1, 366, 256)` for daily data on 1,657 polygons, `(1, 5, 6, 8192)` for five asset types × six decades on 126,174 polygons, or `(1, 13, 256, 256)` for annual rasters. Aim for 0.5–8 MB per uncompressed chunk.
+
+**Chunk depth.** Deeper chunks (more entries or time steps per chunk) compress somewhat better and need fewer records per time-series read. They cost more in other ways:
+
+- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 1% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
+- *Long time chunks.* Writes that fill part of a chunk are stored as slices until compaction (§4.2), so the time chunk can be much longer than a typical delivery. Until then, reading the chunk costs one more record per slice, and the file is larger, because slices use a fast pipeline. Compaction decodes and re-encodes each chunk with slices, so its cost grows with the chunk size.
+
+Compact a file (with merging) before publishing it.
 
 ### 4.2 Appending
 

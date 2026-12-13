@@ -59,14 +59,16 @@ Writes that fill part of a chunk are stored as slices: just the new part, encode
 - `weft.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
 - `weft.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.
 
-The tail is small when a run's chunks aren't shared with other runs. With a 4-run daily dataset on 1,657 polygons, written one year per session and compacted after each run:
+Compaction rewrites the tail from the first chunk that changed, so its cost depends on whether runs share chunks. With a synthetic 4-run dataset (ten years of daily float32 values on 1,657 polygons, chunks `(entry, 366, 256)`), written one year per session and compacted after each run:
 
 | Entry chunk | Rewritten per compaction (runs 1-4) | Final size |
 |---|---|---|
-| 1 run | 2.5, 2.5, 2.5, 2.5 MB | 15.1 MB |
-| 4 runs | 2.8, 7.6, 11.8, 13.9 MB (the whole file) | 13.9 MB |
+| 1 run | 11.8, 11.8, 11.8, 11.8 MB | 47.4 MB |
+| 4 runs | 13.6, 23.6, 37.0, 46.9 MB (the whole file) | 46.9 MB |
 
-So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together.
+So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs saved only about 1% here.
+
+Compact before publishing a file. Until then, each partly written chunk is a set of slices encoded with a fast codec: with an entry chunk of 1 run, the file was 52.9 MB just before the last compaction and 47.4 MB after it, and reading a chunk costs one record per slice.
 
 ### Collections
 
