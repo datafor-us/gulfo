@@ -988,3 +988,27 @@ def test_pipelines_chosen_from_first_data_after_reopen(tmp_path):
         assert np.array_equal(f["v"].read().data, np.where(mask, d, np.nan), equal_nan=True)
     with weft.open(q) as f:  # pipelines given by the caller are kept
         assert f["v"].pipelines == explicit
+
+
+def test_compact_cut_reclaims_dead_records_before_it(tmp_path):
+    """Dead records right before the rewritten tail cost nothing to reclaim, so in-place
+    compaction starts the tail at them instead of keeping them under its slack."""
+    from weft import file as F
+    g = weft.RegularGrid("EPSG:32615", [100, 0, 500000, 0, -100, 3260000], (64, 64))
+    rng = np.random.default_rng(0)
+    p = tmp_path / "c.weft"
+    with weft.create(p, g) as f:
+        f.create_array("v", "int32", axes={"year": list(range(8))}, chunks=(1, 8, 32, 32)).append({"run": [0, 1, 2]})
+    for r in range(3):
+        for y in range(8):  # one year per session: slices, merged by the compaction after each run
+            with weft.open(p, "a") as f:
+                f["v"].write(rng.integers(0, 1000, (1, 1, 64, 64)).astype("int32"), entry=r, year=y)
+        st = weft.compact(p)
+        cut = st["size_after"] - st["rewritten"]
+        s = F.open_file(p)
+        try:
+            plan = F._plan(s, False)
+        finally:
+            s.close()
+        before = [live for (off, ln, _), live in zip(plan["recs"], plan["live"]) if off + ln <= cut]
+        assert not before or before[-1], r

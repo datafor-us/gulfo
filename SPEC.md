@@ -364,7 +364,7 @@ Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), appl
 
 **Chunk depth.** Deeper chunks (more entries or time steps per chunk) compress somewhat better and need fewer records per time-series read. They cost more in other ways:
 
-- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 3% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
+- *Shared entry chunks.* Compaction rewrites everything from the first chunk that changed (§4.3), so when runs share an entry chunk, compacting after each run rewrites the earlier runs too. In a synthetic benchmark (README), four daily runs in one entry chunk saved about 2% of the final size, but the fourth compaction rewrote the whole file instead of a quarter of it. Make the entry chunk no larger than the set of runs that finish together.
 - *Long time chunks.* Writes that fill part of a chunk are stored as slices until compaction (§4.2), so the time chunk can be much longer than a typical delivery. Until then, reading the chunk costs one more record per slice, and the file is larger, because slices use a fast pipeline. Compaction decodes and re-encodes each chunk with slices, so its cost grows with the chunk size.
 
 Compact a file (with merging) before publishing it.
@@ -397,7 +397,7 @@ A record is **live** if the current manifest references it (BLOBs, index pages t
 Compaction normally also **merges** every chunk that has pending slices: its `CHNK` (if any) and its slices are decoded, combined and written as one `CHNK`, and both count as dead. A compaction in the middle of a run SHOULD merge only **full** chunks: those whose slices together cover the chunk's whole extent (§2.3: spatial edge chunks trimmed to the grid, entry and named-axis chunks at their full size). With writes that append along an axis, a full chunk gets no more slices, so each chunk is still merged once, while chunks still filling keep their slices. The reference writer does this for automatic compaction (`merge="full"`). Two ways to compact:
 
 - **Copy.** Write every live record to a new file, then atomically rename it over the original. Readers that have the old file open keep reading it. The cost is the whole file.
-- **Tail rewrite (in place).** Find the first offset `cut` such that the dead bytes before it are within a slack (the reference writer allows 1% of the live bytes). Records before `cut` keep their offsets and are not touched. Live records from `cut` onward are rewritten contiguously starting at `cut`, followed by the axis values, catalog and extent, index pages that changed or were in the tail, new page directories, and a new `FOOT` and trailer; references to moved records are remapped. The cost is the tail, not the file.
+- **Tail rewrite (in place).** Find the first offset `cut` such that the dead bytes before it are within a slack (the reference writer allows 1% of the live bytes), then move `cut` back over any dead records right before it, since reclaiming them rewrites nothing more. Records before `cut` keep their offsets and are not touched. Live records from `cut` onward are rewritten contiguously starting at `cut`, followed by the axis values, catalog and extent, index pages that changed or were in the tail, new page directories, and a new `FOOT` and trailer; references to moved records are remapped. The cost is the tail, not the file.
 
 Since appends only add records at the end, dead space accumulates after the point where the oldest still-changing data was written. Compacting after each run completes leaves earlier runs packed, so the next compaction's tail starts near the beginning of the latest run's data. When an entry chunk is shared by several runs, the tail starts at the first such chunk rewritten.
 
@@ -470,7 +470,7 @@ A conditional step that refuses a chunk makes the writer move on to the next pip
 - The encoder MUST refuse a chunk with a NaN whose bit pattern isn't the canonical quiet NaN (`0x7FC00000` for float32, `0x7FF8000000000000` for float64), because the decoder restores exactly that pattern. Such chunks fall through to another pipeline, so they are still stored losslessly.
 - Infinities are refused as before.
 
-Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 17.1 MB to 15.0 MB.
+Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 17.0 MB to 14.9 MB.
 
 ---
 

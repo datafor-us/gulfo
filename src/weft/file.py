@@ -1670,15 +1670,18 @@ def compact(src, dst=None, *, slack=0.01, merge=True, workers=None, max_memory=N
             cut = C.HEADER_SIZE
         else:
             live_bytes = sum(ln for (_, ln, _), live in zip(plan["recs"], plan["live"]) if live)
-            budget, dead, cut = slack * live_bytes, 0, None
+            budget, dead, cut, run = slack * live_bytes, 0, None, None
             for (off, ln, _), live in zip(plan["recs"], plan["live"]):
-                if not live:
-                    dead += ln
-                    if dead > budget:
-                        cut = off
-                        break
-            if cut is None and pending:
-                cut = plan["end"]  # nothing worth moving, but merged chunks go at the end
+                if live:
+                    run = None
+                    continue
+                run = off if run is None else run  # start of this unbroken run of dead records
+                dead += ln
+                if dead > budget:
+                    cut = run  # dead records right before the cut cost nothing to reclaim
+                    break
+            if cut is None and pending:  # nothing worth moving, but merged chunks go at the end,
+                cut = plan["end"] if run is None else run  # over any dead records ending the file
             if cut is None:
                 if plan["end"] < size:
                     with open(src, "r+b") as f:

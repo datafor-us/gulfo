@@ -64,14 +64,14 @@ Compaction rewrites the tail from the first chunk that changed, so its cost depe
 
 | Entry chunk | Rewritten per compaction (runs 1-4) | Final size |
 |---|---|---|
-| 1 run | 12.5, 12.4, 12.4, 12.4 MB | 50.1 MB |
+| 1 run | 12.5, 12.4, 12.4, 12.4 MB | 49.7 MB |
 | 4 runs | 13.8, 24.3, 38.0, 48.8 MB (the whole file) | 48.8 MB |
 
-So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs saved only about 3% here.
+So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs saved only about 2% here.
 
 Most of compaction's time goes into encoding the merged chunks. By default each chunk ranks the array's codec pipelines and keeps the smallest result. When you know which pipeline suits your data, declaring just that one makes compaction faster for a small cost in size. On the same synthetic integer raster (0.22 GB compacted), `pipelines=[[{"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}]]` compacted in 6 s instead of 10 s, and the file was 0.04% larger. For integer arrays with a time axis, `codec_selection="first"` gives the same result with the default list, which puts that pipeline first. When a merged chunk follows one already compacted along the time axis (as with `merge_full`), it reuses that chunk's pipeline instead of ranking, falling back to ranking if the result is more than 25% larger per value. On that raster, every chunk picks the same pipeline as the time block before it, so this cut the mid-run compactions from 3-4 s to 2-3 s and the final one from 3 s to 2 s, with no change in size.
 
-Compact before publishing a file. Until then, each partly written chunk is a set of slices, and reading a chunk costs one record per slice. Compaction doesn't always shrink the file: slices use the array's first pipeline, and for these float series that is already the one that wins, so with an entry chunk of 1 run the file was 50.0 MB just before the last compaction and 50.1 MB after it.
+Compact before publishing a file. Until then, each partly written chunk is a set of slices, and reading a chunk costs one record per slice. Compaction may not shrink the file much: slices use the array's first pipeline, and for these float series that is already the one that wins, so with an entry chunk of 1 run the file was 49.8 MB just before the last compaction and 49.7 MB after it.
 
 ### Memory
 
@@ -89,10 +89,12 @@ Measured with `benchmarks/memory_figures.py` on a synthetic 2048×2048 int32 ras
 
 | `max_memory` | Write | Overviews | Read | Compact (15 one-year slices per chunk) |
 |---|---|---|---|---|
-| none | 835 MB, 0.9 s | 697 MB, 1.1 s | 239 MB, 0.2 s | 783 MB, 0.9 s |
-| 512 MB | 424 MB, 1.1 s | 364 MB, 1.1 s | 210 MB, 0.2 s | 359 MB, 1.0 s |
-| 256 MB | 231 MB, 1.3 s | 189 MB, 1.1 s | 72 MB, 0.2 s | 176 MB, 1.5 s |
-| 128 MB or less | 115 MB, 2.1 s | 112 MB, 1.6 s | 49 MB, 0.4 s | 105 MB, 2.4 s |
+| none | 834 MB, 1.0 s | 390 MB, 1.1 s | 230 MB, 0.2 s | 771 MB, 1.0 s |
+| 512 MB | 425 MB, 1.0 s | 385 MB, 1.1 s | 193 MB, 0.2 s | 348 MB, 1.0 s |
+| 256 MB | 236 MB, 1.3 s | 189 MB, 1.1 s | 72 MB, 0.2 s | 176 MB, 1.5 s |
+| 128 MB or less | 114 MB, 2.3 s | 112 MB, 1.7 s | 49 MB, 0.4 s | 106 MB, 2.4 s |
+
+Peaks vary by about 10% between runs, most for reads without a budget.
 
 The budget doesn't cover the catalog or the index pages read so far either. They are small next to the chunks.
 
