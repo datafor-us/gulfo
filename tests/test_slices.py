@@ -285,6 +285,45 @@ def test_threaded_encoding_matches_serial(tmp_path):
     assert out[1] == out[4]
 
 
+def test_max_memory_changes_speed_not_output(tmp_path):
+    """A memory budget only narrows the work in flight: the file and reads are the same."""
+    d = data("int32")
+    out = {}
+    for mm in (None, 1):  # 1 byte: one chunk at a time, one chunk's records per read batch
+        p = tmp_path / f"m{mm}.weft"
+        g, _ = grid()
+        with weft.create(p, g, workers=4, max_memory=mm) as f:
+            f.create_array("v", "int32", axes={"year": YEARS}, chunks=(1, 4, 64, 64), overview="mean",
+                           fill_value=-9999).append({"k": [1, 2]})
+            assert f._lanes(1 << 20) == ((4, 16) if mm is None else (1, 1))
+        for y in range(len(YEARS)):
+            with weft.open(p, "a", workers=4, max_memory=mm) as f:
+                f["v"].write(d[:, y : y + 1], entry=1, year=y)
+        weft.compact(p, workers=4, max_memory=mm)
+        with weft.open(p, max_memory=mm) as f:
+            out[mm] = p.read_bytes(), f["v"].read().data, f["v"].read(level=1, year=slice(2, 9)).data
+    assert out[None][0] == out[1][0]
+    assert all(np.array_equal(a, b) for a, b in zip(out[None][1:], out[1][1:]))
+
+
+def test_read_into_out(tmp_path):
+    """``out=`` receives the selection (here a memmap); a mismatched one is refused."""
+    d = data("int32")
+    p = tmp_path / "a.weft"
+    new_file(p, "int32")
+    with weft.open(p, "a") as f:
+        f["v"].write(d[:, 2:6, 10:60, 5:70], entry=0, year=2, window_origin=(10, 5))
+    with weft.open(p) as f:
+        a = f["v"]
+        ref = a.read(year=slice(1, 7), window=(0, 64, 0, 80)).data
+        mm = np.memmap(tmp_path / "out.bin", dtype="int32", mode="w+", shape=ref.shape)
+        mm[:] = 7  # stale contents are overwritten with fill
+        sel = a.read(year=slice(1, 7), window=(0, 64, 0, 80), out=mm)
+        assert sel.data is mm and np.array_equal(mm, ref)
+        with pytest.raises(ValueError, match="out must have shape"):
+            a.read(year=slice(1, 7), window=(0, 64, 0, 80), out=np.zeros(ref.shape, "int64"))
+
+
 def test_reads_place_overlapping_slices_directly(tmp_path):
     """Reads of any sub-region match the chunks built in full (base + slices in write order)."""
     d = data("int32")

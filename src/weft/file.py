@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+import functools
 import itertools
 import json
 import math
@@ -19,10 +20,44 @@ import zstandard
 
 from . import codecs, table
 from . import container as C
-from .grid import IrregularGrid, RegularGrid, aggregate_regular, read_grid
+from .grid import IrregularGrid, RegularGrid, aggregate_irregular, aggregate_regular, read_grid
 
 DEFAULT_WORKERS = min(8, os.cpu_count() or 1)  # encoding scales ~2.5-3x on threads, flat past 8
+# Peak memory of one item of work, in multiples of the array's raw chunk bytes (measured on
+# 15 MB chunks; see ``File._lanes``): decoding a chunk and copying out the part asked for;
+# encoding one ("ranked" selection holds several candidates); assembling a chunk from its
+# slices then encoding it; one overview tile (four chunks of the level below and their
+# validity, freed before the encode).
+MEM_DECODE, MEM_ENCODE, MEM_MERGE, MEM_TILE = 3, 8, 8, 8
+READ_BATCH = 256  # chunks whose records are fetched together on reads
 _pools: dict[int, ThreadPoolExecutor] = {}
+
+
+def _output(out, idx_lists, dtype, fill_value) -> np.ndarray:
+    """The array a read fills: ``out`` checked and set to fill, or a new one."""
+    shape = tuple(len(i) for i in idx_lists)
+    fill = fill_value if fill_value is not None else 0
+    if out is None:
+        return np.full(shape, fill, dtype=dtype)
+    if out.shape != shape or out.dtype != dtype:
+        raise ValueError(f"out must have shape {shape} and dtype {np.dtype(dtype)}, not {out.shape} {out.dtype}")
+    out[...] = fill
+    return out
+
+
+def _batches(items, count, cap, size):
+    """Consecutive runs of ``items``, each at most ``count`` long and, past its first item,
+    at most ``cap`` in total ``size``."""
+    batch, total = [], 0
+    for it in items:
+        n = size(it)
+        if batch and (len(batch) == count or total + n > cap):
+            yield batch
+            batch, total = [], 0
+        batch.append(it)
+        total += n
+    if batch:
+        yield batch
 
 
 def _ix(idx):
@@ -37,19 +72,21 @@ def _ix(idx):
     return tuple(sl)
 
 
-def _pmap(fn, items, workers):
-    """``map(fn, items)`` on a thread pool, in order, with at most 4 x workers items in flight.
-    ``items`` is consumed lazily in the calling thread (so it may do the I/O). Called from a
-    pool thread (e.g. a read inside an overview tile), it runs serially: waiting on the same
-    pool from inside it could deadlock."""
+def _pmap(fn, items, workers, ahead=None):
+    """``map(fn, items)`` on a thread pool, in order, with at most ``ahead`` (default 4 x
+    workers) items in flight: running, queued, or done and not yet consumed. ``items`` is
+    consumed lazily in the calling thread (so it may do the I/O). Called from a pool thread
+    (e.g. a read inside an overview tile), it runs serially: waiting on the same pool from
+    inside it could deadlock."""
     if not workers or workers <= 1 or threading.current_thread().name.startswith("weft-pool"):
         yield from map(fn, items)
         return
     pool = _pools.get(workers) or _pools.setdefault(workers, ThreadPoolExecutor(workers, "weft-pool"))
+    ahead = max(ahead or 4 * workers, workers)
     pending = collections.deque()
     for it in items:
         pending.append(pool.submit(fn, it))
-        if len(pending) >= 4 * workers:
+        if len(pending) >= ahead:
             yield pending.popleft().result()
     while pending:
         yield pending.popleft().result()
@@ -642,35 +679,43 @@ class Array:
             raise IndexError("entry index out of range")
         return np.asarray(idx, dtype=np.int64)
 
-    def read(self, entries=None, *, cells=None, bbox=None, window=None, level=0, **sel) -> Selection:
+    def read(self, entries=None, *, cells=None, bbox=None, window=None, level=0, out=None, **sel) -> Selection:
         """Read a selection. Keyword ``sel`` names an axis (value(s), an inclusive (lo, hi) range
         on sorted axes, or a slice of positions) or a catalog column (value(s)). Spatial
         selection: ``cells`` (ids, irregular), ``bbox`` (both), ``window`` (row0, row1, col0,
-        col1; regular). Overview ``level`` 0..levels."""
+        col1; regular). Overview ``level`` 0..levels.
+
+        ``out`` is an array to read into instead of a new one, e.g. an ``np.memmap`` for a
+        selection larger than memory. It must have the selection's shape and the array's dtype."""
         if level > self.levels:
             raise ValueError(f"array {self.name!r} has {self.levels} overview levels")
         names = self.axis_names
         e_idx = self.select(entries, **{k: v for k, v in sel.items() if k not in names})
         a_idx = [a.positions(sel.get(a.name)) for a in self.axes]
         s_idx, win, cell_ids = _spatial_selection(self.grid, level, cells, bbox, window)
-        out = self._gather([e_idx, *a_idx, *s_idx], level)
+        out = _output(out, (e_idx, *a_idx, *s_idx), self.dtype, self.fill_value)
+        self._gather([e_idx, *a_idx, *s_idx], level, out)
         return Selection(out, self.catalog[e_idx] if len(self.catalog) else self.catalog,
                          {a.name: a.values[i] for a, i in zip(self.axes, a_idx)}, level, cells=cell_ids,
                          window=win, fill_value=self.fill_value, entries=e_idx)
 
-    def _gather(self, idx_lists, level) -> np.ndarray:
-        fill = self.fill_value if self.fill_value is not None else 0
-        out = np.full(tuple(len(i) for i in idx_lists), fill, dtype=self.dtype)
-        if out.size == 0:
+    def _gather(self, idx_lists, level, out=None, dest=None) -> np.ndarray:
+        """Read the cross product of per-axis positions into ``out`` (new, or given and
+        already holding fill). ``dest`` optionally maps each axis's positions to positions in
+        ``out`` (None per axis: 0, 1, ...)."""
+        if out is None:
+            out = _output(None, idx_lists, self.dtype, self.fill_value)
+        if any(len(i) == 0 for i in idx_lists):
             return out
+        dest = dest or [None] * len(idx_lists)
         per_axis = []
-        for ax, idx in enumerate(idx_lists):
+        for ax, (idx, to) in enumerate(zip(idx_lists, dest)):
             # group positions by chunk, vectorised: (chunk id, (positions in out, positions in chunk))
             idx = np.asarray(idx, dtype=np.int64)
             cid = idx // self.chunks[ax]
             order = np.argsort(cid, kind="stable")
             ids, starts = np.unique(cid[order], return_index=True)
-            per_axis.append([(int(c), (p, idx[p] - int(c) * self.chunks[ax]))
+            per_axis.append([(int(c), (p if to is None else np.asarray(to)[p], idx[p] - int(c) * self.chunks[ax]))
                              for c, p in zip(ids, np.split(order, starts[1:]))])
         lv = self._level(level)
         shape, nd = lv.shape(), len(self.chunks)
@@ -691,13 +736,18 @@ class Array:
             if recs:
                 todo.append((combo, coords, bool(ln), recs))
         src = self.file._writer if self.file._writer is not None else self.file._reader
-        for start in range(0, len(todo), 256):  # bounded batches keep memory flat on big reads
-            batch = todo[start : start + 256]
+        f = self.file
+        workers, ahead = f._lanes(MEM_DECODE * self._chunk_bytes(), share=1 / 2)
+        cap = f.max_memory // 8 if f.max_memory else math.inf  # fetched bytes per batch
+        for batch in _batches(todo, READ_BATCH, cap, lambda t: sum(n for _, n in t[3])):
             blobs = iter(src.read_many([r for *_, recs in batch for r in recs]))
             items = [(combo, coords, has_base, [next(blobs) for _ in recs]) for combo, coords, has_base, recs in batch]
-            for _ in _pmap(lambda it: self._place(out, level, *it), items, self.file.workers):
+            for _ in _pmap(lambda it: self._place(out, level, *it), items, workers, ahead):
                 pass
         return out
+
+    def _chunk_bytes(self) -> int:
+        return math.prod(self.chunks) * self.dtype.itemsize
 
     def _place(self, out, level, combo, coords, has_base, records):
         """Decode one chunk's records and copy the part asked for into ``out``; chunks write
@@ -879,7 +929,8 @@ class Array:
         chunks are written as SLCE records with the first pipeline that applies, without
         reading the chunk; compaction merges them (§4.2). Blocks are encoded on the file's
         worker threads and written in chunk order."""
-        self._store(level, _pmap(self._encode_block, self._blocks(data, start, level), self.file.workers))
+        workers, ahead = self.file._lanes(MEM_ENCODE * self._chunk_bytes())
+        self._store(level, _pmap(self._encode_block, self._blocks(data, start, level), workers, ahead))
 
     def _blocks(self, data, start, level):
         """The region's part of each chunk it touches: (coords, chunk bounds, box or None if whole, data)."""
@@ -941,63 +992,73 @@ class Array:
 
     def build_overviews(self):
         """Recompute overview levels for the positions written in each (entry, *axes) chunk:
-        overview slices for part of a chunk, overview chunks for a whole one (§1.6, §4.2)."""
+        overview slices for part of a chunk, overview chunks for a whole one (§1.6, §4.2).
+        Each overview chunk is built from the cells under it at the level below, so memory
+        stays at a few chunks however large the grid is."""
         method = self.overview.get("method")
         if not method or not self.levels or not self._dirty:
             self._dirty.clear()
             return
-        ns = len(self.grid.spatial_dims)
-        regular = isinstance(self.grid, RegularGrid)
+        workers, ahead = self.file._lanes(MEM_TILE * self._chunk_bytes())
         for key in sorted(self._dirty):
             rngs = [np.arange(lo, hi) for lo, hi in self._dirty[key]]
             starts = tuple(int(r[0]) for r in rngs)
-            if regular:
-                self._build_overviews_tiled(rngs, starts, method)
-                continue
             for level in range(1, self.levels + 1):
-                prev = self._gather([*rngs, *[np.arange(n) for n in self.grid.spatial_shape(level - 1)]], level - 1)
-                valid = self._valid_mask(prev, (*starts, *[0] * ns), level - 1)
-                agg = self._aggregate_rows(prev, valid, level - 1, method)
-                self._write_region(agg, (*starts, *[0] * ns), level)
+                tile = functools.partial(self._overview_tile, rngs, starts, level, method)
+                for encoded in _pmap(tile, self._overview_tiles(level), workers, ahead):
+                    self._store(level, encoded)
         self._dirty.clear()
 
-    def _aggregate_rows(self, prev, valid, level_from, method):
-        """Irregular grids: aggregate each (entry, *axes) row on its own, in fixed blocks of
-        rows on the pool. Rows are independent, so the result does not depend on the thread
-        count, and the block size depends only on the data shape."""
-        lead, n = prev.shape[:-1], prev.shape[-1]
-        p2, v2 = prev.reshape(-1, n), valid.reshape(-1, n)
-        step = max(1, (1 << 22) // max(n, 1))
-        parts = _pmap(lambda r: self.grid.aggregate(p2[r : r + step], v2[r : r + step], level_from,
-                                                   method, self.fill_value)[0],
-                      range(0, len(p2), step), self.file.workers)
-        agg = np.concatenate(list(parts), axis=0)
-        return agg.reshape(*lead, agg.shape[-1])
-
-    def _build_overviews_tiled(self, rngs, starts, method):
-        """Regular grids: build each overview chunk from the 2x2 block of parent chunks under
-        it, so memory stays at a few chunks however large the raster is."""
-        ch, cw = self.chunks[-2:]
-        for level in range(1, self.levels + 1):
-            H, W = self.grid.spatial_shape(level)
-            ph, pw = self.grid.spatial_shape(level - 1)
-
-            def tile(rc, level=level, H=H, W=W, ph=ph, pw=pw):
-                # reads only level - 1, which is complete; tiles run on the worker threads
-                r0, c0 = rc
+    def _overview_tiles(self, level):
+        """(origin, cells below per spatial dim, sizes) of each overview chunk at ``level``:
+        for regular grids the 2x2 block of cells under each cell, for irregular grids the
+        cells whose parent is in the chunk."""
+        g = self.grid
+        if isinstance(g, RegularGrid):
+            ch, cw = self.chunks[-2:]
+            (H, W), (ph, pw) = g.spatial_shape(level), g.spatial_shape(level - 1)
+            for r0, c0 in itertools.product(range(0, H, ch), range(0, W, cw)):
                 r1, c1 = min(r0 + ch, H), min(c0 + cw, W)
-                rows = np.arange(2 * r0, min(2 * r1, ph))
-                cols = np.arange(2 * c0, min(2 * c1, pw))
-                prev = self._gather([*rngs, rows, cols], level - 1)
-                valid = self._valid_mask(prev, (*starts, 2 * r0, 2 * c0), level - 1)
-                agg, _ = aggregate_regular(prev, valid, method, self.fill_value, (r1 - r0, c1 - c0))
-                return [self._encode_block(b) for b in self._blocks(agg, (*starts, r0, c0), level)]
+                yield (r0, c0), (np.arange(2 * r0, min(2 * r1, ph)), np.arange(2 * c0, min(2 * c1, pw))), (r1 - r0, c1 - c0)
+            return
+        (n,), cw = g.spatial_shape(level), self.chunks[-1]
+        parent = g.parent(level)
+        order = np.argsort(parent, kind="stable")
+        bounds = np.searchsorted(parent[order], np.arange(0, n + cw, cw).clip(max=n))
+        for i, c0 in enumerate(range(0, n, cw)):
+            yield (c0,), (np.sort(order[bounds[i] : bounds[i + 1]]),), (min(c0 + cw, n) - c0,)
 
-            tiles = itertools.product(range(0, H, ch), range(0, W, cw))
-            for encoded in _pmap(tile, tiles, self.file.workers):
-                self._store(level, encoded)
+    def _overview_tile(self, rngs, starts, level, method, tile):
+        """Aggregate one overview chunk from the level below and encode it (on the pool)."""
+        origin, below, size = tile
+        g = self.grid
+        lead = tuple(map(len, rngs))
+        if not all(map(len, below)):  # no cells below (cells with no data at all)
+            fill = self.fill_value if self.fill_value is not None else 0
+            agg = np.full((*lead, *size), fill, self.dtype)
+            return [self._encode_block(b) for b in self._blocks(agg, (*starts, *origin), level)]
+        prev = self._gather([*rngs, *below], level - 1)
+        if isinstance(g, RegularGrid):
+            valid = self._valid_mask(prev, (*starts, *(2 * o for o in origin)), level - 1)
 
-    # manifest -----------------------------------------------------------------------------
+            def agg_of(p, v):
+                return aggregate_regular(p, v, method, self.fill_value, size)[0]
+        else:
+            cells = below[0]
+            valid = self._valid_mask(prev, (*starts, 0), level - 1)
+            parent, area = g.parent(level)[cells] - origin[0], g.area(level - 1)[cells]
+
+            def agg_of(p, v):
+                return aggregate_irregular(p, v, parent, area, size[0], method, self.fill_value)[0]
+        # each output value depends on its own leading position only: aggregating a slab of
+        # positions at a time keeps the float64 temporaries small, with the same result
+        p2, v2 = prev.reshape(-1, *prev.shape[len(lead):]), valid.reshape(-1, *prev.shape[len(lead):])
+        step = max(1, (1 << 20) // math.prod(p2.shape[1:]))
+        agg = np.concatenate([agg_of(p2[r : r + step], v2[r : r + step]) for r in range(0, len(p2), step)])
+        agg = agg.reshape(*lead, *size)
+        del prev, valid, p2, v2  # before the encode, which needs a few chunks of its own
+        return [self._encode_block(b) for b in self._blocks(agg, (*starts, *origin), level)]
+
     def _meta(self, schema_only=False) -> dict:
         m = {
             "id": self.id,
@@ -1047,6 +1108,7 @@ class File:
         self.compact_threshold = None
         self.merge_full = False
         self.workers = DEFAULT_WORKERS  # threads that encode chunks and slices (1: none)
+        self.max_memory = None  # bytes of working memory to aim for (None: no limit)
         self._manifest = self._footer = None
 
     def __getitem__(self, name) -> Array:
@@ -1067,6 +1129,15 @@ class File:
     def _read_record(self, off, ln) -> bytes:
         src = self._writer if self._writer is not None else self._reader
         return C.unpack_record(src.read_at(off, ln))[1]
+
+    def _lanes(self, item_bytes, share=1.0) -> tuple[int, int]:
+        """(threads, items in flight) for work that holds about ``item_bytes`` per item: the
+        file's workers with 4 items each in flight, or, with ``max_memory``, as many items as
+        fit in ``share`` of it, at least one (a chunk larger than the budget runs alone)."""
+        if self.max_memory is None:
+            return self.workers, 4 * self.workers
+        n = max(1, min(self.workers, int(self.max_memory * share) // max(item_bytes, 1)))
+        return n, n
 
     @property
     def io_stats(self):
@@ -1161,7 +1232,7 @@ class File:
                 if self._reader is not None:
                     self._reader.close()
                     self._reader = None
-                compact(self.path, merge="full", workers=self.workers)  # mid-run: keep slices of unfilled chunks
+                compact(self.path, merge="full", workers=self.workers, max_memory=self.max_memory)  # mid-run: keep slices of unfilled chunks
         if self._reader is not None:
             self._reader.close()
             self._reader = None
@@ -1184,14 +1255,15 @@ def _resolve_grid(f: File, gdef: dict, base: str):
 
 
 def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=None, attrs=None,
-           workers=None) -> File:
+           workers=None, max_memory=None) -> File:
     """Create a file with an embedded ``grid`` or a reference to an external ``grid_file``.
-    ``workers`` is the number of threads that encode chunks (default ``DEFAULT_WORKERS``)."""
+    ``workers`` is the number of threads that encode chunks (default ``DEFAULT_WORKERS``);
+    ``max_memory`` limits them as in ``open_file``."""
     if (grid is None) == (grid_file is None):
         raise ValueError("give exactly one of grid= or grid_file=")
     f = File()
     f.path = os.fspath(path)
-    f.workers = workers or DEFAULT_WORKERS
+    f.workers, f.max_memory = workers or DEFAULT_WORKERS, max_memory
     if os.path.exists(C.journal_path(path)):
         os.remove(C.journal_path(path))  # a journal for a file we are replacing
     f._writer = C.Writer(path, "w")
@@ -1258,7 +1330,7 @@ def _map_refs(obj, fn):
 
 
 def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reader_options=None,
-              workers=None) -> File:
+              workers=None, max_memory=None) -> File:
     """Open a path or an http(s) URL (read-only) for reading ("r") or appending ("a").
     ``reader_options`` go to the HTTP reader (tail, gap, workers). By default compaction is
     explicit (``weft.compact``), e.g. once a run is complete. An append session can instead
@@ -1266,7 +1338,14 @@ def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reade
     ``merge_full``, when a chunk it wrote slices into is now full (for a run written one year
     per session, when a chunk has all its years); with ``compact_threshold``, when the file
     exceeds that multiple of its live bytes (slices count as live).
-    ``workers`` is the number of threads that encode chunks (default ``DEFAULT_WORKERS``)."""
+    ``workers`` is the number of threads that encode and decode chunks (default
+    ``DEFAULT_WORKERS``).
+
+    ``max_memory`` (bytes) trades speed for a lower peak: fewer threads and items in flight,
+    smaller read batches and, for URLs, a smaller cache and requests (unless set in
+    ``reader_options``). It covers the work on chunks, estimated from the chunk size; the
+    arrays passed to ``write`` and returned by ``read`` come on top (write in windows, read
+    into ``out=``), as do the catalog and index pages. One chunk's work is the floor."""
     remote = C.is_url(path)
     if remote and mode != "r":
         raise ValueError("remote files are read-only")
@@ -1274,8 +1353,11 @@ def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reade
         C.replay_journal(path)  # finish an interrupted in-place compaction
     f = File()
     f.path = path if remote else os.fspath(path)
-    f.workers = workers or DEFAULT_WORKERS
-    f._reader = C.open_reader(f.path, **(reader_options or {}))
+    f.workers, f.max_memory = workers or DEFAULT_WORKERS, max_memory
+    opts = {}
+    if remote and max_memory:  # leave half for chunk work
+        opts = {"cache": min(128 << 20, max_memory // 4), "max_request": min(8 << 20, max(1 << 20, max_memory // 16))}
+    f._reader = C.open_reader(f.path, **{**opts, **(reader_options or {})})
     _, info = C.read_manifest(f._reader)
     man = info["manifest"]
     f.grid_def = man["grid"]
@@ -1489,7 +1571,8 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
                                 pass
                         return coords, codecs.encode_best(block, a.pipelines, a.codec_selection)
 
-                    for coords, enc in _pmap(merge, reads(), s.workers):
+                    workers, ahead = s._lanes(MEM_MERGE * a._chunk_bytes())
+                    for coords, enc in _pmap(merge, reads(), workers, ahead):
                         r = w.write_record(b"CHNK", C.chunk_payload(a.id, lv, coords, *enc)) if enc else None
                         c[coords[1:]] = _pair(r)
                     rows = rows[~np.isin(p.keys, merged)]
@@ -1535,7 +1618,7 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
               "arrays": arrays})
 
 
-def compact(src, dst=None, *, slack=0.01, merge=True, workers=None) -> dict:
+def compact(src, dst=None, *, slack=0.01, merge=True, workers=None, max_memory=None) -> dict:
     """Reclaim dead space (SPEC §4.3) and merge pending slices into single chunk records
     (§4.2): ``merge=True`` (the default) merges every chunk that has slices, for when a run is
     complete; ``merge="full"`` only chunks whose slices cover the whole chunk, for compacting
@@ -1551,13 +1634,14 @@ def compact(src, dst=None, *, slack=0.01, merge=True, workers=None) -> dict:
     ``compact(src, dst)`` writes a fully compacted copy to ``dst`` and leaves ``src`` alone;
     use it (then ``os.replace``) when readers may be active.
 
-    Merged chunks are encoded on ``workers`` threads (default ``DEFAULT_WORKERS``).
+    Merged chunks are encoded on ``workers`` threads (default ``DEFAULT_WORKERS``), fewer
+    if needed to stay within ``max_memory`` (bytes; see ``open_file``).
 
     Returns {"size_before", "size_after", "rewritten"} in bytes."""
     if merge not in (True, False, "full"):
         raise ValueError(f"merge must be True, False or 'full', not {merge!r}")
     C.replay_journal(src)
-    s = open_file(src, workers=workers)
+    s = open_file(src, workers=workers, max_memory=max_memory)
     try:
         plan = _plan(s, merge)
         pending = plan["pending"]

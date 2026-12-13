@@ -72,6 +72,29 @@ Most of compaction's time goes into encoding the merged chunks. By default each 
 
 Compact before publishing a file. Until then, each partly written chunk is a set of slices encoded with a fast codec: with an entry chunk of 1 run, the file was 52.9 MB just before the last compaction and 47.4 MB after it, and reading a chunk costs one record per slice.
 
+### Memory
+
+`max_memory=` (bytes, on `weft.create`, `weft.open`, `weft.compact` and `weft.open_collection`) trades speed for a lower peak. It caps the chunks being worked on at once: decoded, encoded, merged, or aggregated into an overview. It also caps the bytes fetched per read batch and, for URLs, the cache and request size (unless set in `reader_options`). The cost of each chunk is estimated from the chunk shape. One chunk at a time is the floor, so a budget smaller than about 8 chunks runs serially. Smaller chunks lower that floor.
+
+The budget doesn't cover arrays you hold yourself. Write large regions in windows (`write(..., window_origin=...)`), and read large selections in parts or into an array you provide, such as a memory map:
+
+```python
+f = weft.open("big.weft", max_memory=256 << 20)
+out = np.lib.format.open_memmap("year.npy", "w+", dtype="int32", shape=(1, 1, 7000, 9000))
+f["elev"].read(run=3, year=2040, out=out)
+```
+
+Measured on a synthetic 2048×2048 int32 raster with 15 years (a 240 MB array; chunks `(1, 15, 512, 512)`, 15 MB each; 8 workers). Each value is peak memory above the arrays the caller holds:
+
+| `max_memory` | Write | Overviews | Read | Compact (15 one-year slices per chunk) |
+|---|---|---|---|---|
+| none | 835 MB, 0.9 s | 697 MB, 1.1 s | 239 MB, 0.2 s | 783 MB, 0.9 s |
+| 512 MB | 424 MB, 1.1 s | 364 MB, 1.1 s | 210 MB, 0.2 s | 359 MB, 1.0 s |
+| 256 MB | 231 MB, 1.3 s | 189 MB, 1.1 s | 72 MB, 0.2 s | 176 MB, 1.5 s |
+| 128 MB or less | 115 MB, 2.1 s | 112 MB, 1.6 s | 49 MB, 0.4 s | 105 MB, 2.4 s |
+
+The budget doesn't cover the catalog or the index pages read so far either. They are small next to the chunks.
+
 ### Collections
 
 When a single file would grow too large, or several writers produce data independently, write one file per run (or per scenario) on a shared grid file and read them as one:

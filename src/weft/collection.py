@@ -23,7 +23,7 @@ import pyarrow as pa
 
 from . import container as C
 from . import table
-from .file import Array, File, Selection, _axis_bytes, _axis_values, _AxisState, _spatial_selection, open_file
+from .file import Array, File, Selection, _axis_bytes, _axis_values, _AxisState, _output, _spatial_selection, open_file
 
 INDEX_KEY = "collection"
 
@@ -45,8 +45,9 @@ def _schema_of(cat: pl.DataFrame):
 
 
 class _Member:
-    def __init__(self, path, footer=None, entries=None):
+    def __init__(self, path, footer=None, entries=None, options=None):
         self.path = path
+        self.options = options or {}  # for open_file
         self.footer = footer  # footer ref + crc from the index, if any
         self.entries = entries or {}  # array -> entry count when the index was written
         self._file: File | None = None
@@ -54,7 +55,7 @@ class _Member:
     @property
     def file(self) -> File:
         if self._file is None:
-            self._file = open_file(self.path)
+            self._file = open_file(self.path, **self.options)
         return self._file
 
     def close(self):
@@ -114,7 +115,7 @@ class CollectionArray:
         return pl.DataFrame({"entry": e, "path": [paths[i] for i in self._member[e]],
                              "member_entry": self._local[e]})
 
-    def read(self, entries=None, *, cells=None, bbox=None, window=None, level=0, **sel) -> Selection:
+    def read(self, entries=None, *, cells=None, bbox=None, window=None, level=0, out=None, **sel) -> Selection:
         """As ``Array.read``. Entries come from whichever members hold them; positions past
         the end of a member's (shorter) sorted axis read as fill."""
         if level > self.levels:
@@ -123,8 +124,7 @@ class CollectionArray:
         e_idx = self.select(entries, **{k: v for k, v in sel.items() if k not in names})
         a_idx = [a.positions(sel.get(a.name)) for a in self.axes]
         s_idx, win, cell_ids = _spatial_selection(self.grid, level, cells, bbox, window)
-        fill = self.fill_value if self.fill_value is not None else 0
-        out = np.full((len(e_idx), *map(len, a_idx), *map(len, s_idx)), fill, self.dtype)
+        out = _output(out, (e_idx, *a_idx, *s_idx), self.dtype, self.fill_value)
         if out.size:
             for mi in np.unique(self._member[e_idx]):
                 rows = np.flatnonzero(self._member[e_idx] == mi)
@@ -134,8 +134,7 @@ class CollectionArray:
                     ok = idx < len(a.values)  # members may have a shorter sorted axis
                     keep.append(np.flatnonzero(ok))
                     local.append(idx[ok])
-                part = arr._gather([self._local[e_idx[rows]], *local, *s_idx], level)
-                out[np.ix_(rows, *keep, *[np.arange(len(s)) for s in s_idx])] = part
+                arr._gather([self._local[e_idx[rows]], *local, *s_idx], level, out, [rows, *keep, *[None] * len(s_idx)])
         return Selection(out, self.catalog[e_idx] if len(self.catalog) else self.catalog,
                          {a.name: a.values[i] for a, i in zip(self.axes, a_idx)}, level, cells=cell_ids,
                          window=win, fill_value=self.fill_value, entries=e_idx)
@@ -250,18 +249,19 @@ class Collection:
         return {"arrays": arrays}
 
 
-def open_collection(source) -> Collection:
+def open_collection(source, **options) -> Collection:
     """Open a collection from a list of member paths, a glob pattern, or a collection index
-    file written by ``write_collection_index``."""
+    file written by ``write_collection_index``. ``options`` (``workers``, ``max_memory``,
+    ``reader_options``) apply to each member as in ``open_file``."""
     if C.is_url(source):
-        return _open_index(source)
+        return _open_index(source, options)
     if isinstance(source, (str, os.PathLike)) and not _glob.has_magic(os.fspath(source)):
-        return _open_index(os.fspath(source))
+        return _open_index(os.fspath(source), options)
     paths = sorted(_glob.glob(os.fspath(source))) if isinstance(source, (str, os.PathLike)) else \
         [p if C.is_url(p) else os.fspath(p) for p in source]
     if not paths:
         raise FileNotFoundError(f"no member files for {source!r}")
-    return Collection([_Member(p) for p in paths])
+    return Collection([_Member(p, options=options) for p in paths])
 
 
 def write_collection_index(path, members) -> dict:
@@ -309,16 +309,16 @@ def _grid_path(m: _Member) -> str:
     return os.path.abspath(m.path)  # embedded grid: the member itself serves as the grid file
 
 
-def _open_index(path) -> Collection:
+def _open_index(path, options) -> Collection:
     r = C.open_reader(path)
     try:
         _, info = C.read_manifest(r)
         man = info["manifest"]
         if INDEX_KEY not in man:
             r.close()
-            return Collection([_Member(path)])  # a plain weft file: a collection of one
+            return Collection([_Member(path, options=options)])  # a plain weft file: a collection of one
         ci = man[INDEX_KEY]
-        members = [_Member(C.join(path, m["path"]), m["footer"], m["entries"]) for m in ci["members"]]
+        members = [_Member(C.join(path, m["path"]), m["footer"], m["entries"], options) for m in ci["members"]]
         arrays = {}
         for name, d in ci["arrays"].items():
             sig = {**d["signature"], "catalog": [tuple(c) for c in d["signature"]["catalog"]],

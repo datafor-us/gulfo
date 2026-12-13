@@ -677,13 +677,17 @@ def test_collection_union_read_and_index(tmp_path):
     _, h = C.read_manifest(C.open_reader(str(idx)))
     sig = h["manifest"]["collection"]["arrays"]["elev"]["signature"]
     assert sig["catalog"] == [["run", "int64"]] and sig["axes"] == [["year", "int64", True]]  # table types
-    with weft.open_collection(idx) as c:
+    with weft.open_collection(idx, max_memory=1) as c:
         a = c["elev"]
         assert c.io_stats["files_open"] == 0  # the catalog comes from the index alone
         s = a.read(run=12, year=2021)
         assert c.io_stats["files_open"] == 1
         assert np.array_equal(s.data[0, 0], exp[2, 1])
-        assert np.array_equal(a.read().data, exp)
+        assert c.members[2].file.max_memory == 1  # options reach the members
+        buf = np.full(exp.shape, 7, "int32")
+        assert a.read(out=buf).data is buf and np.array_equal(buf, exp)  # members gathered straight into out
+        s = a.read(run=[14, 11], year=(2023, 2025), out=np.empty((2, 3, 70, 90), "int32"))
+        assert np.array_equal(s.data, exp[[1, 4]][:, 3:6])
 
     # a member that only gained years since the index was written is still fine ...
     with weft.open(members[2], "a") as f:
@@ -796,6 +800,9 @@ def test_http_reader_caches_and_splits_requests(http_dir):
         log.clear()
         f["elev"].read()
         assert len(log) > 0
+    with weft.open(url + "m0.weft", max_memory=16 << 20, reader_options={"max_request": 4096}) as f:
+        assert f._reader.cache == 4 << 20 and f._reader.max_request == 4096  # options given win
+        assert np.array_equal(f["elev"].read().data, local)
 
 
 @pytest.mark.parametrize("size", [2, 4, 8])
