@@ -456,23 +456,23 @@ class Array:
             return out
         per_axis = []
         for ax, idx in enumerate(idx_lists):
+            # group positions by chunk, vectorised: (chunk id, (positions in out, positions in chunk))
+            idx = np.asarray(idx, dtype=np.int64)
             cid = idx // self.chunks[ax]
-            groups = {}
-            for pos, (c, i) in enumerate(zip(cid.tolist(), idx.tolist())):
-                groups.setdefault(c, ([], []))
-                groups[c][0].append(pos)
-                groups[c][1].append(i - c * self.chunks[ax])
-            per_axis.append(groups)
+            order = np.argsort(cid, kind="stable")
+            ids, starts = np.unique(cid[order], return_index=True)
+            per_axis.append([(int(c), (p, idx[p] - int(c) * self.chunks[ax]))
+                             for c, p in zip(ids, np.split(order, starts[1:]))])
         idx = self.index(level)
         sl = self.slices(level)
         todo = []
-        for combo in itertools.product(*[sorted(g.items()) for g in per_axis]):
+        for combo in itertools.product(*per_axis):
             coords = tuple(c for c, _ in combo)
             off, ln = idx[coords]
             recs = [(int(off), int(ln))] if ln else []
             pend = sl.get(coords)
             if pend:  # only the slices that overlap what is asked for
-                span = [(min(l), max(l) + 1) for _, (_, l) in combo]
+                span = [(int(l.min()), int(l.max()) + 1) for _, (_, l) in combo]
                 recs += [(int(o), int(n)) for o, n, bs, bn in pend
                          if all(s < hi and s + k > lo for s, k, (lo, hi) in zip(bs, bn, span))]
             if recs:
@@ -730,9 +730,22 @@ class Array:
             for level in range(1, self.levels + 1):
                 prev = self._gather([*rngs, *[np.arange(n) for n in self.grid.spatial_shape(level - 1)]], level - 1)
                 valid = self._valid_mask(prev, (*starts, *[0] * ns), level - 1)
-                agg, _ = self.grid.aggregate(prev, valid, level - 1, method, self.fill_value)
+                agg = self._aggregate_rows(prev, valid, level - 1, method)
                 self._write_region(agg, (*starts, *[0] * ns), level)
         self._dirty.clear()
+
+    def _aggregate_rows(self, prev, valid, level_from, method):
+        """Irregular grids: aggregate each (entry, *axes) row on its own, in fixed blocks of
+        rows on the pool. Rows are independent, so the result does not depend on the thread
+        count, and the block size depends only on the data shape."""
+        lead, n = prev.shape[:-1], prev.shape[-1]
+        p2, v2 = prev.reshape(-1, n), valid.reshape(-1, n)
+        step = max(1, (1 << 22) // max(n, 1))
+        parts = _pmap(lambda r: self.grid.aggregate(p2[r : r + step], v2[r : r + step], level_from,
+                                                   method, self.fill_value)[0],
+                      range(0, len(p2), step), self.file.workers)
+        agg = np.concatenate(list(parts), axis=0)
+        return agg.reshape(*lead, agg.shape[-1])
 
     def _build_overviews_tiled(self, rngs, starts, method):
         """Regular grids: build each overview chunk from the 2x2 block of parent chunks under
