@@ -133,11 +133,23 @@ def test_decimal_nan_mask(dtype):
     # without nan=mask, NaN is still refused
     with pytest.raises(codecs.NotApplicable):
         codecs.encode(a, [{"name": "decimal", "exponent": 2}, {"name": "pcodec", "level": 8}])
-    # refused: a NaN with a non-canonical payload, infinities, negative zero
+    # -0.0 goes under the mask too, stored as 1 where NaN is stored as 0
+    z = a.copy()
+    z[1, 5:7, 10] = -0.0
+    bz = codecs.encode(z, pipe)
+    assert codecs.decode(bz, pipe, z.dtype, z.shape).tobytes() == z.tobytes()
+    only_z = np.where(np.isnan(a), -0.0, a).astype(dtype)
+    assert codecs.decode(codecs.encode(only_z, pipe), pipe, a.dtype, a.shape).tobytes() == only_z.tobytes()
+    # the decoder rejects any other stored value under the mask
+    ints, side = codecs._decimal_enc(z, pipe[0])
+    ints[np.isnan(z)] = 2
+    with pytest.raises(ValueError, match="masked"):
+        codecs._decimal_dec(ints, pipe[0], z.dtype, side)
+    # refused: a NaN with a non-canonical payload, infinities
     odd = a.copy()
     u = odd.view("u4" if dtype == "float32" else "u8")
     u[0, 0, 0] = 0x7FC00001 if dtype == "float32" else 0x7FF8000000000001
-    for bad in (odd, np.where(np.isnan(a), np.inf, a), np.where(np.isnan(a), -0.0, a).astype(dtype)):
+    for bad in (odd, np.where(np.isnan(a), np.inf, a)):
         with pytest.raises(codecs.NotApplicable):
             codecs.encode(bad, pipe)
     # the default pipelines still store all of these losslessly via another pipeline
@@ -150,7 +162,7 @@ def test_decimal_nan_mask(dtype):
 
 
 def test_decimal_refuses_negative_zero():
-    # -0.0 survives a float round trip but not the int64 that is stored
+    # without the mask, -0.0 is refused: it survives a float round trip but not the int64 stored
     with pytest.raises(codecs.NotApplicable):
         codecs.encode(np.array([1.5, -0.0], np.float32), [{"name": "decimal", "exponent": 2}, {"name": "pcodec"}])
 
@@ -1028,8 +1040,8 @@ def test_compact_cut_reclaims_dead_records_before_it(tmp_path):
 
 
 def test_writer_avoids_negative_zero(tmp_path):
-    """`decimal` refuses -0.0 (int 0 decodes to +0.0), so values the writer computes are +0.0,
-    and a -0.0 in the user's first data doesn't stop the step from applying elsewhere."""
+    """Values the writer computes are +0.0, so `decimal` needs no mask for them, and a -0.0 in
+    the user's first data doesn't stop the step from being chosen."""
     from weft.grid import _rep_points
     cells = np.array([shapely.box(-0.02, 0, 0.01, 0.03), shapely.box(1, 1, 1.05, 1.07)], dtype=object)
     pts = _rep_points(cells, 0.01)  # the first point snaps from -0.005 to 0

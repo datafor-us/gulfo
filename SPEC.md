@@ -82,7 +82,7 @@ An array MAY store overview levels `1..L` (up to the grid's number of levels). O
 
 A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer, ties to even.
 
-Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. A result of -0 is stored as +0, since `decimal` (§5) refuses -0.0. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data; the reference writer uses the `decimal` exponent (§5) it detects in the first data written. Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 6.9 MB, because `decimal` then applies to them as it does to level 0.
+Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. A result of -0 is stored as +0, so `decimal` (§5) needn't mask it. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data; the reference writer uses the `decimal` exponent (§5) it detects in the first data written. Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 6.9 MB, because `decimal` then applies to them as it does to level 0.
 
 ---
 
@@ -454,7 +454,7 @@ Decoding runs the steps in reverse.
 
 | Step | Phase | Parameters | Notes |
 |---|---|---|---|
-| `decimal` | a→a | `exponent` e, `nan` (absent or `"mask"`) | float → int64 as `round(v·10^e)`. **Conditional**: the encoder MUST refuse the chunk unless every value round-trips bit-exactly through the stored int64 (this refuses -0.0) and is finite. With `"nan": "mask"`, NaN is allowed too (see below). The decoder computes `int / 10^e` in float64, then casts to the array dtype. |
+| `decimal` | a→a | `exponent` e, `nan` (absent or `"mask"`) | float → int64 as `round(v·10^e)`. **Conditional**: the encoder MUST refuse the chunk unless every value round-trips bit-exactly through the stored int64 (this refuses -0.0) and is finite. With `"nan": "mask"`, NaN and -0.0 are allowed too (see below). The decoder computes `int / 10^e` in float64, then casts to the array dtype. |
 | `delta` | a→a | `axis` | integer difference along a chunk axis (first element kept) |
 | `xor` | a→a | `axis` | float → unsigned integer of the same width: XOR of the float bit pattern with the previous element's along the axis (first element kept). The serializer receives the unsigned integers. |
 | `bytes` | a→b | | raw little-endian C-order bytes |
@@ -468,12 +468,12 @@ A conditional step that refuses a chunk makes the writer move on to the next pip
 
 **Side data.** A filter step can carry side data alongside its array. The encoded chunk then starts with one `[u32 length][bytes]` block per such step, in pipeline order. The serializer and compressor output follows. Only `decimal` with `"nan": "mask"` has side data in 0.1:
 
-- The side data is a zstd frame holding the NaN positions as a bit array: C order, most significant bit first, padded to a whole byte. It has length 0 when the chunk has no NaN.
-- The encoder writes 0 in place of each NaN before the remaining steps run.
+- The side data is a zstd frame holding the positions of NaN and -0.0 as a bit array: C order, most significant bit first, padded to a whole byte. It has length 0 when the chunk has neither.
+- At a masked position the encoder stores 0 for NaN and 1 for -0.0, before the remaining steps run. The decoder restores NaN or -0.0 from that value, and MUST reject any other value under the mask.
 - The encoder MUST refuse a chunk with a NaN whose bit pattern isn't the canonical quiet NaN (`0x7FC00000` for float32, `0x7FF8000000000000` for float64), because the decoder restores exactly that pattern. Such chunks fall through to another pipeline, so they are still stored losslessly.
 - Infinities are refused as before.
 
-Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 11.1 MB to 8.2 MB.
+Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 11.1 MB to 8.2 MB. -0.0 matters as much: rounding gives it for every value in (-0.005, 0) at 2 decimals, so series that cross zero have some in nearly every chunk. With the same dataset centred on 5 °C instead (1,745 -0.0 values), level 0 is 6.1 MB with -0.0 under the mask and 12.1 MB without `decimal`, which is where those chunks went before.
 
 ---
 

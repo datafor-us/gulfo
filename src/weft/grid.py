@@ -76,7 +76,7 @@ def _valid(values, fill, mask=None):
 def _finish(out, has, fill, dtype, decimals=None):
     if decimals is not None and np.dtype(dtype).kind == "f":
         # rint(v * 10^d) / 10^d in float64, half to even; + 0.0 turns -0.0 (a small negative mean)
-        # into +0.0, which `decimal` can store (SPEC §1.6)
+        # into +0.0, so `decimal` needn't mask it (SPEC §1.6)
         out = np.round(out, decimals) + 0.0
     out = np.where(has, out, fill if fill is not None else 0)
     if np.dtype(dtype).kind in "iu":
@@ -317,7 +317,7 @@ def _rep_points(geoms, quantum=None) -> np.ndarray:
             snapped = np.rint(pts[ok] * 10 ** round(d)) / 10 ** round(d)
         else:
             snapped = np.rint(pts[ok] / quantum) * quantum
-        snapped += 0.0  # -0.0 (rint of a small negative) would keep `decimal` off the whole column
+        snapped += 0.0  # -0.0 (rint of a small negative) would need `decimal`'s mask
         inside = shapely.contains_xy(geoms[ok], snapped[:, 0], snapped[:, 1])
         idx = np.flatnonzero(ok)[inside]
         pts[idx] = snapped[inside]

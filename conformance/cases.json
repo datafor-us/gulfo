@@ -9,7 +9,7 @@
    "name": "regular",
    "kind": "file",
    "path": "files/regular.weft",
-   "about": "embedded masked regular grid; int16/uint8/bool/float64 arrays; slices from windowed writes over two sessions; a catalog with every table type",
+   "about": "embedded masked regular grid; int16/uint8/bool/float64 arrays (NaN and -0.0 under decimal's mask); slices from windowed writes over two sessions; a catalog with every table type",
    "expect": "expected/regular.json"
   },
   {

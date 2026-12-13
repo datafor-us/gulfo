@@ -81,15 +81,17 @@ def digitize(ids, geoms, moved=0.005, slivers=100, seed=2):
     return np.r_[ids, new_ids], np.r_[geoms, tri]
 
 
-def daily(n_cells, years=3, runs=4, start=2030, seed=0):
-    """``runs`` arrays of shape (days, n_cells), float32 rounded to 0.01 (no -0.0, which the
-    ``decimal`` step refuses), and the day axis."""
+def daily(n_cells, years=3, runs=4, start=2030, seed=0, mean=15, negative_zero=False):
+    """``runs`` arrays of shape (days, n_cells), float32 rounded to 0.01 around ``mean``, and the
+    day axis. Rounding gives -0.0 for values in (-0.005, 0); they become +0.0 unless
+    ``negative_zero``."""
     rng = np.random.default_rng(seed)
     days = np.arange(np.datetime64(f"{start}-01-01"), np.datetime64(f"{start + years}-01-01"))
     t = np.arange(len(days))
-    base = 15 + 10 * np.sin(2 * np.pi * (t - 100) / 365.25)
+    base = mean + 10 * np.sin(2 * np.pi * (t - 100) / 365.25)
+    zero = np.float32(-0.0 if negative_zero else 0.0)  # x + -0.0 keeps -0.0; x + 0.0 drops it
     data = [np.round(base[:, None] + rng.normal(0, 0.3, n_cells)[None]
-                     + rng.normal(0, 1.5, (len(days), n_cells)).cumsum(0) * 0.05 + r * 0.2, 2).astype("float32") + 0.0
+                     + rng.normal(0, 1.5, (len(days), n_cells)).cumsum(0) * 0.05 + r * 0.2, 2).astype("float32") + zero
             for r in range(runs)]
     return days, data
 

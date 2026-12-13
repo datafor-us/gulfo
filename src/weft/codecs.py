@@ -28,41 +28,46 @@ def _uint_view(a: np.ndarray) -> np.ndarray:
 _CANONICAL_NAN = {4: np.uint32(0x7FC00000), 8: np.uint64(0x7FF8000000000000)}
 
 
-def _nan_mask(a, step):
-    """For ``"nan": "mask"``: the NaN positions, or None. Refuses any NaN that isn't the
-    canonical quiet NaN, since the decoder restores that bit pattern only."""
+def _special_mask(a, step):
+    """For ``"nan": "mask"``: positions of the values ``decimal`` can't store as ``int / 10^e``
+    (NaN and -0.0), and which of them are -0.0; ``(None, None)`` when there are none. Refuses
+    any NaN that isn't the canonical quiet NaN, since the decoder restores that bit pattern only.
+    Without the mask, NaN and -0.0 make the chunk fall through to another pipeline."""
     nan = np.isnan(a)
-    if not nan.any():
-        return None, nan
+    negz = (a == 0) & np.signbit(a)
+    mask = nan | negz
+    if not mask.any():
+        return None, None
     if step.get("nan") != "mask":
-        raise NotApplicable("non-finite values")
-    if a.dtype.itemsize not in _CANONICAL_NAN or \
-            (_uint_view(np.ascontiguousarray(a))[nan] != _CANONICAL_NAN[a.dtype.itemsize]).any():
+        raise NotApplicable("NaN or -0.0")
+    if nan.any() and (a.dtype.itemsize not in _CANONICAL_NAN or
+                      (_uint_view(np.ascontiguousarray(a))[nan] != _CANONICAL_NAN[a.dtype.itemsize]).any()):
         raise NotApplicable("non-canonical NaN payload")
-    return nan, nan
+    return mask, negz
 
 
 def _decimal_enc(a, step):
     if a.dtype.kind != "f":
         raise NotApplicable("decimal applies to floats only")
-    mask, nan = _nan_mask(a, step)
     if np.isinf(a).any():
         raise NotApplicable("infinite values")
+    mask, negz = _special_mask(a, step)
     if mask is not None:
-        a = np.where(nan, a.dtype.type(0), a)  # placeholder 0 under the mask
+        a = np.where(mask, a.dtype.type(0), a)
     scale = 10.0 ** step["exponent"]
     ints = np.round(a.astype(np.float64) * scale)
     if ints.size and np.abs(ints).max() >= 2**53:
         raise NotApplicable("out of exact integer range")
     ints = ints.astype(np.int64)
-    # check through the stored int64, as the decoder sees it (this also refuses -0.0)
+    # check through the stored int64, as the decoder sees it
     back = (ints.astype(np.float64) / scale).astype(a.dtype)
     if not np.array_equal(_uint_view(back), _uint_view(np.ascontiguousarray(a))):
         raise NotApplicable("not exactly representable")
     if step.get("nan") == "mask":
-        side = b"" if mask is None else zstandard.ZstdCompressor(level=5).compress(
-            np.packbits(mask, axis=None, bitorder="big").tobytes())
-        return ints, side
+        if mask is None:
+            return ints, b""
+        ints[negz] = 1  # under the mask: 0 stands for NaN, 1 for -0.0 (SPEC §5)
+        return ints, zstandard.ZstdCompressor(level=5).compress(np.packbits(mask, axis=None, bitorder="big").tobytes())
     return ints
 
 
@@ -71,7 +76,11 @@ def _decimal_dec(a, step, dtype, side=None):
     if side:
         bits = np.frombuffer(zstandard.ZstdDecompressor().decompress(side), np.uint8)
         mask = np.unpackbits(bits, count=out.size, bitorder="big").astype(bool).reshape(out.shape)
-        out[mask] = np.nan
+        code = a[mask]
+        if ((code != 0) & (code != 1)).any():
+            raise ValueError("decimal: a masked value must be stored as 0 (NaN) or 1 (-0.0)")
+        t = np.dtype(dtype).type
+        out[mask] = np.where(code == 1, t(-0.0), t(np.nan))
     return out
 
 
@@ -390,8 +399,7 @@ def encode_best(a: np.ndarray, pipelines, mode="ranked") -> tuple[int, bytes]:
 
 def detect_decimal_exponent(sample: np.ndarray, max_exponent=6):
     """Smallest e such that every finite value round-trips through round(v*10^e). -0.0 is
-    ignored: ``decimal`` refuses chunks that contain it, but one -0.0 in the sample shouldn't
-    keep the step from every other chunk."""
+    ignored: the exponent concerns the other values, and ``"nan": "mask"`` stores -0.0."""
     if sample.dtype.kind != "f":
         return None
     v = sample[np.isfinite(sample) & ~((sample == 0) & np.signbit(sample))]

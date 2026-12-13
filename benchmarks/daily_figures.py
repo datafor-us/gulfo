@@ -1,5 +1,5 @@
 """Daily-series figures: the README compaction table (entry chunk of 1 run vs 4 runs) and the
-NaN mask of the `decimal` step (SPEC §5), on synthetic daily values on a 2,000-polygon grid.
+NaN and -0.0 mask of the `decimal` step (SPEC §5), on synthetic daily values on a 2,000-polygon grid.
 
     uv run python benchmarks/daily_figures.py [OUT_DIR]
 """
@@ -69,3 +69,22 @@ for nan in ("mask", None):
         lv0 = sum(int(pg.c[..., 1].sum()) for pg in a._level(0).all().values())
     print(f"{RUNS} runs x {len(days):,} days x {N:,} cells, decimal nan={nan}: level 0 {mb(lv0)}, "
           f"file {mb(os.path.getsize(p))}")
+
+# --- SPEC §5: -0.0 under the mask. Values around 5 C cross zero, and rounding leaves -0.0 in
+# every time chunk. Before -0.0 went under the mask, `decimal` refused all those chunks; the
+# second file drops `decimal` from the pipelines to show what level 0 cost then.
+days, data = S.daily(N, years=3, runs=RUNS, seed=1, mean=5, negative_zero=True)
+cube = np.stack(data)
+n_neg = int(((cube == 0) & np.signbit(cube)).sum())
+pipes = codecs.default_pipelines("float32", 1, cube)
+for stem, label, ps in (("mask", "-0.0 masked", pipes),
+                        ("nodecimal", "without decimal", [p for p in pipes if p[0]["name"] != "decimal"])):
+    p = f"{OUT}/daily_negzero_{stem}.weft"
+    with weft.create(p, grid_file=grid) as f:
+        f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
+                       overview="mean", pipelines=ps).append({"run": list(range(RUNS))}, cube)
+    weft.compact(p)
+    with weft.open(p) as f:
+        lv0 = sum(int(pg.c[..., 1].sum()) for pg in f["temp"]._level(0).all().values())
+    print(f"{RUNS} runs x {len(days):,} days x {N:,} cells around 5 C ({n_neg:,} -0.0 values), {label}: "
+          f"level 0 {mb(lv0)}")

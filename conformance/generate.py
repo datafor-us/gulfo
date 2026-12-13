@@ -218,8 +218,8 @@ def write_bytes(path, b):
 
 
 def regular(out: Out, rng):
-    """Embedded masked regular grid; four arrays covering integer, categorical, boolean and NaN
-    float data; writes in windows over two sessions, so chunks carry slices."""
+    """Embedded masked regular grid; four arrays covering integer, categorical, boolean and float
+    data with NaN and -0.0; writes in windows over two sessions, so chunks carry slices."""
     H, W = 40, 56
     mask = np.zeros((H, W), bool)
     mask[3:37, 2:53] = True
@@ -231,6 +231,8 @@ def regular(out: Out, rng):
     flag = rng.random((2, 4, H, W)) > 0.6
     f64 = np.round(rng.random((2, H, W)) * 1000, 2)
     f64[0, 5:9, 5:20] = np.nan
+    f64[0, 10, 6:9] = -0.0  # in a chunk with NaN: both under decimal's mask
+    f64[1, 4, 5] = -0.0  # in a slice in regular.weft, in a merged chunk once compacted
     cat = pl.DataFrame({
         "id": pl.Series([10, 2**40], dtype=pl.Int64),
         "u": pl.Series([0, 255], dtype=pl.UInt8),
@@ -275,7 +277,7 @@ def regular(out: Out, rng):
         assert np.array_equal(f["f64"].read().data, np.where(mask, [f64[0], e1], np.nan), equal_nan=True)
         assert f["f64"].catalog.equals(cat)
     out.case(name="regular", kind="file", path="files/regular.weft",
-             about="embedded masked regular grid; int16/uint8/bool/float64 arrays; slices from windowed "
+             about="embedded masked regular grid; int16/uint8/bool/float64 arrays (NaN and -0.0 under decimal's mask); slices from windowed "
                    "writes over two sessions; a catalog with every table type",
              expect=out.json("regular.json", file_json(out, "regular", p)))
     q = out.file("regular_compacted.weft")
