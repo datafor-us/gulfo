@@ -958,20 +958,33 @@ class Array:
         self._store(level, _pmap(self._encode_block, self._blocks(data, start, level), workers, ahead))
 
     def _blocks(self, data, start, level):
-        """The region's part of each chunk it touches: (coords, chunk bounds, box or None if whole, data)."""
+        """The region's part of each chunk it touches: (coords, chunk bounds, box or None if whole, data).
+
+        A region that reaches the current end of the entry axis or a named axis covers the
+        chunk there: positions past the end can only read as fill, so the block is padded with
+        fill to the full chunk and written whole, as compaction would merge it."""
         ranges = [range(s // c, (s + n - 1) // c + 1) for s, n, c in zip(start, data.shape, self.chunks)]
+        ends = self.shape(level)
+        fill = self.fill_value if self.fill_value is not None else 0
 
         for coords in itertools.product(*ranges):
             bounds = self.chunk_bounds(coords, level)
             # intersection of region and chunk, in chunk-local and data-local coordinates
-            src, dst, full = [], [], True
-            for (a, b), s, n in zip(bounds, start, data.shape):
+            src, dst, full, padded = [], [], True, False
+            for i, ((a, b), s, n) in enumerate(zip(bounds, start, data.shape)):
                 lo, hi = max(a, s), min(b, s + n)
                 src.append(slice(lo - s, hi - s))
                 dst.append(slice(lo - a, hi - a))
-                full &= lo == a and hi == b
+                end = min(b, ends[i]) if i <= self._k else b
+                full &= lo == a and hi == end
+                padded |= end < b
+            block = data[tuple(src)]
+            if full and padded:
+                whole = np.full(tuple(b - a for a, b in bounds), fill, dtype=self.dtype)
+                whole[tuple(dst)] = block
+                block = whole
             box = None if full else tuple(d.start for d in dst)
-            yield coords, level, bounds, box, data[tuple(src)]
+            yield coords, level, bounds, box, block
 
     def _encode_block(self, item):
         """Mask and encode one block from ``_blocks`` (thread-safe)."""

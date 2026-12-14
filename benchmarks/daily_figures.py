@@ -108,7 +108,7 @@ for masked in (True, False):
         a = f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
                            overview="mean", pipelines=pipes)
         a.append({"run": list(range(RUNS))}, cube)
-    weft.compact(p)  # the last time chunk is a slice until merged; merging pads it with NaN
+    weft.compact(p)  # writes all the data at once, so there is nothing to merge; the last time chunk is padded with NaN
     with weft.open(p) as f:
         a = f["temp"]
         lv0 = sum(int(pg.c[..., 1].sum()) for pg in a._level(0).all().values())

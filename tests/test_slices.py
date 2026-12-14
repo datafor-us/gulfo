@@ -1,5 +1,7 @@
 """Slices: writes that fill part of a chunk (SPEC §2.3, §4.2)."""
 
+import os
+
 import numpy as np
 import pytest
 
@@ -385,7 +387,7 @@ def test_index_pages_commit_only_what_changed_and_load_on_demand(tmp_path):
     # a named axis that grows: old pages keep their shape until rewritten
     with weft.open(p, "a") as f:
         f["v"].extend_axis("year", YEARS[6:])
-        f["v"].write(d[:, 6:], entry=2, year=6)  # slices only: entry 2's chunk page is kept
+        f["v"].write(d[:, 6:8], entry=2, year=6)  # a slice only: entry 2's chunk page is kept
         f["v"].write(d[:, 6:], entry=0, year=6)
         f["v"].write(d[:, :4], entry=0)  # a whole chunk: entry 0's page is rewritten, longer
     with weft.open(p) as f:
@@ -395,7 +397,8 @@ def test_index_pages_commit_only_what_changed_and_load_on_demand(tmp_path):
     exp = np.full(got.shape, -9999, "int32")
     exp[:, :6] = d[0, :6]
     exp[1, 1] = np.where(mask, exp[1, 1] + 7, -9999)
-    exp[[0, 2], 6:] = d[0, 6:]
+    exp[0, 6:] = d[0, 6:]
+    exp[2, 6:8] = d[0, 6:8]
     assert np.array_equal(got, exp)
     weft.compact(p)
     with weft.open(p) as f:
@@ -441,3 +444,32 @@ def test_random_write_sequences_match_a_model(tmp_path):
         with weft.open(p) as f:
             assert np.array_equal(f["v"].read().data, exp)
             assert n_slices(f) == 0
+
+
+@pytest.mark.parametrize("dtype", ["int32", "float32"])
+def test_writes_reaching_the_axis_end_are_whole_chunks(tmp_path, dtype):
+    """A region that reaches the end of the entry axis or a named axis is padded with fill and
+    written as whole chunks: writing all the data at once leaves no slices to compact."""
+    g, mask = grid()
+    d = data(dtype)
+    p = tmp_path / "a.weft"
+    with weft.create(p, g) as f:
+        a = f.create_array("v", dtype, axes={"year": YEARS}, chunks=(2, 4, 64, 64), overview="mean",
+                           fill_value=-9999 if dtype == "int32" else None)
+        a.append({"k": [1, 2, 3]}, np.concatenate([d, d + 1, d + 2]))  # 3 entries, entry chunk 2
+    with weft.open(p) as f:
+        a = f["v"]
+        assert all(len(a.slice_rows(lv)) == 0 for lv in range(a.levels + 1))
+        got = a.read().data
+    fill = -9999 if dtype == "int32" else np.nan
+    exp = np.where(mask, np.concatenate([d, d + 1, d + 2]), fill)
+    assert np.array_equal(got, exp, equal_nan=True)
+    size = os.path.getsize(p)
+    assert weft.compact(p)["rewritten"] == 0 and os.path.getsize(p) == size
+    with weft.open(p, "a") as f:  # positions past the old end read as fill and can be written later
+        f["v"].extend_axis("year", [2035])
+        f["v"].write(d[:, :1], entry=2, year=10)
+    with weft.open(p) as f:
+        got = f["v"].read(entries=[2]).data[0]
+    assert np.array_equal(got[:10], exp[2], equal_nan=True)
+    assert np.array_equal(got[10], np.where(mask, d[0, 0], fill), equal_nan=True)

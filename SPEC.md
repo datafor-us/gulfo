@@ -391,7 +391,7 @@ A file grows in three ways:
 In every case the writer:
 
 1. writes the new data at the end of the file, chunk by chunk:
-   - where it covers a whole chunk, as a `CHNK` record. The chunk's pending slices and any earlier `CHNK` become unreferenced;
+   - where it covers a whole chunk, as a `CHNK` record. The chunk's pending slices and any earlier `CHNK` become unreferenced. A write covers a chunk if it reaches the current entry count or axis length along any dimension where the chunk extends past it: those positions can only hold the fill value, so the writer pads the block with fill to the full chunk size (§2.3). Writing all of an array's data at once therefore leaves nothing to compact;
    - where it covers part of a chunk, as a `SLCE` record holding just that part (§2.3), without reading the chunk. Writers SHOULD use a fast pipeline for slices; the reference writer uses the first of the array's pipelines that applies;
 2. recomputes overviews for the positions written: as overview slices where they cover part of an overview chunk, as `CHNK` records where they cover all of it;
 3. writes new index pages for the entry chunks it changed, new page directories, catalog, extent and (if changed) axis BLOBs, then a new `FOOT` record and trailer;
