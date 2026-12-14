@@ -1,0 +1,459 @@
+//! Low-level container: header, typed records, footer, trailer, journal (SPEC §2, §4.3, §6, §7).
+
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::error::{Result, bail, format_err};
+
+pub const MAGIC: &[u8; 8] = b"WEFT\x00\r\n\x1a";
+pub const TRAILER_MAGIC: &[u8; 8] = b"WEFT_END";
+pub const VERSION: (u16, u16) = (0, 1);
+pub const HEADER_SIZE: u64 = 64;
+pub const RECORD_HEADER_SIZE: u64 = 16;
+pub const TRAILER_SIZE: u64 = 24;
+const SCAN_BLOCK: u64 = 1 << 20;
+
+/// A record's location: offset and full length (record header included).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ref {
+    pub offset: u64,
+    pub length: u64,
+}
+
+impl Ref {
+    pub fn new(offset: u64, length: u64) -> Ref {
+        Ref { offset, length }
+    }
+
+    pub fn from_json(v: &Value) -> Result<Ref> {
+        let get = |k: &str| v.get(k).and_then(Value::as_u64).ok_or_else(|| format_err(format!("bad ref {v}")));
+        Ok(Ref { offset: get("offset")?, length: get("length")? })
+    }
+
+    /// The ref under `key` of a JSON object; None when missing or null.
+    pub fn opt(v: &Value, key: &str) -> Result<Option<Ref>> {
+        match v.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(r) => Ref::from_json(r).map(Some),
+        }
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({"offset": self.offset, "length": self.length})
+    }
+}
+
+/// The fixed 64-byte header (SPEC §2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub major: u16,
+    pub minor: u16,
+    pub flags: u32,
+    pub footer_offset: u64,
+    pub footer_length: u64,
+    pub footer_crc: u32,
+}
+
+fn u16_at(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+}
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+pub fn unpack_header(b: &[u8]) -> Result<Header> {
+    if b.len() < HEADER_SIZE as usize || &b[..8] != MAGIC {
+        bail!("not a weft file (bad magic)");
+    }
+    let h = Header {
+        major: u16_at(b, 8),
+        minor: u16_at(b, 10),
+        flags: u32_at(b, 12),
+        footer_offset: u64_at(b, 16),
+        footer_length: u64_at(b, 24),
+        footer_crc: u32_at(b, 32),
+    };
+    if h.major != VERSION.0 {
+        bail!("unsupported major version {}", h.major);
+    }
+    Ok(h)
+}
+
+pub fn pack_header(footer_offset: u64, footer_length: u64, footer_crc: u32) -> [u8; 64] {
+    let mut h = [0u8; 64];
+    h[..8].copy_from_slice(MAGIC);
+    h[8..10].copy_from_slice(&VERSION.0.to_le_bytes());
+    h[10..12].copy_from_slice(&VERSION.1.to_le_bytes());
+    h[16..24].copy_from_slice(&footer_offset.to_le_bytes());
+    h[24..32].copy_from_slice(&footer_length.to_le_bytes());
+    h[32..36].copy_from_slice(&footer_crc.to_le_bytes());
+    h
+}
+
+/// A record's FourCC, payload length and CRC.
+pub fn unpack_record_header(b: &[u8]) -> ([u8; 4], u64, u32) {
+    (b[..4].try_into().unwrap(), u64_at(b, 4), u32_at(b, 12))
+}
+
+/// Split a whole record into its type and payload, checking the CRC if `verify`.
+pub fn unpack_record(b: &[u8], verify: bool) -> Result<([u8; 4], &[u8])> {
+    if b.len() < RECORD_HEADER_SIZE as usize {
+        bail!("truncated record");
+    }
+    let (rtype, n, crc) = unpack_record_header(b);
+    let start = RECORD_HEADER_SIZE as usize;
+    if (b.len() - start) as u64 != n {
+        bail!("truncated record");
+    }
+    let payload = &b[start..];
+    if verify && crc32fast::hash(payload) != crc {
+        bail!("CRC mismatch in {:?} record", String::from_utf8_lossy(&rtype));
+    }
+    Ok((rtype, payload))
+}
+
+pub fn pack_record(rtype: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + payload.len());
+    out.extend_from_slice(rtype);
+    out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// The key at the start of a CHNK or SLCE payload (SPEC §2.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkKey {
+    pub array_id: u16,
+    pub level: u8,
+    pub coords: Vec<u32>,
+}
+
+fn parse_key(p: &[u8], n_extra: usize) -> Result<(ChunkKey, Vec<u32>, usize)> {
+    if p.len() < 4 {
+        bail!("truncated chunk key");
+    }
+    let nd = p[3] as usize;
+    let end = 4 + 4 * nd * (1 + n_extra);
+    if p.len() < end + 1 {
+        bail!("truncated chunk key");
+    }
+    let v: Vec<u32> = (0..nd * (1 + n_extra)).map(|i| u32_at(p, 4 + 4 * i)).collect();
+    let key = ChunkKey { array_id: u16_at(p, 0), level: p[2], coords: v[..nd].to_vec() };
+    Ok((key, v[nd..].to_vec(), end))
+}
+
+/// CHNK payload -> (key, pipeline index, encoded data).
+pub fn parse_chunk_payload(p: &[u8]) -> Result<(ChunkKey, usize, &[u8])> {
+    let (key, _, o) = parse_key(p, 0)?;
+    Ok((key, p[o] as usize, &p[o + 1..]))
+}
+
+/// A parsed SLCE payload: a box in chunk-local coordinates.
+pub struct SlicePayload<'a> {
+    pub key: ChunkKey,
+    pub box_start: Vec<usize>,
+    pub box_shape: Vec<usize>,
+    pub pipeline: usize,
+    pub data: &'a [u8],
+}
+
+pub fn parse_slice_payload(p: &[u8]) -> Result<SlicePayload<'_>> {
+    let (key, rest, o) = parse_key(p, 2)?;
+    let nd = key.coords.len();
+    Ok(SlicePayload {
+        box_start: rest[..nd].iter().map(|&x| x as usize).collect(),
+        box_shape: rest[nd..].iter().map(|&x| x as usize).collect(),
+        key,
+        pipeline: p[o] as usize,
+        data: &p[o + 1..],
+    })
+}
+
+pub fn chunk_payload(array_id: u16, level: u8, coords: &[u32], pipeline: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + 4 * coords.len() + data.len());
+    out.extend_from_slice(&array_id.to_le_bytes());
+    out.push(level);
+    out.push(coords.len() as u8);
+    for c in coords {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out.push(pipeline);
+    out.extend_from_slice(data);
+    out
+}
+
+pub fn zstd_decompress(b: &[u8]) -> Result<Vec<u8>> {
+    zstd::stream::decode_all(b).map_err(|e| format_err(format!("zstd: {e}")))
+}
+
+// --- sources --------------------------------------------------------------------------------
+
+/// Random-access reads from a file or other byte source.
+pub trait Source: Send + Sync {
+    fn size(&self) -> u64;
+    /// Up to `length` bytes at `offset`; fewer at the end of the source.
+    fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>>;
+
+    /// Several ranges; remote sources may merge and parallelise them.
+    fn read_many(&self, ranges: &[Ref]) -> Result<Vec<Vec<u8>>> {
+        ranges.iter().map(|r| self.read_at(r.offset, r.length)).collect()
+    }
+}
+
+/// A local file.
+pub struct FileSource {
+    file: fs::File,
+    size: u64,
+}
+
+impl FileSource {
+    pub fn open(path: impl AsRef<Path>) -> Result<FileSource> {
+        let file = fs::File::open(path)?;
+        let size = file.metadata()?.len();
+        Ok(FileSource { file, size })
+    }
+}
+
+#[cfg(unix)]
+fn pread(f: &fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(f, buf, off)
+}
+
+#[cfg(windows)]
+fn pread(f: &fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(f, buf, off)
+}
+
+impl Source for FileSource {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let n = length.min(self.size.saturating_sub(offset)) as usize;
+        let mut buf = vec![0u8; n];
+        let mut done = 0;
+        while done < n {
+            let k = pread(&self.file, &mut buf[done..], offset + done as u64)?;
+            if k == 0 {
+                break;
+            }
+            done += k;
+        }
+        buf.truncate(done);
+        Ok(buf)
+    }
+}
+
+/// An in-memory source.
+impl Source for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let lo = (offset as usize).min(self.len());
+        let hi = (offset.saturating_add(length) as usize).min(self.len());
+        Ok(self[lo..hi].to_vec())
+    }
+}
+
+/// The payload of the record at `r`, CRC checked.
+pub fn read_record(src: &dyn Source, r: Ref) -> Result<Vec<u8>> {
+    let b = src.read_at(r.offset, r.length)?;
+    let (_, p) = unpack_record(&b, true)?;
+    Ok(p.to_vec())
+}
+
+// --- footer lookup -------------------------------------------------------------------------
+
+fn footer_from_trailer(src: &dyn Source) -> Result<Option<Ref>> {
+    let size = src.size();
+    if size < HEADER_SIZE + TRAILER_SIZE {
+        return Ok(None);
+    }
+    let t = src.read_at(size - TRAILER_SIZE, TRAILER_SIZE)?;
+    let (fo, fl) = (u64_at(&t, 0), u64_at(&t, 8));
+    if &t[16..24] != TRAILER_MAGIC || fo.checked_add(fl).and_then(|x| x.checked_add(TRAILER_SIZE)) != Some(size) {
+        return Ok(None);
+    }
+    Ok(Some(Ref::new(fo, fl)))
+}
+
+/// Walk the records of an unfinished stream and return its last commit point: a FOOT
+/// record followed by a trailer that points at it (SPEC §7). Only record headers are read.
+fn last_commit(src: &dyn Source) -> Result<Option<Ref>> {
+    let size = src.size();
+    let mut found = None;
+    let mut pos = HEADER_SIZE;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut base = HEADER_SIZE;
+    let mut get = |off: u64, n: u64| -> Result<Vec<u8>> {
+        if !(base <= off && off + n <= base + buf.len() as u64) {
+            base = off;
+            buf = src.read_at(off, n.max(SCAN_BLOCK).min(size - off))?;
+        }
+        let lo = (off - base) as usize;
+        Ok(buf[lo..lo + n as usize].to_vec())
+    };
+    while pos + RECORD_HEADER_SIZE <= size {
+        let (rtype, n, _) = unpack_record_header(&get(pos, RECORD_HEADER_SIZE)?);
+        let Some(mut end) = (pos + RECORD_HEADER_SIZE).checked_add(n) else { break };
+        if end > size {
+            break;
+        }
+        if &rtype == b"FOOT" {
+            if end + TRAILER_SIZE > size {
+                break;
+            }
+            let t = get(end, TRAILER_SIZE)?;
+            if &t[16..24] != TRAILER_MAGIC || (u64_at(&t, 0), u64_at(&t, 8)) != (pos, end - pos) {
+                break;
+            }
+            found = Some(Ref::new(pos, end - pos));
+            end += TRAILER_SIZE;
+        }
+        pos = end;
+    }
+    Ok(found)
+}
+
+/// Locate the committed footer: the header's pointer; if it is zero (a file written as a
+/// stream), the trailer at EOF; if there is none (an unfinished stream), the last commit
+/// point found by walking the records (SPEC §2.1, §7).
+pub fn find_footer(src: &dyn Source) -> Result<Ref> {
+    let h = unpack_header(&src.read_at(0, HEADER_SIZE)?)?;
+    let mut loc = Ref::new(h.footer_offset, h.footer_length);
+    if loc.offset == 0 {
+        loc = match footer_from_trailer(src)? {
+            Some(r) => r,
+            None => last_commit(src)?.ok_or_else(|| format_err("file has no committed footer"))?,
+        };
+    }
+    if loc.offset.checked_add(loc.length).is_none_or(|end| end > src.size()) {
+        bail!("footer pointer lies past the end of the file");
+    }
+    Ok(loc)
+}
+
+/// The committed manifest (SPEC §2.4) and the footer's location.
+pub fn read_manifest(src: &dyn Source) -> Result<(Value, Ref)> {
+    let r = find_footer(src)?;
+    let b = src.read_at(r.offset, r.length)?;
+    let (rtype, payload) = unpack_record(&b, true)?;
+    if &rtype != b"FOOT" {
+        bail!("footer pointer does not point at a FOOT record");
+    }
+    let man: Value = serde_json::from_slice(&zstd_decompress(payload)?)?;
+    if !man.is_object() {
+        bail!("manifest is not a JSON object");
+    }
+    Ok((man, r))
+}
+
+// --- journal (SPEC §4.3) --------------------------------------------------------------------
+
+pub const JOURNAL_MAGIC: &[u8; 8] = b"WEFTJRNL";
+pub const JOURNAL_HEADER_SIZE: u64 = 48;
+const BLOCK: u64 = 4096;
+
+pub fn journal_path(path: impl AsRef<Path>) -> PathBuf {
+    let mut s = path.as_ref().as_os_str().to_owned();
+    s.push(".weft-journal");
+    PathBuf::from(s)
+}
+
+/// Where the tail bytes start in a journal: the first offset past the header with the
+/// same remainder modulo 4096 as `cut`.
+pub fn journal_data_offset(cut: u64) -> u64 {
+    JOURNAL_HEADER_SIZE + (cut.wrapping_sub(JOURNAL_HEADER_SIZE)) % BLOCK
+}
+
+/// Finish an interrupted in-place compaction. A journal is only trusted once complete (its
+/// CRC checks); an incomplete journal means the target file was never touched, and is
+/// deleted. Returns whether the journal was applied.
+pub fn replay_journal(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    let jp = journal_path(path);
+    let mut j = match fs::File::open(&jp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let jsize = j.metadata()?.len();
+    let mut h = vec![0u8; JOURNAL_HEADER_SIZE as usize];
+    let mut ok = jsize >= JOURNAL_HEADER_SIZE && j.read_exact(&mut h).is_ok();
+    let mut info = None;
+    if ok {
+        let (cut, n, crc) = (u64_at(&h, 8), u64_at(&h, 16), u32_at(&h, 24));
+        let (fo, fl, fc) = (u64_at(&h, 28), u64_at(&h, 36), u32_at(&h, 44));
+        let d = journal_data_offset(cut);
+        ok = &h[..8] == JOURNAL_MAGIC && d.checked_add(n) == Some(jsize);
+        if ok {
+            j.seek(SeekFrom::Start(d))?;
+            let mut hasher = crc32fast::Hasher::new();
+            let mut buf = vec![0u8; 1 << 22];
+            loop {
+                let k = j.read(&mut buf)?;
+                if k == 0 {
+                    break;
+                }
+                hasher.update(&buf[..k]);
+            }
+            ok = hasher.finalize() == crc;
+        }
+        info = Some((cut, n, d, fo, fl, fc));
+    }
+    if ok {
+        let (cut, n, d, fo, fl, fc) = info.unwrap();
+        let mut f = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        f.set_len(cut)?;
+        f.seek(SeekFrom::Start(cut))?;
+        j.seek(SeekFrom::Start(d))?;
+        let copied = std::io::copy(&mut (&mut j).take(n), &mut f)?;
+        if copied != n {
+            bail!("journal shorter than its header says");
+        }
+        f.sync_all()?;
+        f.seek(SeekFrom::Start(16))?;
+        let mut p = Vec::with_capacity(20);
+        p.extend_from_slice(&fo.to_le_bytes());
+        p.extend_from_slice(&fl.to_le_bytes());
+        p.extend_from_slice(&fc.to_le_bytes());
+        f.write_all(&p)?;
+        f.sync_all()?;
+    }
+    drop(j);
+    fs::remove_file(&jp)?;
+    Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_round_trip() {
+        let r = pack_record(b"BLOB", b"hello");
+        let (t, p) = unpack_record(&r, true).unwrap();
+        assert_eq!((&t, p), (b"BLOB", &b"hello"[..]));
+        let mut bad = r.clone();
+        bad[17] ^= 1;
+        assert!(unpack_record(&bad, true).is_err());
+        assert!(unpack_record(&r[..10], true).is_err());
+    }
+
+    #[test]
+    fn chunk_keys() {
+        let p = chunk_payload(3, 1, &[0, 2, 5], 1, b"xyz");
+        let (k, pi, d) = parse_chunk_payload(&p).unwrap();
+        assert_eq!((k.array_id, k.level, k.coords, pi, d), (3, 1, vec![0, 2, 5], 1, &b"xyz"[..]));
+    }
+}

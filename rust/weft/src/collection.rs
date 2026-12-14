@@ -1,0 +1,365 @@
+//! Collections (SPEC §8): several weft files on one grid read as one dataset, from a list
+//! of members or a collection index file (a weft file whose manifest has `collection`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use crate::array::Axis;
+use crate::container::{FileSource, read_manifest, read_record};
+use crate::data::{DType, Data, NdArray, Scalar};
+use crate::error::{Error, Result, format_err, value_err};
+use crate::file::{File, GridSource, Grids, open_grid};
+use crate::grid::Grid;
+use crate::table::{self, ColType, Column, Table, Values};
+
+pub const INDEX_KEY: &str = "collection";
+
+fn coll_err(msg: impl std::fmt::Display) -> Error {
+    Error::Collection(msg.to_string())
+}
+
+struct Member {
+    path: PathBuf,
+    /// (offset, length, crc) of the footer when the index was written.
+    footer: Option<(u64, u64, u32)>,
+    /// Entry count per array when the index was written.
+    entries: BTreeMap<String, usize>,
+    file: Mutex<Option<Arc<File>>>,
+}
+
+/// One array across the members.
+pub struct CollectionArray {
+    pub name: String,
+    pub axes: Vec<Axis>,
+    pub catalog: Table,
+    pub dtype: DType,
+    pub fill_value: Scalar,
+    /// Overview levels every member has.
+    pub levels: usize,
+    /// Member index of each entry, and the entry index within that member.
+    pub member: Vec<usize>,
+    pub local: Vec<usize>,
+    signature: Value,
+}
+
+pub struct Collection {
+    pub grid: Arc<Grid>,
+    pub arrays: Vec<CollectionArray>,
+    members: Vec<Member>,
+    from_index: bool,
+    sources: Vec<GridSource>,
+}
+
+/// Whether `short`'s values equal the first values of `long`.
+fn is_prefix(short: &Column, long: &Column) -> bool {
+    short.len() <= long.len() && short.ty == long.ty && long.values.take(&(0..short.len()).collect::<Vec<_>>()) == short.values
+}
+
+fn signature(a: &crate::array::Array, cat: &Table) -> Value {
+    json!({
+        "dtype": a.dtype.name(),
+        "fill_value": a.fill_json.to_string(),
+        "catalog": cat.columns.iter().map(|c| json!([c.name, c.ty.name()])).collect::<Vec<_>>(),
+        "axes": a.axes.iter().map(|x| json!([x.name, x.values.ty.name(), x.sorted])).collect::<Vec<_>>(),
+    })
+}
+
+impl Collection {
+    /// Open a collection index file, or a plain weft file as a collection of one.
+    pub fn open(path: impl AsRef<Path>, sources: Vec<GridSource>) -> Result<Collection> {
+        let path = path.as_ref();
+        let src = FileSource::open(path)?;
+        let (man, _) = read_manifest(&src)?;
+        let Some(ci) = man.get(INDEX_KEY) else {
+            return Collection::from_members(&[path.to_path_buf()], sources);
+        };
+        let base = std::path::absolute(path)?.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut members = Vec::new();
+        for m in ci.get("members").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+            let rel = m.get("path").and_then(Value::as_str).ok_or_else(|| format_err("collection member has no path"))?;
+            let f = &m["footer"];
+            let footer = match (
+                f.get("offset").and_then(Value::as_u64),
+                f.get("length").and_then(Value::as_u64),
+                f.get("crc").and_then(Value::as_u64),
+            ) {
+                (Some(o), Some(l), Some(c)) => Some((o, l, c as u32)),
+                _ => return Err(format_err(format!("collection member {rel:?} has no footer"))),
+            };
+            let entries = m
+                .get("entries")
+                .and_then(Value::as_object)
+                .map(|e| e.iter().filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n as usize))).collect())
+                .unwrap_or_default();
+            members.push(Member { path: base.join(rel), footer, entries, file: Mutex::new(None) });
+        }
+        let mut arrays = Vec::new();
+        for (name, d) in ci.get("arrays").and_then(Value::as_object).into_iter().flatten() {
+            let sig = &d["signature"];
+            let dtype = DType::parse(sig.get("dtype").and_then(Value::as_str).ok_or_else(|| format_err("signature has no dtype"))?)?;
+            let fill_json: Value = match sig.get("fill_value") {
+                Some(Value::String(s)) => serde_json::from_str(s)?,
+                Some(v) => v.clone(),
+                None => Value::Null,
+            };
+            let mut cat = table::decode(&read_record(&src, crate::container::Ref::from_json(&d["catalog"])?)?)?;
+            let take = |cat: &mut Table, col: &str| -> Result<Vec<usize>> {
+                let i =
+                    cat.columns.iter().position(|c| c.name == col).ok_or_else(|| format_err(format!("collection catalog has no {col}")))?;
+                let c = cat.columns.remove(i);
+                let v = c.values.as_i64().ok_or_else(|| format_err(format!("{col} is not an integer column")))?;
+                v.into_iter().map(|x| usize::try_from(x).map_err(|_| format_err(format!("negative {col}")))).collect()
+            };
+            let member = take(&mut cat, "__member")?;
+            let local = take(&mut cat, "__entry")?;
+            if member.iter().any(|&m| m >= members.len()) {
+                return Err(format_err("collection catalog refers to a missing member"));
+            }
+            let axes = d
+                .get("axes")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .map(|a| Axis::read(a, &src))
+                .collect::<Result<Vec<_>>>()?;
+            arrays.push(CollectionArray {
+                name: name.clone(),
+                axes,
+                catalog: cat,
+                dtype,
+                fill_value: Scalar::from_json(&fill_json)?,
+                levels: d.get("levels").and_then(Value::as_u64).unwrap_or(0) as usize,
+                member,
+                local,
+                signature: sig.clone(),
+            });
+        }
+        let fp =
+            man["grid"].get("fingerprint").and_then(Value::as_str).ok_or_else(|| format_err("collection index has no grid fingerprint"))?;
+        let grid = match Grids::new(sources.clone()).resolve(fp) {
+            Ok(g) => g,
+            Err(Error::GridNotFound(msg)) => {
+                // a member that embeds the grid serves as the grid file
+                match members.first().map(|m| open_grid(&m.path, fp, false)).transpose()?.flatten() {
+                    Some(g) => g,
+                    None => return Err(Error::GridNotFound(msg)),
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Collection { grid, arrays, members, from_index: true, sources })
+    }
+
+    /// Open a collection from member files, checking the SPEC §8 rules.
+    pub fn from_members(paths: &[PathBuf], sources: Vec<GridSource>) -> Result<Collection> {
+        if paths.is_empty() {
+            return Err(value_err("a collection needs at least one member"));
+        }
+        let grids = Grids::new(sources.clone());
+        let mut grid: Option<Arc<Grid>> = None;
+        let mut arrays: Vec<CollectionArray> = Vec::new();
+        let mut parts: BTreeMap<String, Vec<(usize, Table)>> = BTreeMap::new();
+        for (mi, p) in paths.iter().enumerate() {
+            let f = File::open(p, &grids)?;
+            if matches!(*f.grid, Grid::Subset(_)) {
+                return Err(coll_err(format!("{}: a file on a cell subset cannot be a collection member", p.display())));
+            }
+            match &grid {
+                None => grid = Some(f.grid.clone()),
+                Some(g) if g.fingerprint() != f.grid.fingerprint() => {
+                    return Err(coll_err(format!("{}: grid fingerprint differs from the first member", p.display())));
+                }
+                _ => {}
+            }
+            for a in &f.arrays {
+                let mut cat = a.catalog()?;
+                if cat.columns.is_empty() {
+                    cat = Table {
+                        rows: a.n_entries,
+                        columns: vec![Column::new(
+                            "entry",
+                            ColType::Prim(DType::Int64),
+                            Values::Prim(Data::Int64((0..a.n_entries as i64).collect())),
+                        )],
+                    };
+                }
+                let sig = signature(a, &cat);
+                let ca = match arrays.iter_mut().find(|c| c.name == a.name) {
+                    Some(ca) => {
+                        if ca.signature != sig {
+                            return Err(coll_err(format!("{}: array {:?} differs ({sig} != {})", p.display(), a.name, ca.signature)));
+                        }
+                        ca
+                    }
+                    None => {
+                        arrays.push(CollectionArray {
+                            name: a.name.clone(),
+                            axes: a.axes.clone(),
+                            catalog: Table::default(),
+                            dtype: a.dtype,
+                            fill_value: a.fill_value,
+                            levels: a.levels,
+                            member: vec![],
+                            local: vec![],
+                            signature: sig,
+                        });
+                        arrays.last_mut().unwrap()
+                    }
+                };
+                ca.levels = ca.levels.min(a.levels);
+                for (j, x) in a.axes.iter().enumerate() {
+                    let cur = &ca.axes[j];
+                    let (short, long) = if x.len() > cur.len() { (cur, x) } else { (x, cur) };
+                    if !is_prefix(&short.values, &long.values) || (!x.sorted && short.len() != long.len()) {
+                        return Err(coll_err(format!(
+                            "{}: axis {:?} of {:?} is neither equal to nor a prefix of the other members'",
+                            p.display(),
+                            x.name,
+                            a.name
+                        )));
+                    }
+                    if x.len() > cur.len() {
+                        ca.axes[j] = x.clone();
+                    }
+                }
+                ca.member.extend(std::iter::repeat_n(mi, cat.rows));
+                ca.local.extend(0..cat.rows);
+                parts.entry(a.name.clone()).or_default().push((mi, cat));
+            }
+        }
+        for ca in &mut arrays {
+            let tables: Vec<Table> = parts.remove(&ca.name).unwrap_or_default().into_iter().map(|(_, t)| t).collect();
+            ca.catalog = Table::concat(&tables)?;
+        }
+        let members =
+            paths.iter().map(|p| Member { path: p.clone(), footer: None, entries: BTreeMap::new(), file: Mutex::new(None) }).collect();
+        Ok(Collection { grid: grid.unwrap(), arrays, members, from_index: false, sources })
+    }
+
+    pub fn array(&self, name: &str) -> Option<&CollectionArray> {
+        self.arrays.iter().find(|a| a.name == name)
+    }
+
+    pub fn member_paths(&self) -> Vec<&Path> {
+        self.members.iter().map(|m| m.path.as_path()).collect()
+    }
+
+    /// Open member `mi`; with an index, check it still agrees with what the index recorded.
+    fn member_file(&self, mi: usize) -> Result<Arc<File>> {
+        let m = &self.members[mi];
+        let mut slot = m.file.lock().unwrap();
+        if let Some(f) = slot.as_ref() {
+            return Ok(f.clone());
+        }
+        let mut sources = vec![GridSource::Grid(self.grid.clone())];
+        sources.extend(self.sources.iter().cloned());
+        let f = File::open(&m.path, &Grids::new(sources))?;
+        if matches!(*f.grid, Grid::Subset(_)) {
+            return Err(coll_err(format!("{}: a file on a cell subset cannot be a collection member", m.path.display())));
+        }
+        if self.from_index {
+            let h = f.header()?;
+            if Some((h.footer_offset, h.footer_length, h.footer_crc)) != m.footer {
+                // appended to or compacted since: still usable if nothing indexed changed
+                if f.grid.fingerprint() != self.grid.fingerprint() {
+                    return Err(coll_err(format!("{}: grid changed since the collection index was written", m.path.display())));
+                }
+                for (name, &n) in &m.entries {
+                    let ok = match (f.array(name), self.array(name)) {
+                        (Some(a), Some(ca)) => {
+                            a.n_entries == n && a.axes.iter().zip(&ca.axes).all(|(x, y)| is_prefix(&x.values, &y.values))
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(coll_err(format!(
+                            "{}: entries or axes changed since the collection index was written; rewrite it",
+                            m.path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        let f = Arc::new(f);
+        *slot = Some(f.clone());
+        Ok(f)
+    }
+
+    /// Read the cross product of positions `idx` (entries, named axes, spatial) of array
+    /// `name` at `level`. Positions past the end of a member's shorter axis read as fill.
+    pub fn read_positions(&self, name: &str, idx: &[Vec<usize>], level: usize) -> Result<NdArray> {
+        let ca = self.array(name).ok_or_else(|| value_err(format!("no array {name:?}")))?;
+        if level > ca.levels {
+            return Err(value_err(format!("array {name:?} has {} overview levels in every member", ca.levels)));
+        }
+        let k = ca.axes.len();
+        let shape = ca.shape(&self.grid, level);
+        if idx.len() != shape.len() {
+            return Err(value_err(format!("{} position lists for {} dimensions", idx.len(), shape.len())));
+        }
+        for (ax, pos) in idx.iter().enumerate() {
+            if let Some(&p) = pos.iter().find(|&&p| p >= shape[ax]) {
+                return Err(value_err(format!("position {p} out of range for dimension {ax} of length {}", shape[ax])));
+            }
+        }
+        let out_shape: Vec<usize> = idx.iter().map(Vec::len).collect();
+        let mut out = NdArray::full(ca.dtype, &out_shape, ca.fill_value);
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let mut by_member: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (j, &e) in idx[0].iter().enumerate() {
+            by_member.entry(ca.member[e]).or_default().push(j);
+        }
+        for (mi, rows) in by_member {
+            let f = self.member_file(mi)?;
+            let a = f.array(name).ok_or_else(|| coll_err(format!("{}: no array {name:?}", self.members[mi].path.display())))?;
+            let mut sel = vec![rows.iter().map(|&j| ca.local[idx[0][j]]).collect::<Vec<_>>()];
+            let mut dest = vec![Some(rows.clone())];
+            for (ax, pos) in idx[1..=k].iter().enumerate() {
+                let n = a.axes[ax].len();
+                let keep: Vec<usize> = (0..pos.len()).filter(|&j| pos[j] < n).collect();
+                sel.push(keep.iter().map(|&j| pos[j]).collect());
+                dest.push(Some(keep));
+            }
+            for pos in &idx[1 + k..] {
+                sel.push(pos.clone());
+                dest.push(None);
+            }
+            a.gather(&sel, level, &mut out, &dest)?;
+        }
+        Ok(out)
+    }
+
+    /// Read a whole level of array `name`.
+    pub fn read(&self, name: &str, level: usize) -> Result<NdArray> {
+        let ca = self.array(name).ok_or_else(|| value_err(format!("no array {name:?}")))?;
+        let idx: Vec<Vec<usize>> = ca.shape(&self.grid, level).iter().map(|&n| (0..n).collect()).collect();
+        self.read_positions(name, &idx, level)
+    }
+
+    /// Read entries `entries` (all axis and spatial positions) of array `name` at `level`.
+    pub fn read_entries(&self, name: &str, entries: &[usize], level: usize) -> Result<NdArray> {
+        let ca = self.array(name).ok_or_else(|| value_err(format!("no array {name:?}")))?;
+        let mut idx: Vec<Vec<usize>> = ca.shape(&self.grid, level).iter().map(|&n| (0..n).collect()).collect();
+        idx[0] = entries.to_vec();
+        self.read_positions(name, &idx, level)
+    }
+}
+
+impl CollectionArray {
+    pub fn n_entries(&self) -> usize {
+        self.member.len()
+    }
+
+    pub fn shape(&self, grid: &Grid, level: usize) -> Vec<usize> {
+        let mut s = vec![self.n_entries()];
+        s.extend(self.axes.iter().map(Axis::len));
+        s.extend(grid.spatial_shape(level));
+        s
+    }
+}

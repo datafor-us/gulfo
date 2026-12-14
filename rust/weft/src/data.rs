@@ -1,0 +1,491 @@
+//! In-memory arrays: element types, typed buffers and n-dimensional arrays.
+
+use serde_json::Value;
+
+use crate::error::{Result, bail, value_err};
+
+/// Element type of an array (SPEC §2.4 `dtype`), named as in numpy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DType {
+    Bool,
+    Int8,
+    Int16,
+    Int32,
+    Int64,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt64,
+    Float32,
+    Float64,
+}
+
+impl DType {
+    pub fn parse(s: &str) -> Result<DType> {
+        Ok(match s {
+            "bool" => DType::Bool,
+            "int8" => DType::Int8,
+            "int16" => DType::Int16,
+            "int32" => DType::Int32,
+            "int64" => DType::Int64,
+            "uint8" => DType::UInt8,
+            "uint16" => DType::UInt16,
+            "uint32" => DType::UInt32,
+            "uint64" => DType::UInt64,
+            "float32" => DType::Float32,
+            "float64" => DType::Float64,
+            _ => bail!("unsupported dtype {s:?}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DType::Bool => "bool",
+            DType::Int8 => "int8",
+            DType::Int16 => "int16",
+            DType::Int32 => "int32",
+            DType::Int64 => "int64",
+            DType::UInt8 => "uint8",
+            DType::UInt16 => "uint16",
+            DType::UInt32 => "uint32",
+            DType::UInt64 => "uint64",
+            DType::Float32 => "float32",
+            DType::Float64 => "float64",
+        }
+    }
+
+    pub fn size(self) -> usize {
+        match self {
+            DType::Bool | DType::Int8 | DType::UInt8 => 1,
+            DType::Int16 | DType::UInt16 => 2,
+            DType::Int32 | DType::UInt32 | DType::Float32 => 4,
+            DType::Int64 | DType::UInt64 | DType::Float64 => 8,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, DType::Float32 | DType::Float64)
+    }
+
+    pub fn is_int(self) -> bool {
+        !self.is_float() && self != DType::Bool
+    }
+
+    /// The unsigned integer type of the same size.
+    pub fn uint_of_size(size: usize) -> Result<DType> {
+        Ok(match size {
+            1 => DType::UInt8,
+            2 => DType::UInt16,
+            4 => DType::UInt32,
+            8 => DType::UInt64,
+            _ => bail!("no unsigned type of {size} bytes"),
+        })
+    }
+}
+
+/// A scalar of any element type: fill values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scalar {
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+}
+
+impl Scalar {
+    /// A fill value from the manifest (SPEC §2.4): a number, `"NaN"`, `"Infinity"`,
+    /// `"-Infinity"`, a boolean, or null (unwritten positions read as 0 or false).
+    pub fn from_json(v: &Value) -> Result<Scalar> {
+        Ok(match v {
+            Value::Null => Scalar::Int(0),
+            Value::Bool(b) => Scalar::Bool(*b),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Scalar::Int(i)
+                } else if let Some(u) = n.as_u64() {
+                    Scalar::UInt(u)
+                } else {
+                    Scalar::Float(n.as_f64().unwrap_or(f64::NAN))
+                }
+            }
+            Value::String(s) => match s.as_str() {
+                "NaN" => Scalar::Float(f64::NAN),
+                "Infinity" => Scalar::Float(f64::INFINITY),
+                "-Infinity" => Scalar::Float(f64::NEG_INFINITY),
+                _ => bail!("bad fill value {s:?}"),
+            },
+            _ => bail!("bad fill value {v}"),
+        })
+    }
+
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Scalar::Bool(b) => b as u8 as f64,
+            Scalar::Int(i) => i as f64,
+            Scalar::UInt(u) => u as f64,
+            Scalar::Float(f) => f,
+        }
+    }
+
+    pub fn as_i64(self) -> i64 {
+        match self {
+            Scalar::Bool(b) => b as i64,
+            Scalar::Int(i) => i,
+            Scalar::UInt(u) => u as i64,
+            Scalar::Float(f) => f as i64,
+        }
+    }
+
+    pub fn as_u64(self) -> u64 {
+        match self {
+            Scalar::Bool(b) => b as u64,
+            Scalar::Int(i) => i as u64,
+            Scalar::UInt(u) => u,
+            Scalar::Float(f) => f as u64,
+        }
+    }
+}
+
+/// A typed buffer. `Bool` holds 0 or 1 per element.
+#[derive(Clone, Debug)]
+pub enum Data {
+    Bool(Vec<u8>),
+    Int8(Vec<i8>),
+    Int16(Vec<i16>),
+    Int32(Vec<i32>),
+    Int64(Vec<i64>),
+    UInt8(Vec<u8>),
+    UInt16(Vec<u16>),
+    UInt32(Vec<u32>),
+    UInt64(Vec<u64>),
+    Float32(Vec<f32>),
+    Float64(Vec<f64>),
+}
+
+/// Run `$body` with `$v` bound to the vector inside a `Data`, whatever its type.
+macro_rules! with_data {
+    ($data:expr, $v:ident => $body:expr) => {
+        match $data {
+            $crate::data::Data::Bool($v) => $body,
+            $crate::data::Data::Int8($v) => $body,
+            $crate::data::Data::Int16($v) => $body,
+            $crate::data::Data::Int32($v) => $body,
+            $crate::data::Data::Int64($v) => $body,
+            $crate::data::Data::UInt8($v) => $body,
+            $crate::data::Data::UInt16($v) => $body,
+            $crate::data::Data::UInt32($v) => $body,
+            $crate::data::Data::UInt64($v) => $body,
+            $crate::data::Data::Float32($v) => $body,
+            $crate::data::Data::Float64($v) => $body,
+        }
+    };
+}
+pub(crate) use with_data;
+
+/// Run `$body` with `$a` and `$b` bound to the vectors of two `Data` of the same type;
+/// `$else` when the types differ.
+macro_rules! with_data2 {
+    ($x:expr, $y:expr, $a:ident, $b:ident => $body:expr, $else:expr) => {{
+        use $crate::data::Data as D;
+        match ($x, $y) {
+            (D::Bool($a), D::Bool($b)) => $body,
+            (D::Int8($a), D::Int8($b)) => $body,
+            (D::Int16($a), D::Int16($b)) => $body,
+            (D::Int32($a), D::Int32($b)) => $body,
+            (D::Int64($a), D::Int64($b)) => $body,
+            (D::UInt8($a), D::UInt8($b)) => $body,
+            (D::UInt16($a), D::UInt16($b)) => $body,
+            (D::UInt32($a), D::UInt32($b)) => $body,
+            (D::UInt64($a), D::UInt64($b)) => $body,
+            (D::Float32($a), D::Float32($b)) => $body,
+            (D::Float64($a), D::Float64($b)) => $body,
+            _ => $else,
+        }
+    }};
+}
+
+/// Numbers that can be read from and written as little-endian bytes.
+pub trait Element: Copy + Default + Send + Sync + 'static {
+    const SIZE: usize;
+    fn read_le(b: &[u8]) -> Self;
+    fn write_le(self, out: &mut Vec<u8>);
+    fn from_scalar(s: Scalar) -> Self;
+    /// The bits of the value, widened to 64 bits (exact comparison, NaN included).
+    fn bits(self) -> u64;
+}
+
+macro_rules! element {
+    ($t:ty, int) => {
+        element!(@impl $t, |s: Scalar| match s {
+            Scalar::Float(f) => f as $t,
+            Scalar::UInt(u) => u as $t,
+            s => s.as_i64() as $t,
+        }, |v: $t| v as u64);
+    };
+    ($t:ty, float) => {
+        element!(@impl $t, |s: Scalar| s.as_f64() as $t, |v: $t| v.to_bits() as u64);
+    };
+    (@impl $t:ty, $from:expr, $bits:expr) => {
+        impl Element for $t {
+            const SIZE: usize = std::mem::size_of::<$t>();
+            fn read_le(b: &[u8]) -> Self {
+                <$t>::from_le_bytes(b[..Self::SIZE].try_into().unwrap())
+            }
+            fn write_le(self, out: &mut Vec<u8>) {
+                out.extend_from_slice(&self.to_le_bytes());
+            }
+            fn from_scalar(s: Scalar) -> Self {
+                ($from)(s)
+            }
+            fn bits(self) -> u64 {
+                ($bits)(self)
+            }
+        }
+    };
+}
+element!(i8, int);
+element!(i16, int);
+element!(i32, int);
+element!(i64, int);
+element!(u8, int);
+element!(u16, int);
+element!(u32, int);
+element!(u64, int);
+element!(f32, float);
+element!(f64, float);
+
+pub(crate) fn vec_from_le<T: Element>(b: &[u8]) -> Vec<T> {
+    b.chunks_exact(T::SIZE).map(T::read_le).collect()
+}
+
+pub(crate) fn vec_to_le<T: Element>(v: &[T]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * T::SIZE);
+    for x in v {
+        x.write_le(&mut out);
+    }
+    out
+}
+
+impl Data {
+    pub fn dtype(&self) -> DType {
+        match self {
+            Data::Bool(_) => DType::Bool,
+            Data::Int8(_) => DType::Int8,
+            Data::Int16(_) => DType::Int16,
+            Data::Int32(_) => DType::Int32,
+            Data::Int64(_) => DType::Int64,
+            Data::UInt8(_) => DType::UInt8,
+            Data::UInt16(_) => DType::UInt16,
+            Data::UInt32(_) => DType::UInt32,
+            Data::UInt64(_) => DType::UInt64,
+            Data::Float32(_) => DType::Float32,
+            Data::Float64(_) => DType::Float64,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        with_data!(self, v => v.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `n` elements equal to `fill`, cast to `dtype`.
+    pub fn filled(dtype: DType, n: usize, fill: Scalar) -> Data {
+        match dtype {
+            DType::Bool => Data::Bool(vec![(fill.as_f64() != 0.0) as u8; n]),
+            DType::Int8 => Data::Int8(vec![i8::from_scalar(fill); n]),
+            DType::Int16 => Data::Int16(vec![i16::from_scalar(fill); n]),
+            DType::Int32 => Data::Int32(vec![i32::from_scalar(fill); n]),
+            DType::Int64 => Data::Int64(vec![i64::from_scalar(fill); n]),
+            DType::UInt8 => Data::UInt8(vec![u8::from_scalar(fill); n]),
+            DType::UInt16 => Data::UInt16(vec![u16::from_scalar(fill); n]),
+            DType::UInt32 => Data::UInt32(vec![u32::from_scalar(fill); n]),
+            DType::UInt64 => Data::UInt64(vec![u64::from_scalar(fill); n]),
+            DType::Float32 => Data::Float32(vec![f32::from_scalar(fill); n]),
+            DType::Float64 => Data::Float64(vec![f64::from_scalar(fill); n]),
+        }
+    }
+
+    /// Elements from little-endian bytes. Bool bytes other than 0 read as true.
+    pub fn from_le_bytes(dtype: DType, b: &[u8]) -> Result<Data> {
+        if b.len() % dtype.size() != 0 {
+            bail!("{} bytes is not a whole number of {} values", b.len(), dtype.name());
+        }
+        Ok(match dtype {
+            DType::Bool => Data::Bool(b.iter().map(|&x| (x != 0) as u8).collect()),
+            DType::Int8 => Data::Int8(b.iter().map(|&x| x as i8).collect()),
+            DType::UInt8 => Data::UInt8(b.to_vec()),
+            DType::Int16 => Data::Int16(vec_from_le(b)),
+            DType::Int32 => Data::Int32(vec_from_le(b)),
+            DType::Int64 => Data::Int64(vec_from_le(b)),
+            DType::UInt16 => Data::UInt16(vec_from_le(b)),
+            DType::UInt32 => Data::UInt32(vec_from_le(b)),
+            DType::UInt64 => Data::UInt64(vec_from_le(b)),
+            DType::Float32 => Data::Float32(vec_from_le(b)),
+            DType::Float64 => Data::Float64(vec_from_le(b)),
+        })
+    }
+
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        match self {
+            Data::Bool(v) | Data::UInt8(v) => v.clone(),
+            Data::Int8(v) => v.iter().map(|&x| x as u8).collect(),
+            Data::Int16(v) => vec_to_le(v),
+            Data::Int32(v) => vec_to_le(v),
+            Data::Int64(v) => vec_to_le(v),
+            Data::UInt16(v) => vec_to_le(v),
+            Data::UInt32(v) => vec_to_le(v),
+            Data::UInt64(v) => vec_to_le(v),
+            Data::Float32(v) => vec_to_le(v),
+            Data::Float64(v) => vec_to_le(v),
+        }
+    }
+
+    /// Whether two buffers hold the same type and bit patterns (NaN equals NaN).
+    pub fn bit_eq(&self, other: &Data) -> bool {
+        with_data2!(self, other, a, b => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| Element::bits(*x) == Element::bits(*y)), false)
+    }
+
+    /// Element `i` as f64 (for inspection and tests).
+    pub fn get_f64(&self, i: usize) -> f64 {
+        match self {
+            Data::Bool(v) | Data::UInt8(v) => v[i] as f64,
+            Data::Int8(v) => v[i] as f64,
+            Data::Int16(v) => v[i] as f64,
+            Data::Int32(v) => v[i] as f64,
+            Data::Int64(v) => v[i] as f64,
+            Data::UInt16(v) => v[i] as f64,
+            Data::UInt32(v) => v[i] as f64,
+            Data::UInt64(v) => v[i] as f64,
+            Data::Float32(v) => v[i] as f64,
+            Data::Float64(v) => v[i],
+        }
+    }
+}
+
+impl PartialEq for Data {
+    fn eq(&self, other: &Data) -> bool {
+        self.bit_eq(other)
+    }
+}
+
+/// An n-dimensional array in C order.
+#[derive(Clone, Debug)]
+pub struct NdArray {
+    pub shape: Vec<usize>,
+    pub data: Data,
+}
+
+impl NdArray {
+    pub fn full(dtype: DType, shape: &[usize], fill: Scalar) -> NdArray {
+        NdArray { shape: shape.to_vec(), data: Data::filled(dtype, shape.iter().product(), fill) }
+    }
+
+    pub fn new(shape: Vec<usize>, data: Data) -> Result<NdArray> {
+        let n: usize = shape.iter().product();
+        if data.len() != n {
+            return Err(value_err(format!("{} values for shape {:?}", data.len(), shape)));
+        }
+        Ok(NdArray { shape, data })
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.data.dtype()
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+}
+
+pub(crate) fn strides(shape: &[usize]) -> Vec<usize> {
+    let mut s = vec![1; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        s[i] = s[i + 1] * shape[i + 1];
+    }
+    s
+}
+
+/// Copy the cross product of per-axis positions: `dst[dpos[0][i], dpos[1][j], ...] =
+/// src[spos[0][i], spos[1][j], ...]`.
+pub(crate) fn scatter<T: Copy>(
+    src: &[T],
+    src_shape: &[usize],
+    spos: &[Vec<usize>],
+    dst: &mut [T],
+    dst_shape: &[usize],
+    dpos: &[Vec<usize>],
+) {
+    let nd = src_shape.len();
+    if spos.iter().any(|p| p.is_empty()) {
+        return;
+    }
+    if nd == 0 {
+        dst[0] = src[0];
+        return;
+    }
+    let ss = strides(src_shape);
+    let ds = strides(dst_shape);
+    let last = nd - 1;
+    let mut idx = vec![0usize; nd];
+    loop {
+        let mut so = 0;
+        let mut d_o = 0;
+        for a in 0..last {
+            so += spos[a][idx[a]] * ss[a];
+            d_o += dpos[a][idx[a]] * ds[a];
+        }
+        for (s, d) in spos[last].iter().zip(dpos[last].iter()) {
+            dst[d_o + d] = src[so + s];
+        }
+        // advance the odometer over the leading axes
+        let mut a = last;
+        loop {
+            if a == 0 {
+                return;
+            }
+            a -= 1;
+            idx[a] += 1;
+            if idx[a] < spos[a].len() {
+                break;
+            }
+            idx[a] = 0;
+        }
+    }
+}
+
+/// Write `src` (shape `box_shape`) into `dst` at `start`.
+pub(crate) fn paste<T: Copy>(src: &[T], box_shape: &[usize], dst: &mut [T], dst_shape: &[usize], start: &[usize]) {
+    let spos: Vec<Vec<usize>> = box_shape.iter().map(|&n| (0..n).collect()).collect();
+    let dpos: Vec<Vec<usize>> = box_shape.iter().zip(start).map(|(&n, &s)| (s..s + n).collect()).collect();
+    scatter(src, box_shape, &spos, dst, dst_shape, &dpos);
+}
+
+impl NdArray {
+    /// Copy the cross product of positions `spos` of `self` to positions `dpos` of `dst`.
+    pub(crate) fn scatter_into(&self, spos: &[Vec<usize>], dst: &mut NdArray, dpos: &[Vec<usize>]) -> Result<()> {
+        let dshape = dst.shape.clone();
+        with_data2!(&self.data, &mut dst.data, a, b => {
+            scatter(a, &self.shape, spos, b, &dshape, dpos);
+            Ok(())
+        }, Err(value_err("dtype mismatch")))
+    }
+
+    /// Write `src` into `self` at `start`.
+    pub(crate) fn paste(&mut self, src: &NdArray, start: &[usize]) -> Result<()> {
+        if src.shape.len() != self.shape.len() || src.shape.iter().zip(start).zip(&self.shape).any(|((n, s), m)| s + n > *m) {
+            bail!("box {:?} at {:?} outside shape {:?}", src.shape, start, self.shape);
+        }
+        let shape = self.shape.clone();
+        with_data2!(&src.data, &mut self.data, a, b => {
+            paste(a, &src.shape, b, &shape, start);
+            Ok(())
+        }, Err(value_err("dtype mismatch")))
+    }
+}

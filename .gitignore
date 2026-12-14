@@ -10,6 +10,9 @@ dist/
 .venv/
 .pytest_cache/
 
+# Rust
+/rust/target/
+
 # Data written by tests and benchmarks
 *.weft
 *.weftc
