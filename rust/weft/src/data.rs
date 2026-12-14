@@ -489,3 +489,167 @@ impl NdArray {
         }, Err(value_err("dtype mismatch")))
     }
 }
+
+impl Scalar {
+    /// The manifest form of a fill value: a number, or `"NaN"`, `"Infinity"`, `"-Infinity"`.
+    pub fn to_json(self) -> Value {
+        match self {
+            Scalar::Bool(b) => Value::Bool(b),
+            Scalar::Int(i) => Value::from(i),
+            Scalar::UInt(u) => Value::from(u),
+            Scalar::Float(f) if f.is_nan() => Value::String("NaN".into()),
+            Scalar::Float(f) if f.is_infinite() => Value::String(if f > 0.0 { "Infinity" } else { "-Infinity" }.into()),
+            Scalar::Float(f) => Value::from(f),
+        }
+    }
+}
+
+impl Data {
+    /// Every element as f64.
+    pub fn to_f64(&self) -> Vec<f64> {
+        match self {
+            Data::Bool(v) | Data::UInt8(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::Int8(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::Int16(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::Int32(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::Int64(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::UInt16(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::UInt32(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::UInt64(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::Float32(v) => v.iter().map(|&x| x as f64).collect(),
+            Data::Float64(v) => v.clone(),
+        }
+    }
+
+    /// f64 values cast to `dtype` (bool: nonzero; integers: truncated, saturating).
+    pub fn from_f64(dtype: DType, v: &[f64]) -> Data {
+        match dtype {
+            DType::Bool => Data::Bool(v.iter().map(|&x| (x != 0.0) as u8).collect()),
+            DType::Int8 => Data::Int8(v.iter().map(|&x| x as i8).collect()),
+            DType::Int16 => Data::Int16(v.iter().map(|&x| x as i16).collect()),
+            DType::Int32 => Data::Int32(v.iter().map(|&x| x as i32).collect()),
+            DType::Int64 => Data::Int64(v.iter().map(|&x| x as i64).collect()),
+            DType::UInt8 => Data::UInt8(v.iter().map(|&x| x as u8).collect()),
+            DType::UInt16 => Data::UInt16(v.iter().map(|&x| x as u16).collect()),
+            DType::UInt32 => Data::UInt32(v.iter().map(|&x| x as u32).collect()),
+            DType::UInt64 => Data::UInt64(v.iter().map(|&x| x as u64).collect()),
+            DType::Float32 => Data::Float32(v.iter().map(|&x| x as f32).collect()),
+            DType::Float64 => Data::Float64(v.to_vec()),
+        }
+    }
+
+    /// Per element: not NaN, and not equal to `fill` (when there is one and it isn't NaN).
+    pub fn valid(&self, fill: Option<Scalar>) -> Vec<bool> {
+        let fill = fill.filter(|f| !matches!(f, Scalar::Float(x) if x.is_nan()));
+        fn go<T: Element + PartialEq>(v: &[T], fill: Option<Scalar>, nan: impl Fn(T) -> bool) -> Vec<bool> {
+            let f = fill.map(T::from_scalar);
+            v.iter().map(|&x| !nan(x) && f.is_none_or(|f| x != f)).collect()
+        }
+        match self {
+            Data::Bool(v) => {
+                let f = fill.map(|f| (f.as_f64() != 0.0) as u8);
+                v.iter().map(|&x| f.is_none_or(|f| x != f)).collect()
+            }
+            Data::Int8(v) => go(v, fill, |_| false),
+            Data::Int16(v) => go(v, fill, |_| false),
+            Data::Int32(v) => go(v, fill, |_| false),
+            Data::Int64(v) => go(v, fill, |_| false),
+            Data::UInt8(v) => go(v, fill, |_| false),
+            Data::UInt16(v) => go(v, fill, |_| false),
+            Data::UInt32(v) => go(v, fill, |_| false),
+            Data::UInt64(v) => go(v, fill, |_| false),
+            Data::Float32(v) => go(v, fill, f32::is_nan),
+            Data::Float64(v) => go(v, fill, f64::is_nan),
+        }
+    }
+
+    /// Whether every element equals `fill` (NaN fill: every element is NaN).
+    pub fn all_fill(&self, fill: Scalar) -> bool {
+        match fill {
+            Scalar::Float(f) if f.is_nan() => match self {
+                Data::Float32(v) => v.iter().all(|x| x.is_nan()),
+                Data::Float64(v) => v.iter().all(|x| x.is_nan()),
+                _ => false,
+            },
+            _ => !self.valid(Some(fill)).iter().any(|&b| b) && !self.has_nan(),
+        }
+    }
+
+    fn has_nan(&self) -> bool {
+        match self {
+            Data::Float32(v) => v.iter().any(|x| x.is_nan()),
+            Data::Float64(v) => v.iter().any(|x| x.is_nan()),
+            _ => false,
+        }
+    }
+
+    /// Set element `i` to `fill` where `keep[i]` is false.
+    pub fn mask_with(&mut self, keep: &[bool], fill: Scalar) {
+        let f = Data::filled(self.dtype(), 1, fill);
+        with_data2!(self, &f, a, b => {
+            for (x, &k) in a.iter_mut().zip(keep) {
+                if !k {
+                    *x = b[0];
+                }
+            }
+        }, unreachable!())
+    }
+
+    /// The elements at `idx`.
+    pub fn take(&self, idx: &[usize]) -> Data {
+        if let Data::Bool(v) = self {
+            return Data::Bool(idx.iter().map(|&i| v[i]).collect());
+        }
+        with_data!(self, v => {
+            let out: Vec<_> = idx.iter().map(|&i| v[i]).collect();
+            Data::from_vec(out)
+        })
+    }
+}
+
+/// Wrap a typed vector (the inverse of `with_data!`).
+pub(crate) trait IntoData {
+    fn into_data(self) -> Data;
+}
+macro_rules! into_data {
+    ($t:ty, $v:ident) => {
+        impl IntoData for Vec<$t> {
+            fn into_data(self) -> Data {
+                Data::$v(self)
+            }
+        }
+    };
+}
+into_data!(i8, Int8);
+into_data!(i16, Int16);
+into_data!(i32, Int32);
+into_data!(i64, Int64);
+into_data!(u8, UInt8);
+into_data!(u16, UInt16);
+into_data!(u32, UInt32);
+into_data!(u64, UInt64);
+into_data!(f32, Float32);
+into_data!(f64, Float64);
+
+impl Data {
+    pub(crate) fn from_vec<V: IntoData>(v: V) -> Data {
+        v.into_data()
+    }
+}
+
+impl NdArray {
+    /// The box of `shape` at `start`.
+    pub fn extract(&self, start: &[usize], shape: &[usize]) -> Result<NdArray> {
+        if start.len() != self.shape.len()
+            || shape.len() != self.shape.len()
+            || (0..shape.len()).any(|i| start[i] + shape[i] > self.shape[i])
+        {
+            bail!("box {shape:?} at {start:?} outside shape {:?}", self.shape);
+        }
+        let spos: Vec<Vec<usize>> = start.iter().zip(shape).map(|(&s, &n)| (s..s + n).collect()).collect();
+        let dpos: Vec<Vec<usize>> = shape.iter().map(|&n| (0..n).collect()).collect();
+        let mut out = NdArray::full(self.dtype(), shape, Scalar::Int(0));
+        self.scatter_into(&spos, &mut out, &dpos)?;
+        Ok(out)
+    }
+}

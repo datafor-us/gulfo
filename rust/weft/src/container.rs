@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
@@ -187,6 +188,26 @@ pub fn chunk_payload(array_id: u16, level: u8, coords: &[u32], pipeline: u8, dat
     out.push(pipeline);
     out.extend_from_slice(data);
     out
+}
+
+/// SLCE payload: chunk key, box start and shape (chunk-local), pipeline index, data.
+pub fn slice_payload(array_id: u16, level: u8, coords: &[u32], start: &[u32], shape: &[u32], pipeline: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + 12 * coords.len() + data.len());
+    out.extend_from_slice(&array_id.to_le_bytes());
+    out.push(level);
+    out.push(coords.len() as u8);
+    for c in coords.iter().chain(start).chain(shape) {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out.push(pipeline);
+    out.extend_from_slice(data);
+    out
+}
+
+/// Manifest and record JSON: keys sorted, no whitespace. Non-finite numbers can't be held in
+/// a `Value`; callers store them as the strings "NaN", "Infinity" and "-Infinity".
+pub fn dumps(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(v).expect("JSON values serialise")
 }
 
 pub fn zstd_decompress(b: &[u8]) -> Result<Vec<u8>> {
@@ -379,7 +400,8 @@ pub fn journal_data_offset(cut: u64) -> u64 {
 /// Finish an interrupted in-place compaction. A journal is only trusted once complete (its
 /// CRC checks); an incomplete journal means the target file was never touched, and is
 /// deleted. Returns whether the journal was applied.
-pub fn replay_journal(path: impl AsRef<Path>) -> Result<bool> {
+/// `verify: false` skips the CRC pass, for the process that has just written the journal.
+pub fn replay_journal(path: impl AsRef<Path>, verify: bool) -> Result<bool> {
     let path = path.as_ref();
     let jp = journal_path(path);
     let mut j = match fs::File::open(&jp) {
@@ -396,7 +418,7 @@ pub fn replay_journal(path: impl AsRef<Path>) -> Result<bool> {
         let (fo, fl, fc) = (u64_at(&h, 28), u64_at(&h, 36), u32_at(&h, 44));
         let d = journal_data_offset(cut);
         ok = &h[..8] == JOURNAL_MAGIC && d.checked_add(n) == Some(jsize);
-        if ok {
+        if ok && verify {
             j.seek(SeekFrom::Start(d))?;
             let mut hasher = crc32fast::Hasher::new();
             let mut buf = vec![0u8; 1 << 22];
@@ -433,6 +455,201 @@ pub fn replay_journal(path: impl AsRef<Path>) -> Result<bool> {
     drop(j);
     fs::remove_file(&jp)?;
     Ok(ok)
+}
+
+// --- writing --------------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn pwrite(f: &fs::File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(f, buf, off)
+}
+
+#[cfg(windows)]
+fn pwrite(f: &fs::File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let k = std::os::windows::fs::FileExt::seek_write(f, buf, off)?;
+        buf = &buf[k..];
+        off += k as u64;
+    }
+    Ok(())
+}
+
+fn pread_exact(f: &fs::File, n: usize, off: u64) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    let mut done = 0;
+    while done < n {
+        let k = pread(f, &mut buf[done..], off + done as u64)?;
+        if k == 0 {
+            break;
+        }
+        done += k;
+    }
+    buf.truncate(done);
+    Ok(buf)
+}
+
+enum Target {
+    /// The file itself; `stream` files never rewrite their header.
+    File { stream: bool },
+    /// A journal holding the bytes that replace the file from `cut` onward (SPEC §4.3).
+    Tail { cut: u64, data: u64, crc: crc32fast::Hasher, original: fs::File },
+}
+
+struct WriterState {
+    file: fs::File,
+    pos: u64,
+    target: Target,
+    closed: bool,
+}
+
+/// Append-only record writer. A commit writes FOOT and its trailer, then the header pointer
+/// (SPEC §2, §6). Positions are absolute offsets in the target file. Records written so far
+/// can be read back (it is a `Source`).
+pub struct Writer {
+    path: PathBuf,
+    state: Mutex<WriterState>,
+}
+
+impl Writer {
+    /// A new file (any old one is replaced). With `stream`, the header is never rewritten:
+    /// each commit is found through its trailer (SPEC §7).
+    pub fn create(path: impl AsRef<Path>, stream: bool) -> Result<Writer> {
+        let path = path.as_ref().to_path_buf();
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+        pwrite(&file, &pack_header(0, 0, 0), 0)?;
+        let state = WriterState { file, pos: HEADER_SIZE, target: Target::File { stream }, closed: false };
+        Ok(Writer { path, state: Mutex::new(state) })
+    }
+
+    /// Append to an existing file: anything after the committed footer's trailer is dropped
+    /// (SPEC §6).
+    pub fn append(path: impl AsRef<Path>) -> Result<Writer> {
+        let path = path.as_ref().to_path_buf();
+        let fo = find_footer(&FileSource::open(&path)?)?;
+        let file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        let pos = fo.offset + fo.length + TRAILER_SIZE;
+        file.set_len(pos)?;
+        let state = WriterState { file, pos, target: Target::File { stream: false }, closed: false };
+        Ok(Writer { path, state: Mutex::new(state) })
+    }
+
+    /// Records that will replace `path` from offset `cut` onward, written to its journal;
+    /// `replay_journal` moves them into place.
+    pub fn tail(path: impl AsRef<Path>, cut: u64) -> Result<Writer> {
+        let path = path.as_ref().to_path_buf();
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(journal_path(&path))?;
+        let data = journal_data_offset(cut);
+        file.set_len(data)?;
+        let original = fs::File::open(&path)?;
+        let target = Target::Tail { cut, data, crc: crc32fast::Hasher::new(), original };
+        Ok(Writer { path, state: Mutex::new(WriterState { file, pos: cut, target, closed: false }) })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The offset the next record will get.
+    pub fn pos(&self) -> u64 {
+        self.state.lock().unwrap().pos
+    }
+
+    fn put(st: &mut WriterState, b: &[u8]) -> Result<()> {
+        if st.closed {
+            bail!("writer is closed");
+        }
+        let off = match &mut st.target {
+            Target::File { .. } => st.pos,
+            Target::Tail { cut, data, crc, .. } => {
+                crc.update(b);
+                *data + (st.pos - *cut)
+            }
+        };
+        pwrite(&st.file, b, off)?;
+        st.pos += b.len() as u64;
+        Ok(())
+    }
+
+    /// Write an already-packed record (copying between files).
+    pub fn write_raw(&self, rec: &[u8]) -> Result<Ref> {
+        let mut st = self.state.lock().unwrap();
+        let off = st.pos;
+        Writer::put(&mut st, rec)?;
+        Ok(Ref::new(off, rec.len() as u64))
+    }
+
+    pub fn write_record(&self, rtype: &[u8; 4], payload: &[u8]) -> Result<Ref> {
+        self.write_raw(&pack_record(rtype, payload))
+    }
+
+    /// Commit `manifest`: FOOT, trailer, then the header pointer (or, for a tail, the
+    /// journal header, after which the writer is closed).
+    pub fn commit(&self, manifest: &Value) -> Result<Ref> {
+        let payload = zstd::bulk::compress(&dumps(manifest), 9)?;
+        let rec = pack_record(b"FOOT", &payload);
+        let mut st = self.state.lock().unwrap();
+        let foot = Ref::new(st.pos, rec.len() as u64);
+        Writer::put(&mut st, &rec)?;
+        let mut t = Vec::with_capacity(24);
+        t.extend_from_slice(&foot.offset.to_le_bytes());
+        t.extend_from_slice(&foot.length.to_le_bytes());
+        t.extend_from_slice(TRAILER_MAGIC);
+        Writer::put(&mut st, &t)?;
+        st.file.sync_all()?;
+        let fcrc = crc32fast::hash(&payload);
+        let pos = st.pos;
+        match &st.target {
+            Target::File { stream: true } => {}
+            Target::File { stream: false } => {
+                let mut h = Vec::with_capacity(20);
+                h.extend_from_slice(&foot.offset.to_le_bytes());
+                h.extend_from_slice(&foot.length.to_le_bytes());
+                h.extend_from_slice(&fcrc.to_le_bytes());
+                pwrite(&st.file, &h, 16)?;
+                st.file.sync_all()?;
+            }
+            Target::Tail { cut, crc, .. } => {
+                let mut h = Vec::with_capacity(JOURNAL_HEADER_SIZE as usize);
+                h.extend_from_slice(JOURNAL_MAGIC);
+                h.extend_from_slice(&cut.to_le_bytes());
+                h.extend_from_slice(&(pos - cut).to_le_bytes());
+                h.extend_from_slice(&crc.clone().finalize().to_le_bytes());
+                h.extend_from_slice(&foot.offset.to_le_bytes());
+                h.extend_from_slice(&foot.length.to_le_bytes());
+                h.extend_from_slice(&fcrc.to_le_bytes());
+                pwrite(&st.file, &h, 0)?;
+                st.file.sync_all()?;
+                st.closed = true;
+            }
+        }
+        Ok(foot)
+    }
+}
+
+impl Source for Writer {
+    fn size(&self) -> u64 {
+        self.pos()
+    }
+
+    fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
+        let st = self.state.lock().unwrap();
+        let n = length.min(st.pos.saturating_sub(offset));
+        match &st.target {
+            Target::File { .. } => pread_exact(&st.file, n as usize, offset),
+            Target::Tail { cut, data, original, .. } => {
+                if offset >= *cut {
+                    pread_exact(&st.file, n as usize, data + (offset - cut))
+                } else {
+                    let below = n.min(cut - offset);
+                    let mut b = pread_exact(original, below as usize, offset)?;
+                    if below < n {
+                        b.extend(pread_exact(&st.file, (n - below) as usize, *data)?);
+                    }
+                    Ok(b)
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

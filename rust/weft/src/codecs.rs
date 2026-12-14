@@ -416,6 +416,384 @@ fn decimal_decode(v: &[i64], e: i32, dtype: DType, side: Option<&[u8]>) -> Resul
     })
 }
 
+// --- encoding ---------------------------------------------------------------------------------
+
+/// Canonical quiet NaN bits, the only NaN `decimal` restores (SPEC §5).
+const CANONICAL_NAN32: u32 = 0x7FC00000;
+const CANONICAL_NAN64: u64 = 0x7FF8000000000000;
+
+/// Floats as the decimal filter sees them.
+trait Flt: crate::data::Element + PartialEq {
+    fn to64(self) -> f64;
+    fn from64(v: f64) -> Self;
+    fn is_nan_(self) -> bool;
+    fn is_inf_(self) -> bool;
+    fn neg_zero(self) -> bool;
+    fn canonical_nan(self) -> bool;
+}
+
+macro_rules! flt {
+    ($t:ty, $canon:expr) => {
+        impl Flt for $t {
+            fn to64(self) -> f64 {
+                self as f64
+            }
+            fn from64(v: f64) -> Self {
+                v as $t
+            }
+            fn is_nan_(self) -> bool {
+                self.is_nan()
+            }
+            fn is_inf_(self) -> bool {
+                self.is_infinite()
+            }
+            fn neg_zero(self) -> bool {
+                self == 0.0 && self.is_sign_negative()
+            }
+            fn canonical_nan(self) -> bool {
+                self.to_bits() as u64 == $canon as u64
+            }
+        }
+    };
+}
+flt!(f32, CANONICAL_NAN32);
+flt!(f64, CANONICAL_NAN64);
+
+/// `decimal`: None when the values can't be stored exactly (the pipeline doesn't apply).
+/// Returns the integers and, with `mask`, the side data (empty when nothing is masked).
+fn decimal_values<T: Flt>(a: &[T], e: i32, mask: bool) -> Option<(Vec<i64>, Option<Vec<u8>>)> {
+    if a.iter().any(|v| v.is_inf_()) {
+        return None;
+    }
+    let special: Vec<bool> = a.iter().map(|v| v.is_nan_() || v.neg_zero()).collect();
+    let any = special.iter().any(|&b| b);
+    if any {
+        if !mask {
+            return None;
+        }
+        if a.iter().any(|v| v.is_nan_() && !v.canonical_nan()) {
+            return None;
+        }
+    }
+    let scale = pow10(e);
+    let mut ints = Vec::with_capacity(a.len());
+    for (&v, &m) in a.iter().zip(&special) {
+        let v = if m { T::from64(0.0) } else { v };
+        let r = (v.to64() * scale).round_ties_even();
+        if r.abs() >= 9007199254740992.0 {
+            return None;
+        }
+        let i = r as i64;
+        if T::from64(i as f64 / scale).bits() != v.bits() {
+            return None;
+        }
+        ints.push(i);
+    }
+    if !mask {
+        return Some((ints, None));
+    }
+    if !any {
+        return Some((ints, Some(Vec::new())));
+    }
+    for (i, v) in a.iter().enumerate() {
+        if v.neg_zero() {
+            ints[i] = 1; // under the mask: 0 stands for NaN, 1 for -0.0 (SPEC §5)
+        }
+    }
+    Some((ints, Some(zstd_compress(&pack_bits(&special), 5))))
+}
+
+fn decimal_encode(a: &Data, e: i32, mask: bool) -> Option<(Data, Option<Vec<u8>>)> {
+    let (ints, side) = match a {
+        Data::Float32(v) => decimal_values(v, e, mask)?,
+        Data::Float64(v) => decimal_values(v, e, mask)?,
+        _ => return None,
+    };
+    Some((Data::Int64(ints), side))
+}
+
+/// `v[j] = op(v[j], v[j-1])` along `axis`, using the original values (back to front).
+fn backward<T: Copy>(v: &mut [T], shape: &[usize], axis: usize, op: impl Fn(T, T) -> T) {
+    let inner: usize = shape[axis + 1..].iter().product();
+    let len = shape[axis];
+    if len < 2 || inner == 0 {
+        return;
+    }
+    for blk in v.chunks_mut(inner * len) {
+        for j in (1..len).rev() {
+            let (prev, cur) = blk[(j - 1) * inner..(j + 1) * inner].split_at_mut(inner);
+            for (c, p) in cur.iter_mut().zip(prev.iter()) {
+                *c = op(*c, *p);
+            }
+        }
+    }
+}
+
+fn delta_encode(a: &Data, shape: &[usize], axis: usize) -> Option<Data> {
+    macro_rules! go {
+        ($v:expr, $var:ident) => {{
+            let mut v = $v.clone();
+            backward(&mut v, shape, axis, |c, p| c.wrapping_sub(p));
+            Data::$var(v)
+        }};
+    }
+    Some(match a {
+        Data::Int8(v) => go!(v, Int8),
+        Data::Int16(v) => go!(v, Int16),
+        Data::Int32(v) => go!(v, Int32),
+        Data::Int64(v) => go!(v, Int64),
+        Data::UInt8(v) => go!(v, UInt8),
+        Data::UInt16(v) => go!(v, UInt16),
+        Data::UInt32(v) => go!(v, UInt32),
+        Data::UInt64(v) => go!(v, UInt64),
+        _ => return None,
+    })
+}
+
+fn xor_encode(a: &Data, shape: &[usize], axis: usize) -> Option<Data> {
+    Some(match a {
+        Data::Float32(v) => {
+            let mut u: Vec<u32> = v.iter().map(|x| x.to_bits()).collect();
+            backward(&mut u, shape, axis, |c, p| c ^ p);
+            Data::UInt32(u)
+        }
+        Data::Float64(v) => {
+            let mut u: Vec<u64> = v.iter().map(|x| x.to_bits()).collect();
+            backward(&mut u, shape, axis, |c, p| c ^ p);
+            Data::UInt64(u)
+        }
+        _ => return None,
+    })
+}
+
+fn pcodec_encode(a: &Data, level: usize) -> Result<Option<Vec<u8>>> {
+    fn go<T: pco::data_types::Number>(v: &[T], level: usize) -> Result<Option<Vec<u8>>> {
+        let cfg = pco::ChunkConfig::default().with_compression_level(level);
+        pco::standalone::simple_compress(v, &cfg).map(Some).map_err(|e| format_err(format!("pcodec: {e}")))
+    }
+    match a {
+        Data::Int16(v) => go(v, level),
+        Data::Int32(v) => go(v, level),
+        Data::Int64(v) => go(v, level),
+        Data::UInt16(v) => go(v, level),
+        Data::UInt32(v) => go(v, level),
+        Data::UInt64(v) => go(v, level),
+        Data::Float32(v) => go(v, level),
+        Data::Float64(v) => go(v, level),
+        _ => Ok(None),
+    }
+}
+
+pub fn zstd_compress(b: &[u8], level: i32) -> Vec<u8> {
+    zstd::bulk::compress(b, level).expect("zstd compression of an in-memory buffer")
+}
+
+/// Encode `a` (shape `shape`) with `p`; None when the pipeline doesn't apply to the values
+/// (decimal values that don't round-trip, pcodec on bytes, a filter on the wrong type).
+pub fn encode(a: &Data, shape: &[usize], p: &Pipeline) -> Result<Option<Vec<u8>>> {
+    let mut cur: Option<Data> = None;
+    let mut sides = Vec::new();
+    for s in &p.filters {
+        let x = cur.as_ref().unwrap_or(a);
+        let next = match *s {
+            Step::Decimal { exponent, mask } => match decimal_encode(x, exponent, mask) {
+                Some((d, side)) => {
+                    if let Some(side) = side {
+                        sides.extend_from_slice(&(side.len() as u32).to_le_bytes());
+                        sides.extend_from_slice(&side);
+                    }
+                    Some(d)
+                }
+                None => None,
+            },
+            Step::Delta { axis } => {
+                check_axis(axis, shape)?;
+                delta_encode(x, shape, axis)
+            }
+            Step::Xor { axis } => {
+                check_axis(axis, shape)?;
+                xor_encode(x, shape, axis)
+            }
+            _ => unreachable!(),
+        };
+        match next {
+            Some(d) => cur = Some(d),
+            None => return Ok(None),
+        }
+    }
+    let x = cur.as_ref().unwrap_or(a);
+    let mut b = match p.serializer {
+        Step::Bytes => x.to_le_bytes(),
+        Step::Pcodec { level } => match pcodec_encode(x, level)? {
+            Some(b) => b,
+            None => return Ok(None),
+        },
+        _ => unreachable!(),
+    };
+    for s in &p.compressors {
+        b = match *s {
+            Step::Shuffle { element_size } => shuffle(&b, element_size),
+            Step::Zstd { level } => zstd_compress(&b, level),
+            _ => unreachable!(),
+        };
+    }
+    sides.extend_from_slice(&b);
+    Ok(Some(sides))
+}
+
+/// How `encode_best` picks a pipeline per chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Estimate every pipeline with fast zstd, then fully encode those within 10% of the best.
+    Ranked,
+    /// Encode with every pipeline; keep the smallest.
+    Smallest,
+    /// The first pipeline that applies.
+    First,
+}
+
+impl Selection {
+    pub fn parse(s: &str) -> Result<Selection> {
+        Ok(match s {
+            "ranked" => Selection::Ranked,
+            "smallest" => Selection::Smallest,
+            "first" => Selection::First,
+            _ => bail!("unknown codec_selection {s:?}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Selection::Ranked => "ranked",
+            Selection::Smallest => "smallest",
+            Selection::First => "first",
+        }
+    }
+}
+
+const RANK_MARGIN: f64 = 0.10;
+const RANK_ZSTD_LEVEL: i32 = 1;
+
+/// Encode with one of `pipelines`: (pipeline index, bytes).
+pub fn encode_best(a: &Data, shape: &[usize], pipelines: &[Pipeline], mode: Selection) -> Result<(usize, Vec<u8>)> {
+    if pipelines.is_empty() {
+        bail!("no pipelines");
+    }
+    if mode == Selection::Ranked {
+        let mut est = Vec::new();
+        for (i, p) in pipelines[..pipelines.len() - 1].iter().enumerate() {
+            let mut q = p.clone();
+            for s in &mut q.compressors {
+                if let Step::Zstd { level } = s {
+                    *level = (*level).min(RANK_ZSTD_LEVEL);
+                }
+            }
+            if let Some(b) = encode(a, shape, &q)? {
+                est.push((i, q == *p, b));
+            }
+        }
+        if est.is_empty() {
+            let i = pipelines.len() - 1;
+            return match encode(a, shape, &pipelines[i])? {
+                Some(b) => Ok((i, b)),
+                None => bail!("no pipeline could encode the chunk (last pipeline must be unconditional)"),
+            };
+        }
+        let low = est.iter().map(|e| e.2.len()).min().unwrap() as f64;
+        let mut best: Option<(usize, Vec<u8>)> = None;
+        for (i, exact, b) in est {
+            if b.len() as f64 <= low * (1.0 + RANK_MARGIN) {
+                let b = if exact { b } else { encode(a, shape, &pipelines[i])?.expect("applied in the estimate") };
+                if best.as_ref().is_none_or(|x| b.len() < x.1.len()) {
+                    best = Some((i, b));
+                }
+            }
+        }
+        return Ok(best.unwrap());
+    }
+    let mut best: Option<(usize, Vec<u8>)> = None;
+    for (i, p) in pipelines.iter().enumerate() {
+        let Some(b) = encode(a, shape, p)? else { continue };
+        if best.as_ref().is_none_or(|x| b.len() < x.1.len()) {
+            best = Some((i, b));
+        }
+        if mode == Selection::First {
+            break;
+        }
+    }
+    best.ok_or_else(|| format_err("no pipeline could encode the chunk (last pipeline must be unconditional)"))
+}
+
+/// Smallest e in 0..=6 such that every finite value except -0.0 round-trips through
+/// `round(v · 10^e)`; None for non-floats or when there is none.
+pub fn detect_decimal_exponent(sample: &Data) -> Option<i32> {
+    fn go<T: Flt>(s: &[T]) -> Option<i32> {
+        let v: Vec<T> = s.iter().copied().filter(|x| !x.is_nan_() && !x.is_inf_() && !x.neg_zero()).collect();
+        if v.is_empty() {
+            return None;
+        }
+        (0..=6).find(|&e| decimal_values(&v, e, false).is_some())
+    }
+    match sample {
+        Data::Float32(v) => go(v),
+        Data::Float64(v) => go(v),
+        _ => None,
+    }
+}
+
+/// Candidate pipelines for an array (SPEC §5); `axis` is the dimension to try delta/xor
+/// along (a sorted axis such as time). The last is the unconditional fallback.
+pub fn default_pipelines(dtype: DType, axis: Option<usize>, sample: Option<&Data>) -> Vec<Pipeline> {
+    let ts = dtype.size();
+    let p = |steps: Vec<Step>| {
+        let i = steps.iter().position(Step::is_serializer).unwrap();
+        Pipeline { filters: steps[..i].to_vec(), serializer: steps[i].clone(), compressors: steps[i + 1..].to_vec() }
+    };
+    let mut out = Vec::new();
+    if dtype.is_float() {
+        if let Some(e) = sample.and_then(detect_decimal_exponent) {
+            let mut s = vec![Step::Decimal { exponent: e, mask: true }];
+            if let Some(a) = axis {
+                s.push(Step::Delta { axis: a });
+            }
+            s.push(Step::Pcodec { level: 8 });
+            out.push(p(s));
+        }
+        if let Some(a) = axis {
+            out.push(p(vec![Step::Xor { axis: a }, Step::Bytes, Step::Shuffle { element_size: ts }, Step::Zstd { level: 5 }]));
+        }
+        out.push(p(vec![Step::Pcodec { level: 8 }]));
+    } else if dtype.is_int() {
+        let shuf: Vec<Step> = if ts >= 2 { vec![Step::Shuffle { element_size: ts }] } else { vec![] };
+        if let Some(a) = axis {
+            if ts >= 2 {
+                out.push(p(vec![Step::Delta { axis: a }, Step::Pcodec { level: 8 }]));
+            }
+            out.push(p([vec![Step::Delta { axis: a }, Step::Bytes], shuf.clone(), vec![Step::Zstd { level: 5 }]].concat()));
+        }
+        if !shuf.is_empty() {
+            out.push(p([vec![Step::Bytes], shuf, vec![Step::Zstd { level: 5 }]].concat()));
+        }
+    }
+    out.push(p(vec![Step::Bytes, Step::Zstd { level: 5 }]));
+    out
+}
+
+/// Check a pipeline built by hand.
+pub fn validate(p: &Pipeline) -> Result<()> {
+    if !p.filters.iter().all(Step::is_filter) || !p.serializer.is_serializer() {
+        bail!("misplaced step in pipeline {}", p.to_json());
+    }
+    for s in &p.compressors {
+        match s {
+            Step::Shuffle { element_size: 2 | 4 | 8 } | Step::Zstd { .. } => {}
+            Step::Shuffle { .. } => bail!("shuffle needs element_size 2, 4 or 8"),
+            _ => bail!("misplaced step in pipeline {}", p.to_json()),
+        }
+    }
+    Ok(())
+}
+
 /// A JSON object for a step name, for building pipelines by hand.
 pub fn step_json(name: &str, params: &[(&str, Value)]) -> Value {
     let mut m = Map::new();

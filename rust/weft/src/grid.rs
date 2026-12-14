@@ -93,6 +93,59 @@ pub struct RegularGrid {
 }
 
 impl RegularGrid {
+    /// A new grid. `mask` (row-major, `shape`) marks the valid cells; one with every cell
+    /// valid is dropped. Without `levels`, overviews are added until the largest side is at
+    /// most 256 cells.
+    pub fn new(
+        crs: &str,
+        transform: [f64; 6],
+        shape: (usize, usize),
+        mask: Option<Vec<bool>>,
+        levels: Option<usize>,
+    ) -> Result<RegularGrid> {
+        let mask = match mask {
+            Some(m) if m.len() != shape.0 * shape.1 => return Err(value_err("mask shape does not match grid shape")),
+            Some(m) if m.iter().all(|&b| b) => None,
+            m => m.map(Arc::new),
+        };
+        let mut g = RegularGrid {
+            crs: crs.to_string(),
+            transform,
+            shape,
+            levels: 0,
+            fingerprint: None,
+            def: Value::Null,
+            masks: Mutex::new(BTreeMap::from([(0, mask)])),
+        };
+        g.levels = levels.unwrap_or_else(|| {
+            let mut lv = 0;
+            while {
+                let (h, w) = g.spatial_shape(lv);
+                h.max(w) > 256
+            } {
+                lv += 1;
+            }
+            lv
+        });
+        Ok(g)
+    }
+
+    /// Write the grid's BLOBs and return its definition, with its fingerprint.
+    pub fn write(&mut self, w: &crate::container::Writer) -> Result<Value> {
+        let mut d = json!({"type": "regular", "crs": self.crs, "transform": self.transform.to_vec(),
+                           "shape": [self.shape.0, self.shape.1], "levels": self.levels, "mask": null});
+        let mut payload = Vec::new();
+        if let Some(m) = self.mask(0) {
+            payload = crate::codecs::zstd_compress(&crate::codecs::pack_bits(&m), 9);
+            d["mask"] = w.write_record(b"BLOB", &payload)?.to_json();
+        }
+        let fp = compute_fingerprint(&d, &|_| Ok(payload.clone()))?;
+        d["fingerprint"] = Value::String(fp.clone());
+        self.fingerprint = Some(fp);
+        self.def = d.clone();
+        Ok(d)
+    }
+
     fn read(d: &Value, src: &dyn Source) -> Result<RegularGrid> {
         let crs = d.get("crs").and_then(Value::as_str).unwrap_or_default().to_string();
         let t = d.get("transform").and_then(Value::as_array).ok_or_else(|| format_err("regular grid has no transform"))?;
@@ -193,6 +246,11 @@ impl IrregularGrid {
         })
     }
 
+    /// The source the grid's BLOBs are read from.
+    pub(crate) fn source(&self) -> &Arc<dyn Source> {
+        &self.src
+    }
+
     pub fn levels(&self) -> usize {
         self.counts.len() - 1
     }
@@ -211,6 +269,14 @@ impl IrregularGrid {
             bail!("level {level} cells table has {} rows, count is {}", t.rows, self.counts[level]);
         }
         Ok(t)
+    }
+
+    /// Cell areas (the aggregation weights of overviews).
+    pub fn area(&self, level: usize) -> Result<Vec<f64>> {
+        self.cells(level)?
+            .column("area")
+            .and_then(|c| c.values.as_f64())
+            .ok_or_else(|| format_err("cells table has no numeric area column"))
     }
 
     /// Cell ids (level 0) or cell indexes (overview levels).

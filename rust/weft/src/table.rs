@@ -114,7 +114,7 @@ impl Values {
         }
     }
 
-    fn append(&mut self, other: Values) -> Result<()> {
+    pub(crate) fn append(&mut self, other: Values) -> Result<()> {
         match (self, other) {
             (Values::Prim(a), Values::Prim(b)) => append_data(a, b)?,
             (Values::Bytes { lens, data }, Values::Bytes { lens: l2, data: d2 }) => {
@@ -329,14 +329,10 @@ impl Table {
     /// Hex SHA-256 of the table's content, independent of pipelines and row groups (SPEC §2.5).
     pub fn digest(&self) -> Result<String> {
         let mut cols = Vec::new();
-        let mut parts: Vec<Vec<u8>> = Vec::new();
+        let mut parts: Vec<Data> = Vec::new();
         for c in &self.columns {
             let nulls = c.ty != ColType::Null && c.null_count() > 0;
-            let valid = if nulls { c.validity.clone() } else { None };
-            if let Some(v) = &valid {
-                parts.push(pack_bits(v));
-            }
-            raw_parts(&c.values, &c.ty, valid.as_deref(), &mut parts);
+            column_parts(c, nulls, &mut parts);
             let mut o = json!({"name": c.name, "type": c.ty.name()});
             if nulls {
                 o["nulls"] = Value::Bool(true);
@@ -346,8 +342,9 @@ impl Table {
         let mut h = Sha256::new();
         h.update(jcs::canonical(&json!({"rows": self.rows, "columns": cols}))?.as_bytes());
         for p in parts {
-            h.update((p.len() as u64).to_le_bytes());
-            h.update(&p);
+            let b = p.to_le_bytes();
+            h.update((b.len() as u64).to_le_bytes());
+            h.update(&b);
         }
         Ok(hex(&h.finalize()))
     }
@@ -357,20 +354,37 @@ pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Raw little-endian parts as the encoder would write them: null rows as empty or zero.
-fn raw_parts(v: &Values, ty: &ColType, valid: Option<&[bool]>, out: &mut Vec<Vec<u8>>) {
+/// A column's parts as the encoder writes them (SPEC §2.5): validity bits when it has
+/// nulls, then lengths and values, with null rows as empty or zero.
+fn column_parts(c: &Column, nulls: bool, out: &mut Vec<Data>) {
+    let all;
+    let valid = match (&c.validity, nulls) {
+        (_, false) => None,
+        (Some(v), true) => Some(v.as_slice()),
+        (None, true) => {
+            all = vec![true; c.len()];
+            Some(all.as_slice())
+        }
+    };
+    if let Some(v) = valid {
+        out.push(Data::UInt8(pack_bits(v)));
+    }
+    value_parts(&c.values, &c.ty, valid, out);
+}
+
+fn value_parts(v: &Values, ty: &ColType, valid: Option<&[bool]>, out: &mut Vec<Data>) {
     let ok = |i: usize| valid.is_none_or(|m| m[i]);
     match (v, ty) {
         (Values::Null(_), _) => {}
         (Values::List { lens, child }, ColType::List(ct)) => {
-            let lens: Vec<i32> = lens.iter().enumerate().map(|(i, &l)| if ok(i) { l } else { 0 }).collect();
-            out.push(crate::data::vec_to_le(&lens));
+            let nl: Vec<i32> = lens.iter().enumerate().map(|(i, &l)| if ok(i) { l } else { 0 }).collect();
+            out.push(Data::Int32(nl));
             if valid.is_some() {
-                let o = Values::offsets(&lens_of(v));
+                let o = Values::offsets(lens);
                 let idx: Vec<usize> = (0..lens.len()).filter(|&i| ok(i)).flat_map(|i| o[i]..o[i + 1]).collect();
-                raw_parts(&child.take(&idx), ct, None, out);
+                value_parts(&child.take(&idx), ct, None, out);
             } else {
-                raw_parts(child, ct, None, out);
+                value_parts(child, ct, None, out);
             }
         }
         (Values::Bytes { lens, data }, _) => {
@@ -382,30 +396,107 @@ fn raw_parts(v: &Values, ty: &ColType, valid: Option<&[bool]>, out: &mut Vec<Vec
                     nd.extend_from_slice(&data[o[i]..o[i + 1]]);
                 }
             }
-            out.push(crate::data::vec_to_le(&nl));
-            out.push(nd);
+            out.push(Data::Int32(nl));
+            out.push(Data::UInt8(nd));
         }
         (Values::Prim(d), _) => {
-            let mut b = d.to_le_bytes();
+            let mut d = match d {
+                Data::Bool(b) => Data::UInt8(b.clone()),
+                d => d.clone(),
+            };
             if let Some(m) = valid {
-                let s = d.dtype().size();
-                for (i, &k) in m.iter().enumerate() {
-                    if !k {
-                        b[i * s..(i + 1) * s].fill(0);
+                with_data!(&mut d, v => {
+                    for (i, &k) in m.iter().enumerate() {
+                        if !k {
+                            v[i] = Default::default();
+                        }
                     }
-                }
+                });
             }
-            out.push(b);
+            out.push(d);
         }
         _ => {}
     }
 }
 
-fn lens_of(v: &Values) -> Vec<i32> {
-    match v {
-        Values::List { lens, .. } | Values::Bytes { lens, .. } => lens.clone(),
-        _ => vec![],
+const ZLEVEL: i32 = 9;
+
+fn part_candidates(a: &Data) -> Vec<Pipeline> {
+    use codecs::Step::*;
+    let p = |f: Vec<codecs::Step>, s: codecs::Step, c: Vec<codecs::Step>| Pipeline { filters: f, serializer: s, compressors: c };
+    let size = a.dtype().size();
+    if size == 1 {
+        return vec![p(vec![], Bytes, vec![Zstd { level: ZLEVEL }])];
     }
+    let mut out = Vec::new();
+    if a.dtype().is_int() {
+        out.push(p(vec![Delta { axis: 0 }], Pcodec { level: 8 }, vec![]));
+        out.push(p(vec![], Pcodec { level: 8 }, vec![]));
+    } else {
+        if let Some(e) = codecs::detect_decimal_exponent(a) {
+            out.push(p(vec![Decimal { exponent: e, mask: true }], Pcodec { level: 8 }, vec![]));
+        }
+        out.push(p(vec![], Pcodec { level: 8 }, vec![]));
+    }
+    out.push(p(vec![], Bytes, vec![Shuffle { element_size: size }, Zstd { level: ZLEVEL }]));
+    out.push(p(vec![], Bytes, vec![Zstd { level: ZLEVEL }]));
+    out
+}
+
+/// Encode a table BLOB payload (SPEC §2.5). With `group_rows` (and more rows than that),
+/// each column's parts repeat per group of that many rows.
+pub fn encode(t: &Table, group_rows: Option<usize>) -> Result<Vec<u8>> {
+    if group_rows == Some(0) {
+        bail!("group_rows must be positive");
+    }
+    let n = t.rows;
+    let grouped = group_rows.filter(|&g| n > g);
+    let mut cols = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    for c in &t.columns {
+        if c.len() != n {
+            bail!("column {:?} has {} rows, table has {n}", c.name, c.len());
+        }
+        let pieces: Vec<Column> = match grouped {
+            Some(g) => (0..n).step_by(g).map(|s| c.take(&(s..(s + g).min(n)).collect::<Vec<_>>())).collect(),
+            None => vec![c.clone()],
+        };
+        let nulls = c.ty != ColType::Null && c.null_count() > 0;
+        let mut parts = Vec::new();
+        for piece in &pieces {
+            // every group has a validity part when the column has nulls anywhere
+            let mut raw = Vec::new();
+            column_parts(piece, nulls, &mut raw);
+            for a in raw {
+                if a.is_empty() {
+                    parts.push(json!([0, [{"name": "bytes"}]]));
+                    continue;
+                }
+                let cands = part_candidates(&a);
+                let (i, b) = codecs::encode_best(&a, &[a.len()], &cands, codecs::Selection::Smallest)?;
+                parts.push(json!([b.len(), cands[i].to_json()]));
+                data.extend_from_slice(&b);
+            }
+        }
+        let mut o = json!({"name": c.name, "type": c.ty.name(), "parts": parts});
+        if nulls {
+            o["nulls"] = Value::Bool(true);
+        }
+        if let (ColType::Timestamp(_), Some(tz)) = (&c.ty, &c.tz) {
+            o["tz"] = Value::String(tz.clone());
+        }
+        cols.push(o);
+    }
+    let mut h = json!({"rows": n, "columns": cols});
+    if let Some(g) = grouped {
+        h["group_rows"] = json!(g);
+    }
+    let header = codecs::zstd_compress(&crate::container::dumps(&h), ZLEVEL);
+    let mut out = Vec::with_capacity(4 + header.len() + data.len());
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&data);
+    Ok(out)
 }
 
 struct Parts<'a> {

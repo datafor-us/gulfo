@@ -3,19 +3,23 @@
 pub mod array;
 pub mod codecs;
 pub mod collection;
+pub mod compact;
 pub mod container;
+pub mod coverage;
 pub mod data;
 pub mod error;
 pub mod file;
 pub mod grid;
 pub mod jcs;
 pub mod library;
+pub mod overview;
 pub mod table;
 pub mod topology;
 
-pub use array::Array;
+pub use array::{Array, ArraySpec, Decimals};
 pub use collection::Collection;
+pub use compact::{CompactStats, Merge, compact};
 pub use error::{Error, Result};
-pub use file::{File, GridSource, Grids};
-pub use grid::Grid;
+pub use file::{File, GridSource, Grids, NewGrid, Space};
+pub use grid::{Grid, RegularGrid};
 pub use library::Library;
