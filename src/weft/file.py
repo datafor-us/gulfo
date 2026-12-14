@@ -1149,6 +1149,7 @@ class File:
         self.workers = DEFAULT_WORKERS  # threads that encode chunks and slices (1: none)
         self.max_memory = None  # bytes of working memory to aim for (None: no limit)
         self._manifest = self._footer = None
+        self.crosswalk_def = None  # crosswalk files (SPEC §3.8)
 
     def __getitem__(self, name) -> Array:
         return self.arrays[name]
@@ -1251,6 +1252,8 @@ class File:
             "arrays": {n: a._commit_meta(w) for n, a in self.arrays.items()},
             "attrs": self.attrs,
         }
+        if self.crosswalk_def is not None:
+            manifest["crosswalk"] = self.crosswalk_def
         self._footer = w.commit(manifest)
         self._manifest = manifest
 
@@ -1264,7 +1267,7 @@ class File:
             size = self._reader.size
             info = C.read_manifest(self._reader)
             man, foot = info["manifest"], info["footer"]
-        live = C.HEADER_SIZE + foot["length"] + C.TRAILER.size + _sum_refs(man.get("grid"))
+        live = C.HEADER_SIZE + foot["length"] + C.TRAILER.size + _sum_refs(man.get("grid")) + _sum_refs(man.get("crosswalk"))
         for name, a in self.arrays.items():
             m = man["arrays"][name]
             live += _sum_refs(m)
@@ -1573,6 +1576,7 @@ def open_file(path, mode="r", *, grids=None, compact_threshold=None, merge_full=
     man = info["manifest"]
     f.grid_def = man["grid"]
     f.attrs = man.get("attrs", {})
+    f.crosswalk_def = man.get("crosswalk")
     try:
         f.grid, f._grid_reader = _resolve_grid(man["grid"], f._reader, grids)
     except Exception:
@@ -1660,6 +1664,7 @@ def _plan(s: File, merge) -> dict:
     end = foot["offset"] + foot["length"] + C.TRAILER.size
     blobs = set()
     blobs |= {r["offset"] for r in _iter_refs(man["grid"])}
+    blobs |= {r["offset"] for r in _iter_refs(man.get("crosswalk"))}
     chunks, slices, pages, merge_keys = set(), set(), set(), {}
     for name, a in s.arrays.items():
         m = man["arrays"][name]
@@ -1836,6 +1841,8 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
                     for e, (c, r, kc, ks) in sorted(pages[name, lv].items())}
             m["index"].append(a._level(lv).commit(w, rows))
         arrays[name] = m
+    if "crosswalk" in man:
+        man = {**man, "crosswalk": _map_refs(man["crosswalk"], remap)}
     w.commit({**man, "grid": _map_refs(man["grid"], remap),
               "arrays": arrays})
 

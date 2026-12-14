@@ -88,6 +88,22 @@ A child is **valid** if it is not the fill value, not NaN, and (for regular grid
 
 Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. A result of -0 is stored as +0, so `decimal` (§5) needn't mask it. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data; the reference writer uses the `decimal` exponent (§5) it detects in the first data written. Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 6.9 MB, because `decimal` then applies to them as it does to level 0. Lossless codecs can't recover this, since the low bits of an exact mean are effectively random: re-encoding each exact overview chunk with the smallest of the default pipelines and three extra ones (`xor` then `pcodec`; `pcodec` at level 12; `xor`, byte `shuffle` and `zstd` at level 19) gave 28.0 MB (`benchmarks/daily_figures.py`). So the format rounds rather than adding overview-specific pipelines.
 
+### 1.7 Crosswalks
+
+A **crosswalk** relates the cells of two grids, a **source** and a **target**, so that values on one can be **projected** onto the other (§3.9). Examples are summarizing a polygon dataset by another set of zones (counties, basins), summarizing a raster by polygons, and resampling a raster to a coarser one. A crosswalk is a set of **pairs**: a source cell, a target cell, and the area of their overlap, which is positive. There are three kinds:
+
+| Kind | Source → target | Pairs | Stored |
+|---|---|---|---|
+| `overlay` | irregular → irregular | cells whose polygons overlap, with the area of the intersection | as a table in a crosswalk file (§3.8) |
+| `zones` | regular → irregular | each pixel and the cell that holds its centre, with the pixel's area | as a raster of target cell indexes in a crosswalk file (§3.8) |
+| `resample` | regular → regular, same CRS | pixels whose rectangles overlap, with the area of the overlap | not stored: it follows from the two grid definitions (§3.8) |
+
+Each crosswalk also serves the other direction: swapping source and target in every pair gives the target → source crosswalk.
+
+Crosswalks are about grids, not data, so data files don't hold them. A **crosswalk file** holds one stored crosswalk and references both grids by fingerprint, so it applies to exactly those grids, wherever their files are.
+
+Storing the overlap area rather than a fraction keeps both fractions: a pair's share of the source cell is the area divided by the source cell's area, and its share of the target cell is the area divided by the target cell's area. Projection uses the first for allocating totals (`sum`) and the area itself to weight means (§3.9).
+
 ---
 
 ## 2. File layout
@@ -215,6 +231,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 - `overview` gives the overview method and number of levels (§1.6). For float arrays with `mean` or `sum`, it MAY have `decimals`, the decimal places the results are rounded to (§1.6); when it is absent or `null` they are not rounded. Writers that choose `decimals` from the first data (§7) use `null` to record that the choice was made and the results are exact, and leave the key out until then. Readers don't need it, since overview values are stored.
 - `codec_selection` is how writers choose among `pipelines` for new and merged chunks: `"ranked"`, `"smallest"` or `"first"` (§5). It only matters to writers; readers MAY ignore it.
 - `index[k]` points to the page directory BLOB of overview level `k`, which locates its chunk and slice indexes (§4.6).
+- A crosswalk file (§3.8) also has a `crosswalk` key.
 - `extent` points to a BLOB of zstd-compressed `int64` values with shape `(entries, max(1, axes), 2)`: for each entry and axis, the half-open range `[first, last + 1)` of positions written, or `(0, 0)` if nothing has been written. It is a hull: positions inside it that were never written read as fill. An array without axes stores `(0, 1)` for written entries.
 
 **Placement.** At each commit, writers SHOULD write every BLOB that opening the file needs immediately before the FOOT record: the axis values, catalog, extent and page directories of every array, and the index pages the commit changed. This includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Index pages a commit didn't change stay where they were written. Compaction (§4.3) keeps this order. A remote reader can then open a file with one read of its last few hundred kilobytes (§6.1). The grid is the exception: an embedded grid's BLOBs and a cell subset's `cells` BLOB stay where they were written, before the `GRID` record (§7), and an external grid is a separate file.
@@ -380,6 +397,58 @@ A manifest `grid` entry without `type` is a reference to an external grid (§1.5
 - The fingerprint identifies the grid, not the subset: files on different subsets of a grid reference the same fingerprint.
 
 The `GRID` record (§7) holds the same JSON as the manifest entry.
+
+### 3.8 Crosswalk files
+
+A crosswalk file is a weft file whose `grid` is a reference (§3.7) to the crosswalk's source grid, with no cell subset, and whose manifest has a `crosswalk` key. The target grid is referenced by fingerprint in `target`, and readers find it as they find any referenced grid (§1.5). Both grids MUST be in the same CRS. Readers MUST check both fingerprints, and MUST reject a crosswalk whose kind doesn't match the grid types.
+
+**`overlay`** (irregular → irregular). The file has no arrays.
+
+```json
+"crosswalk": {"kind": "overlay", "target": "sha256:...", "count": 1500, "pairs": {"offset": ..., "length": ...}}
+```
+
+`pairs` is a table BLOB (§2.5) of `count` rows:
+
+| Column | Type | Notes |
+|---|---|---|
+| `source` | int32 | level-0 storage index in the source grid |
+| `target` | int32 | level-0 storage index in the target grid |
+| `area` | float64 | area of the intersection of the two cells' polygons, in CRS units; positive |
+
+Rows are sorted by `source`, then `target`, with no duplicates, so the pairs of a source cell are contiguous. There is a row for every pair of level-0 cells whose polygons, as decoded from the grids, intersect with positive area. Pairs that only touch along a boundary or at a point are left out, as are cells without geometry. Where a source cell lies in the target grid's coverage, its areas sum to the cell's `area`, up to floating-point error. Where it lies partly outside, they sum to less.
+
+**`zones`** (regular → irregular). The file has one array, named by `array`: `int32`, fill value `-1`, one entry, no axes and no overview levels. Its catalog has one row (the reference writer stores the target fingerprint in a `target` column).
+
+```json
+"crosswalk": {"kind": "zones", "target": "sha256:...", "array": "zone", "pixels": {"offset": ..., "length": ...}}
+```
+
+- The array's value at a pixel is the level-0 storage index of the target cell whose polygon holds the pixel's centre, boundary included. If several do (on a shared edge, or where polygons overlap), the value is the lowest of their storage indexes. If none does, or the pixel is masked out, it is `-1`. Partly covered pixels are not split: a pixel belongs whole to one cell or to none.
+- `pixels` is a BLOB of zstd-compressed little-endian `int64` values, one per target level-0 cell: how many pixels have that cell's index.
+- Writers SHOULD use the chunk shape of the data the crosswalk will be used with (its last two `chunks`), so a reader can pair chunk *k* of the zones with chunk *k* of the data.
+
+A pixel-to-cell `overlay` would hold exact partial areas, but it would need a row per pixel. As a raster, the zones compress like any categorical map, and a reader reads them chunk by chunk with the data.
+
+**`resample`** (regular → regular). Not stored. Both grids MUST be in the same CRS and unrotated (`b` = `d` = 0 in the transform). Pixel column `j` of a grid covers the interval between `c + a·j` and `c + a·(j + 1)` along x, and row `i` the interval between `f + e·i` and `f + e·(i + 1)` along y. A source pixel and a target pixel form a pair when their x intervals overlap with positive length and so do their y intervals. The pair's area is the product of the two overlap lengths, computed in float64. Masks don't remove pairs. Masked pixels are missing values on the source side (§3.9), and the target fill value on the target side. When one grid's pixels are whole blocks of the other's and the grids are aligned, each pair is a whole pixel of the finer grid, so a mean is a plain block mean.
+
+### 3.9 Projection
+
+Projecting values from the source grid to the target grid computes, for each target cell `t`, a summary of the valid source values `v_s` paired with it. A value is **valid** if it isn't the fill value, isn't NaN and isn't at a masked-out pixel. Over the pairs `(s, t, a)` with a valid `v_s`, with `A_s` the area of source cell `s`:
+
+| Method | Result |
+|---|---|
+| `mean` | `Σ a·v_s / Σ a`: the mean over the part of `t` that valid sources cover, taking each source value as uniform over its cell |
+| `sum` | `Σ (a / A_s)·v_s`: each source total is split among targets by area, so the target totals add up to the source totals that the target grid covers |
+| `min`, `max` | the smallest or largest `v_s` |
+| `count` | the number of pairs |
+| `mode` | the value with the largest total `a`; ties go to the smallest value |
+
+A target cell with no such pair gets the fill value (`count` gives 0).
+
+`A_s` is the source cell's `area` (§3.2) for irregular grids, `|a·e|` for regular grids, and, for the cells of a `zones` crosswalk used in reverse, `pixels × |a·e|`. With that last rule, a reverse `sum` gives each pixel an equal share of its cell's total, and a reverse `mean`, `min`, `max` or `mode` gives each pixel its cell's value. For the zones in the forward direction every pair has the same area, so `mean` is the plain mean of the cell's pixels.
+
+These are the same rules as the overview methods of irregular grids (§1.6), with pairs in place of the parent map: a crosswalk in which every source cell has one target, and the whole of its area, is a parent map. Projection is a reader operation: the format stores pairs, not projected values. A projected result is ordinary data on the target grid, and can be written to a weft file like any other.
 
 ---
 
@@ -606,10 +675,11 @@ A reader MUST NOT read a member through the recorded footer without checking the
 - Slices (`SLCE`, §2.3, §4.2, §4.6): writes that fill part of a chunk no longer rewrite it; compaction merges them into chunks.
 - Paged chunk and slice indexes (§4.6): one page per entry chunk, located by a page directory per level, so a commit rewrites only the pages it changed and a read loads only the pages it needs.
 - Grid references by fingerprint only (§1.5, §3.7), instead of an `href` and a fingerprint, so references survive moves; the reader finds the grid. Cell subsets: a file whose arrays cover some cells of an irregular grid.
+- Crosswalks between grids (§1.7, §3.8, §3.9): `overlay` and `zones` crosswalk files, `resample` from the grid definitions, and projection with the overview methods plus `count`.
 
 ### Planned
 
-- A **library** (§8.3): a JSON file listing the datasets under a directory or URL prefix (files, collection indexes, grids) so a client can browse them without opening each one. Each record has an `href`, a kind, a human-readable `title` and `description` (copied from the file's manifest `attrs`, which stay authoritative), the grid (fingerprint, CRS, cell count, levels, bounding box in its CRS and in WGS84), each array (dtype, units, axes with first and last values, entry count, catalog columns, and the distinct values of small categorical columns), and the footer pointer, size and update time, so a stale record can be detected. Libraries can link to child libraries. Grid records map fingerprints to grid files, which is how a client resolves a file's grid reference (§1.5). Field names follow STAC where they overlap, so a STAC export is mechanical. Proposed name: `weft-library.json` at the prefix, so a client can find it without a listing.
+- A **library** (§8.3): a JSON file listing the datasets under a directory or URL prefix (files, collection indexes, grids) so a client can browse them without opening each one. Each record has an `href`, a kind, a human-readable `title` and `description` (copied from the file's manifest `attrs`, which stay authoritative), the grid (fingerprint, CRS, cell count, levels, bounding box in its CRS and in WGS84), each array (dtype, units, axes with first and last values, entry count, catalog columns, and the distinct values of small categorical columns), and the footer pointer, size and update time, so a stale record can be detected. Libraries can link to child libraries. Grid records map fingerprints to grid files, which is how a client resolves a file's grid reference (§1.5). Crosswalk records give each crosswalk file's kind and its source and target fingerprints, so a client can list the grids it can project a dataset onto. Field names follow STAC where they overlap, so a STAC export is mechanical. Proposed name: `weft-library.json` at the prefix, so a client can find it without a listing.
 
 ### Open questions
 
