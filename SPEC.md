@@ -121,7 +121,7 @@ Storing the overlap area rather than a fraction keeps both fractions: a pair's s
 +--------------------+  EOF
 ```
 
-All integers are **little-endian**.
+All binary integers and floats (headers, records, BLOBs, and the `bytes` serializer of §5) are **little-endian**, and floats are IEEE 754. Nothing depends on the machine that wrote a file: its byte order, word size or alignment.
 
 ### 2.1 Header
 
@@ -329,7 +329,7 @@ Because part sizes are in the header, a reader can fetch a subset of columns (an
 |---|---|---|
 | `id` | int64 | stable cell id (level 0), or the storage index (overview levels) |
 | `faces` | list<list<list<int32>>> | `topology` only: polygons → rings → signed arc references (§3.5); null for cells with no geometry |
-| `geometry` | binary (WKB) | `polygons` only (ISO WKB, no SRID; the CRS is the grid's); null for cells with no geometry |
+| `geometry` | binary (WKB) | `polygons` only (ISO WKB, no SRID, little-endian; the CRS is the grid's); null for cells with no geometry |
 | `area` | float64 | used for area-weighted aggregation |
 | `x`, `y` | float64 | representative point (inside the polygon); with `topology`, writers SHOULD put it on the quantum grid where that keeps it inside |
 | `xmin`, `ymin`, `xmax`, `ymax` | float64 | bounding box, used for spatial queries |
@@ -382,8 +382,15 @@ A **coverage** is a set of polygons that don't overlap and whose shared boundari
 
 The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string.
 
-- *Regular:* `"sha256:" + hex(SHA-256(canonical JSON of the definition without fingerprint, with "mask" also given as the hex SHA-256 of the mask BLOB payload))`.
-- *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `index`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of hex SHA-256 digests of the BLOB payloads in order: level-0 `cells` (then `arcs` for topology, then `index` if present), then each level's `parent`, `cells` (`arcs`, `index`).
+The fingerprint covers the grid's content, not its encoding: BLOBs enter it through digests of their decoded content, so it doesn't depend on the compressor, its version or level, the pipelines or the row groups a writer chose, and two implementations that write the same grid get the same fingerprint.
+
+- *Regular:* `"sha256:" + hex(SHA-256(canonical JSON of the definition without fingerprint, with "mask" given as the mask digest))`. The **mask digest** is the hex SHA-256 of the decompressed mask bits (§3.1).
+- *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `index`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of BLOB digests in order: level-0 `cells` (then `arcs` for topology), then each level's `parent`, `cells` (`arcs`). The `index` BLOBs are left out, since they follow from the cell bounds and the row groups.
+  - `cells`: the **table digest** (below);
+  - `parent`: the hex SHA-256 of the decompressed `int32` little-endian indexes;
+  - `arcs`: the hex SHA-256 of `u64 n_arcs`, `u64 n_vertices`, the vertex count of each arc as `int64`, then all x coordinates, then all y coordinates, as `int64` (the decoded arcs of §3.5, all little-endian).
+
+The **table digest** of a table (§2.5) is the hex SHA-256 of the canonical JSON of `{"rows": n, "columns": [{"name", "type"}, ...]}` (with `"nulls": true` on columns that have nulls; `tz` is left out), followed by every part of every column as if the table were one group, in order, each as a `u64` byte length and its raw little-endian elements (validity bits as stored).
 
 Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), applied after replacing non-finite floats with the strings `"NaN"`, `"Infinity"` and `"-Infinity"`: keys sorted by UTF-16 code units, no whitespace, UTF-8, strings escaping only `"`, `\` and control characters, and numbers as ECMAScript writes them (`1e-7`, `500000`, `0.25`, `1e+21`). Integers in a definition MUST be at most 2^53 in magnitude. Two grids with the same fingerprint have identical storage order and overview hierarchy.
 
@@ -734,11 +741,12 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Grid references by fingerprint only (§1.5, §3.7), instead of an `href` and a fingerprint, so references survive moves; the reader finds the grid. Cell subsets: a file whose arrays cover some cells of an irregular grid.
 - Exact coverage (§2.4) in place of the per-entry `extent` range: boxes of the positions that hold data, so gaps along an axis, and combinations across axes, are visible.
 - Crosswalks between grids (§1.7, §3.8, §3.9): `overlay` and `zones` crosswalk files, `resample` from the grid definitions, and projection with the overview methods plus `count`.
+- Grid fingerprints (§3.6) over decoded content (mask bits, parent indexes, table and arc digests) instead of the stored BLOB bytes, so they are the same whatever compressor, pipelines or row groups wrote the grid.
 - Libraries (§8.3): a `weft-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
 
 ### Open questions
 
-- An optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level.
+- After 0.2: an optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level. Not planned for 0.2; the library's distinct catalog values (§8.3) cover simple browsing.
 - A "union" axis whose values only some entries have (filled elsewhere), if dense axes prove too strict.
 - Topology for meshes with non-polygonal elements (UGRID edges and nodes as data locations).
 - Registering `decimal` and `xor` as Zarr v3 codecs so the chunk encoding is interoperable.

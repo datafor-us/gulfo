@@ -31,7 +31,7 @@
    "kind": "file",
    "path": "files/topo.weft",
    "grids": {
-    "sha256:6882010b64fbd539d97579545e32c72b3279c215177ddfe0fe2b806b2c3f5fec": "files/topo.grid.weft"
+    "sha256:86ea1b329622d9660a52b8cb17ab10886361f3f45652ad792311241ef9b7312e": "files/topo.grid.weft"
    },
    "about": "float32 data on an external topology grid, referenced by fingerprint; date32 axis; one entry filled over three sessions (slices); NaN values, and days without data that split an entry's coverage",
    "expect": "expected/topo.json"
@@ -41,7 +41,7 @@
    "kind": "file",
    "path": "files/topo_subset.weft",
    "grids": {
-    "sha256:6882010b64fbd539d97579545e32c72b3279c215177ddfe0fe2b806b2c3f5fec": "files/topo.grid.weft"
+    "sha256:86ea1b329622d9660a52b8cb17ab10886361f3f45652ad792311241ef9b7312e": "files/topo.grid.weft"
    },
    "about": "float32 data on 25 cells of the external topology grid (a cell subset: level 0 only, spatial chunks over the subset's cells, the last one partial) (§1.5)",
    "expect": "expected/topo_subset.json"
@@ -140,7 +140,7 @@
    "kind": "collection",
    "path": "files/c.weftc",
    "grids": {
-    "sha256:e0cb112c41f442a10dbd034b0f993208fe3b66d1ed22e32427e970d9c6e1d887": "files/cgrid.grid.weft"
+    "sha256:426081bee590ab2bcd6765f67229786f28248bfbc50e6828f98f704ba66e18a4": "files/cgrid.grid.weft"
    },
    "about": "collection index over three members sharing an external grid; one member's sorted axis is a prefix of the others' (§8)",
    "expect": "expected/c.json"
@@ -151,7 +151,7 @@
    "path": "files/stale.weftc",
    "array": "elev",
    "grids": {
-    "sha256:e0cb112c41f442a10dbd034b0f993208fe3b66d1ed22e32427e970d9c6e1d887": "files/cgrid.grid.weft"
+    "sha256:426081bee590ab2bcd6765f67229786f28248bfbc50e6828f98f704ba66e18a4": "files/cgrid.grid.weft"
    },
    "about": "after indexing, s0.weft had values rewritten (its footer moved but its entries and axes didn't, so the index still holds) and s1.weft gained an entry (the index is stale for it). Collection entries 0-1 must read s0's new values; reading entry 2 must fail (§8.2)",
    "readable": {

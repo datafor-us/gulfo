@@ -143,23 +143,23 @@ def _part(a: np.ndarray, parts: list, data: list):
     data.append(b)
 
 
-def _encode_values(arr: pa.Array, tname: str, parts, data, top: bool):
+def _encode_values(arr: pa.Array, tname: str, parts, data, top: bool, part=_part):
     if arr.null_count and not top:
         raise TypeError("nulls are allowed only at the top level of a column")
     if tname == "null":
         return
     if tname.startswith("list<"):
-        _part(_list_lengths(arr), parts, data)
-        _encode_values(arr.flatten(), tname[5:-1], parts, data, False)
+        part(_list_lengths(arr), parts, data)
+        _encode_values(arr.flatten(), tname[5:-1], parts, data, False, part)
     elif tname in ("string", "binary"):
         if arr.null_count:  # null slots hold an empty value (SPEC §2.5)
             arr = arr.fill_null("" if tname == "string" else b"")
         n = len(arr)
         offs = np.frombuffer(arr.buffers()[1], np.int32)[arr.offset : arr.offset + n + 1] if n else np.zeros(1, np.int32)
-        _part(np.diff(offs).astype(np.int32), parts, data)
+        part(np.diff(offs).astype(np.int32), parts, data)
         buf = arr.buffers()[2]
         raw = bytes(buf)[offs[0] : offs[-1]] if buf is not None and n else b""
-        _part(np.frombuffer(raw, np.uint8), parts, data)
+        part(np.frombuffer(raw, np.uint8), parts, data)
     else:
         phys = _PRIMITIVE.get(tname, np.int64)  # timestamps and durations are int64
         if tname == "bool":
@@ -167,7 +167,7 @@ def _encode_values(arr: pa.Array, tname: str, parts, data, top: bool):
         else:
             storage = arr.cast(pa.from_numpy_dtype(phys)) if not (pa.types.is_integer(arr.type) or pa.types.is_floating(arr.type)) else arr
             v = storage.fill_null(0).to_numpy(zero_copy_only=False).astype(phys, copy=False)
-        _part(v, parts, data)
+        part(v, parts, data)
 
 
 def _encode_column(arr: pa.Array, tname: str, nulls: bool, parts: list, data: list):
@@ -206,6 +206,35 @@ def encode(table, group_rows: int | None = None) -> bytes:
         h["group_rows"] = group_rows
     header = zstandard.ZstdCompressor(level=_ZLEVEL).compress(json.dumps(h, separators=(",", ":")).encode())
     return _U32.pack(len(header)) + header + b"".join(data)
+
+
+def _raw_part(a: np.ndarray, parts: list, data: list):
+    b = np.ascontiguousarray(a).astype(np.dtype(a.dtype).newbyteorder("<"), copy=False).tobytes()
+    data.append(struct.pack("<Q", len(b)) + b)
+
+
+def digest(table) -> str:
+    """Hex SHA-256 of a table's content, independent of its pipelines and row groups (SPEC
+    §2.5): the canonical JSON of ``{"rows", "columns": [{"name", "type"[, "nulls"]}]}``, then
+    every part of the table as one group, each as a ``u64`` byte length and its raw
+    little-endian values."""
+    import hashlib
+
+    if not isinstance(table, pa.Table):
+        table = table.to_arrow()
+    cols, data = [], []
+    for field, col in zip(table.schema, table.columns):
+        arr = _normalize(col.combine_chunks() if col.num_chunks != 1 else col.chunk(0))
+        tname = type_name(arr.type)
+        nulls = bool(arr.null_count) and tname != "null"
+        if nulls:
+            _raw_part(np.packbits(_valid(arr), bitorder="big"), None, data)
+        _encode_values(arr, tname, None, data, True, _raw_part)
+        cols.append({"name": field.name, "type": tname, **({"nulls": True} if nulls else {})})
+    h = hashlib.sha256(C.canonical_json({"rows": table.num_rows, "columns": cols}))
+    for b in data:
+        h.update(b)
+    return h.hexdigest()
 
 
 # --- decoding -----------------------------------------------------------------------------

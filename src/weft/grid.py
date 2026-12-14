@@ -58,6 +58,36 @@ def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _arcs_digest(blob: bytes) -> str:
+    coords, offs = T.read_arcs(blob)
+    head = np.array([len(offs) - 1, len(coords)], "<u8").tobytes()
+    return _sha(head + np.diff(offs).astype("<i8").tobytes() + coords.T.astype("<i8").tobytes())
+
+
+def _blob_digest(key: str, payload: bytes) -> str:
+    """Digest of a grid BLOB's decoded content (SPEC §3.6), so it doesn't depend on the
+    compressor, the pipelines or the row groups a writer chose."""
+    if key == "cells":
+        return WT.digest(WT.decode(payload))
+    if key == "arcs":
+        return _arcs_digest(payload)
+    return _sha(_unzstd(payload))  # mask bits, parent indexes
+
+
+def compute_fingerprint(d: dict, payload) -> str:
+    """The fingerprint of grid definition ``d`` (SPEC §3.6). ``payload(ref)`` returns a BLOB's
+    payload: ``reader.record`` to check a grid read from a file."""
+    d = {k: v for k, v in d.items() if k != "fingerprint"}
+    if d["type"] == "regular":
+        if d.get("mask"):
+            d["mask"] = _blob_digest("mask", payload(d["mask"]))
+        return "sha256:" + _sha(C.canonical_json(d))
+    hashes = [_blob_digest(k, payload(e[k])) for e in [d, *d["levels"]] for k in ("parent", "cells", "arcs") if k in e]
+    canon = {k: v for k, v in d.items() if k not in ("cells", "arcs", "index", "levels")}
+    canon["counts"] = [d["count"]] + [lv["count"] for lv in d["levels"]]
+    return "sha256:" + _sha(C.canonical_json({"def": canon, "blobs": hashes}))
+
+
 # --------------------------------------------------------------------------------------
 # aggregation used to build overviews
 # --------------------------------------------------------------------------------------
@@ -270,12 +300,12 @@ class RegularGrid:
     def write(self, w: C.Writer) -> dict:
         d = {"type": "regular", "crs": self.crs, "transform": self.transform, "shape": list(self.shape),
              "levels": self.levels, "mask": None}
-        hashes = {}
+        payloads = {}
         if self.mask(0) is not None:
             payload = _zstd(np.packbits(self._mask0, bitorder="big").tobytes())
             d["mask"] = w.write_record(b"BLOB", payload)
-            hashes["mask"] = _sha(payload)
-        self.fingerprint = "sha256:" + _sha(C.canonical_json({**d, **hashes}))
+            payloads[d["mask"]["offset"]] = payload
+        self.fingerprint = compute_fingerprint(d, lambda r: payloads[r["offset"]])
         d["fingerprint"] = self.fingerprint
         self._def = d
         return d
@@ -391,7 +421,7 @@ def snap(geoms, quantum):
 
 
 def _wkb_cells_table(ids, geoms, area, pts, bounds, group_rows=None) -> bytes:
-    wkb = shapely.to_wkb(geoms, include_srid=False)
+    wkb = shapely.to_wkb(geoms, include_srid=False, byte_order=1)  # little-endian on every machine
     return WT.encode(pa.table({
         "id": pa.array(ids, pa.int64()),
         "geometry": pa.array(list(wkb), pa.binary()),
@@ -594,7 +624,7 @@ class IrregularGrid:
     # serialization ---------------------------------------------------------------------
     def write(self, w: C.Writer) -> dict:
         b = self._build
-        hashes = []
+        payloads = {}
         topo = self.geometry_encoding == "topology"
 
         gr = self.group_rows
@@ -614,7 +644,7 @@ class IrregularGrid:
         def put(entry, blobs):
             for k, b in blobs.items():
                 entry[k] = w.write_record(b"BLOB", b)
-                hashes.append(_sha(b))
+                payloads[entry[k]["offset"]] = b
 
         d = {"type": "irregular", "crs": self.crs, "geometry_encoding": self.geometry_encoding,
              "count": self.counts[0], "order": self.order}
@@ -625,12 +655,10 @@ class IrregularGrid:
         for lv in self._level_build:
             pp = _zstd(lv["parent"].astype("<i4").tobytes())
             e = {"count": len(lv["ids"]), "parent": w.write_record(b"BLOB", pp)}
-            hashes.append(_sha(pp))
+            payloads[e["parent"]["offset"]] = pp
             put(e, cells(lv))
             d["levels"].append(e)
-        canon = {k: v for k, v in d.items() if k not in ("cells", "arcs", "index", "levels")}
-        canon["counts"] = self.counts
-        self.fingerprint = "sha256:" + _sha(C.canonical_json({"def": canon, "blobs": hashes}))
+        self.fingerprint = compute_fingerprint(d, lambda r: payloads[r["offset"]])
         d["fingerprint"] = self.fingerprint
         self._def = d
         # keep level-0 columns cached so the writer doesn't need to read them back

@@ -140,3 +140,14 @@ def test_row_group_partial_read(tmp_path):
     assert T.read(r, ref, groups=[9]).equals(t.slice(9000))
     assert T.read(r, ref, ["id"], groups=[]).num_rows == 0
     assert T.read(r, ref).equals(t)
+
+
+def test_digest_is_content_only():
+    t = _sample()
+    d = T.digest(t)
+    assert T.digest(T.decode(T.encode(t))) == d  # through an encode, whatever pipelines it chose
+    assert T.digest(T.decode(T.encode(t, group_rows=3))) == d  # row groups don't count
+    assert T.digest(t.cast(pa.schema([pa.field("s", pa.large_string()) if f.name == "s" else f for f in t.schema]))) == d
+    assert T.digest(t.rename_columns(["x", *t.column_names[1:]])) != d
+    v = pa.array([1.5, float("nan"), None, 0.0], pa.float32())  # -0.0 -> 0.0
+    assert T.digest(t.set_column(4, "f32", v)) != d

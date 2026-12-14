@@ -30,7 +30,7 @@ import zstandard
 import weft
 from weft import container as C
 from weft import table as T
-from weft.grid import clean_coverage
+from weft.grid import clean_coverage, compute_fingerprint
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -655,6 +655,13 @@ def check(root) -> list[str]:
                     with open(os.path.join(root, case["expect"])) as fh:
                         want = json.load(fh)
                     got = file_json(scratch, name, path, grids)
+                    r = C.open_reader(path)
+                    try:
+                        gdef = C.read_manifest(r)["manifest"]["grid"]
+                        if "type" in gdef and compute_fingerprint(gdef, r.record) != gdef["fingerprint"]:
+                            fails.append(f"{name}: recomputed grid fingerprint differs (§3.6)")
+                    finally:
+                        r.close()
                     for arr, a in got["arrays"].items():
                         for lv, rel in enumerate(a.pop("data")):
                             if not _same(np.load(os.path.join(tmp, rel)), np.load(os.path.join(root, want["arrays"][arr]["data"][lv]))):

@@ -11,6 +11,7 @@ import shapely
 import weft
 from weft import codecs
 from weft import container as C
+from weft.grid import compute_fingerprint
 from weft.stream import read_stream
 
 RNG = np.random.default_rng(42)
@@ -215,6 +216,8 @@ def test_row_groups_and_bbox_index(tmp_path, encoding):
     with weft.open(p) as f, weft.open(q) as f1:
         g, g1 = f.grid, f1.grid
         assert "index" in g._def and "index" not in g1._def and "index" not in g._def["levels"][-1]
+        assert g.fingerprint == g1.fingerprint  # row groups are layout, not content (§3.6)
+        assert compute_fingerprint(g._def, f._reader.record) == g.fingerprint
         assert g._header(0).n_groups == 8 and g1._header(0).n_groups == 1
         gb = g.group_bounds(0)
         assert gb.shape == (8, 4) and not np.isnan(gb[:7]).any()
