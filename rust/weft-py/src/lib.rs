@@ -624,11 +624,11 @@ fn create_regular(
 /// Create a file on the grid of another file: embedded, referenced, or (with `cells`) a
 /// reference to some of its level-0 cells.
 #[pyfunction]
-#[pyo3(signature = (path, grid_path, reference, cells, attrs, stream))]
+#[pyo3(signature = (path, source, reference, cells, attrs, stream))]
 fn create_on_grid(
     py: Python<'_>,
     path: PathBuf,
-    grid_path: PathBuf,
+    source: &Bound<'_, PyAny>,
     reference: bool,
     cells: Option<PyReadonlyArray1<'_, i64>>,
     attrs: &str,
@@ -636,8 +636,21 @@ fn create_on_grid(
 ) -> PyResult<PyFile> {
     let cells = cells.map(|c| c.as_array().to_vec());
     let attrs = parse_json(attrs, "attrs")?;
+    // the grid of an open file or collection (already resolved, even if the file references
+    // it), or that of the file at a path
+    let open = if let Ok(f) = source.cast::<PyFile>() {
+        Some(f.borrow().lock()?.as_ref().unwrap().grid.clone())
+    } else if let Ok(c) = source.cast::<PyCollection>() {
+        Some(c.borrow().inner.grid.clone())
+    } else {
+        None
+    };
+    let grid_path: Option<PathBuf> = if open.is_none() { Some(source.extract()?) } else { None };
     let f = py.detach(|| {
-        let grid = File::open(&grid_path, &Grids::none()).py()?.grid.clone();
+        let grid = match open {
+            Some(g) => g,
+            None => File::open(grid_path.as_ref().unwrap(), &Grids::none()).py()?.grid.clone(),
+        };
         let ng = match (cells, reference) {
             (Some(ids), true) => NewGrid::Subset(grid, ids),
             (Some(_), false) => return Err(value_error("a subset of cells must reference its grid")),

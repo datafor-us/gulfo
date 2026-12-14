@@ -621,9 +621,11 @@ def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False
 open_file = open
 
 
-def _grid_path(g):
+def _grid_source(g):
+    """The open native file or collection of a ``File`` or ``Grid``, whose grid is resolved
+    already (also when the file references it), else a path."""
     if isinstance(g, (File, Grid)):
-        return os.fspath(g.path)
+        return g._native if not getattr(g._native, "closed", False) else os.fspath(g.path)
     if isinstance(g, (str, os.PathLike)):
         return os.fspath(g)
     return None
@@ -643,12 +645,12 @@ def create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=Fa
     a = json.dumps(attrs or {})
     path = os.fspath(path)
     if grid_file is not None:
-        gp = _grid_path(grid_file)
+        gp = _grid_source(grid_file)
         if gp is None:
             raise TypeError("grid_file must be a path, File or Grid")
         ids = None if cells is None else np.ascontiguousarray(np.atleast_1d(np.asarray(cells)), np.int64)
         return File(_weft.create_on_grid(path, gp, True, ids, a, stream))
-    gp = _grid_path(grid)
+    gp = _grid_source(grid)
     if gp is not None:
         return File(_weft.create_on_grid(path, gp, False, None, a, stream))
     if getattr(grid, "type", "regular") != "regular" or not hasattr(grid, "transform"):

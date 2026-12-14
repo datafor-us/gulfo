@@ -282,3 +282,16 @@ def test_collection(tmp_path, grid_file):
         _same(x.data, y.data)
         assert x.catalog.equals(y.catalog)
         _same(ca["v"].read(entries=[3, 0], level=1).data, cb["v"].read(entries=[3, 0], level=1).data)
+
+
+def test_create_on_referenced_grid(tmp_path, grid_file):
+    """``grid_file=`` an open file's grid that the file itself references: the grid resolved
+    when the file was opened is used, as when serving a subset of a stored array."""
+    for k, mod in MODS.items():
+        _build_irregular(mod, tmp_path / f"{k}.src.weft", grid_file, "reference")
+        with mod.open(tmp_path / f"{k}.src.weft", grids=[grid_file]) as f:
+            g = f["v"].grid
+            mod.create(tmp_path / f"{k}.ref.weft", grid_file=g).close()
+            mod.create(tmp_path / f"{k}.sub.weft", grid_file=g, cells=g.ids()[:5]).close()
+    _identical(tmp_path / "py.ref.weft", tmp_path / "rs.ref.weft")
+    _identical(tmp_path / "py.sub.weft", tmp_path / "rs.sub.weft")
