@@ -340,6 +340,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-c"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "weft",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.66"
 source = "registry+https://github.com/rust-lang/crates.io-index"
