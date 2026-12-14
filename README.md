@@ -124,6 +124,21 @@ Splitting lets runs be written concurrently and compacted on their own. It isn't
 
 Members must share the grid, dtype, fill value, catalog schema and axes. A sorted axis (such as years) may be shorter in some members, and the missing positions read as the fill value. The index records each member's footer. A member that was only appended to (more years, same entries) keeps the index valid. Anything else makes opening that member raise `CollectionError` until the index is rewritten.
 
+### Libraries
+
+A library is a `weft-library.json` listing the weft files under a directory: datasets with their arrays, catalog values, axes and coverage; grids with bounding boxes; and crosswalks. It is written from the files' footers alone, and serving the directory over HTTP makes it a browsable catalog (SPEC.md §8.3):
+
+```python
+weft.write_library("outputs/", title="Model outputs")   # or: weft library outputs/ --title "Model outputs"
+lib = weft.open_library("https://example.org/outputs/")  # a path, a directory, or a URL prefix
+[d["href"] for d in lib.datasets]
+f = lib.open("stage/annual.weft")                        # grids are found through the library
+f = weft.open(url, grids=lib)                            # or pass a library (or its path / URL) as grids=
+lib.stale()                                              # records whose file changed since (`weft stale`)
+```
+
+A subdirectory with its own `weft-library.json` is linked as a child rather than scanned, so build nested libraries from the leaves up.
+
 ### Remote reading
 
 `weft.open` and `weft.open_collection` accept `http(s)://` URLs and read them with HTTP range requests:

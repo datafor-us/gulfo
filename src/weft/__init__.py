@@ -5,9 +5,10 @@ from .container import FormatError
 from .crosswalk import Crosswalk, open_crosswalk, write_crosswalk
 from .file import Array, Axis, File, GridNotFound, Grids, Selection, compact, create, open_file, write_grid
 from .grid import IrregularGrid, RegularGrid, SubsetGrid
+from .library import Library, LibraryError, build_library, open_library, write_library
 
 open = open_file  # weft.open(path), shadowing the builtin on purpose
 
 __all__ = ["Array", "Axis", "Collection", "CollectionError", "Crosswalk", "File", "FormatError", "GridNotFound", "Grids", "IrregularGrid",
-           "RegularGrid", "Selection", "SubsetGrid",
-           "compact", "create", "open", "open_collection", "open_crosswalk", "open_file", "write_collection_index", "write_crosswalk", "write_grid"]
+           "Library", "LibraryError", "RegularGrid", "Selection", "SubsetGrid",
+           "build_library", "compact", "create", "open", "open_collection", "open_crosswalk", "open_file", "open_library", "write_collection_index", "write_crosswalk", "write_grid", "write_library"]

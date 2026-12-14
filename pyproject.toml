@@ -14,6 +14,9 @@ dependencies = [
     "pyproj>=3.8.0",
 ]
 
+[project.scripts]
+weft = "weft.cli:main"
+
 [project.optional-dependencies]
 convert = ["rasterio>=1.4"]
 

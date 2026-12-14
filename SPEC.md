@@ -613,6 +613,7 @@ These are not part of the binary format.
 
 - File extension: `.weft`. Media type (proposed): `application/vnd.weft`.
 - A **collection** is a set of weft files on the same grid; §8.1 gives the rules.
+- A **library** is a JSON file listing the weft files under a directory or URL prefix; §8.3 gives its layout.
 
 ### 8.1 Collections
 
@@ -666,6 +667,59 @@ The members are authoritative and the index is a cache. A reader opening a membe
 
 A reader MUST NOT read a member through the recorded footer without checking the header. After an append, the old footer is still a valid FOOT record at its old offset, so a crc check passes. That footer describes an older snapshot, which misses the new data. After an in-place compaction (§4.3), the old offset may hold unrelated bytes.
 
+### 8.3 Library
+
+A **library** is a JSON file named `weft-library.json` at a directory or URL prefix. It lists the weft files below the prefix, so a client can browse datasets and resolve grid references (§1.5) without a directory listing and without opening each file. Like a collection index it is a cache: the files are authoritative.
+
+```jsonc
+{
+  "weft_library": 1,                        // layout version
+  "title": "Model outputs", "description": "...",   // optional
+  "updated": "2026-12-14T10:00:00Z",
+  "grids": [
+    {"href": "grids/cells.weft", "fingerprint": "sha256:...", "type": "regular", "crs": "EPSG:26915",
+     "levels": 6, "shape": [5824, 16640],            // irregular grids give "cells": n instead
+     "bbox": [x0, y0, x1, y1], "bbox_wgs84": [lon0, lat0, lon1, lat1],
+     "size": 123456, "footer": {"offset": 120000, "length": 900}, "updated": "2026-12-01T08:00:00Z"}
+  ],
+  "datasets": [
+    {"href": "stage/annual.weft", "kind": "file",    // or "collection" (a collection index, §8.2)
+     "title": "Stage", "description": "...",         // from the manifest attrs, if present
+     "grid": "sha256:...", "attrs": {...},
+     "arrays": {
+       "stage": {"dtype": "float32", "fill_value": "NaN", "dims": ["entry", "year", "y", "x"],
+                 "entries": 5, "entries_with_data": 5, "levels": 6, "attrs": {"units": "m"},
+                 "catalog": {"columns": [["run", "int64"], ["scenario", "string"]],
+                             "values": {"scenario": ["high", "low"]}},
+                 "axes": [{"name": "year", "dtype": "int64", "sorted": true, "count": 55,
+                           "first": 2025, "last": 2079,
+                           "data": {"count": 52, "first": 2025, "last": 2079, "values": [...]}}]}
+     },
+     "size": 987654321, "footer": {"offset": 987650000, "length": 4100}, "updated": "..."}
+  ],
+  "crosswalks": [
+    {"href": "xw/pixels_to_zones.weft", "kind": "zones", "source": "sha256:...", "target": "sha256:...",
+     "size": 1234, "footer": {...}, "updated": "..."}
+  ],
+  "children": [
+    {"href": "archive/weft-library.json", "title": "...", "grids": ["sha256:..."]}
+  ]
+}
+```
+
+- `href`s are relative to the library file and use `/`.
+- **Grids.** One record per grid fingerprint found below the prefix. A grid file (a grid and no arrays) is the preferred `href`; otherwise it is any file that embeds the grid. `bbox` is in the grid's CRS (a regular grid's transform corners, or the union of an irregular grid's cell bounds). `bbox_wgs84` is that box transformed to longitude and latitude, or null if the CRS can't be transformed.
+- **Datasets.** One record per data file and per collection index. Members of a listed collection index appear in its `members` list instead of as datasets of their own. `subset_cells` gives the cell count of a file on a cell subset (§1.5). For each array:
+  - `catalog.values` lists the distinct values of each catalog column that has at most 64 of them (a writer MAY choose another limit);
+  - for each axis, `first` and `last` are its first and last values;
+  - `data` summarizes coverage (§2.4) across entries: the number of positions holding data in any entry, the first and last of them, and, when some positions hold no data and at most 64 do, their values. `entries_with_data` counts entries with any coverage. Collection records have no `data` and no `entries_with_data`, since they come from the index alone.
+- **Crosswalks.** One record per crosswalk file (§3.8). `source` and `target` are fingerprints. Each file serves both directions.
+- **Freshness.** `size`, `footer` (the committed footer pointer from the header, §2.1) and `updated` (modification time, UTC) let a client detect a stale record. If the header's footer pointer differs from the recorded one, the file was appended to or compacted since the library was written.
+- **Children.** A subdirectory that holds its own `weft-library.json` is linked as a child instead of being listed, so a large tree is indexed level by level and each level can be rewritten on its own. A child record lists every grid fingerprint reachable through it, so a client resolving a grid knows which child to fetch.
+- A writer MAY list files it couldn't read under `skipped` ({`href`, `error`}).
+
+A client resolves a grid reference through a library by looking up the fingerprint in `grids`, then in the children that list it. As always, it MUST check the fingerprint of the grid it finds (§1.5). Field names follow STAC where they overlap (`href`, `title`, `description`, `bbox`), so a STAC export is mechanical.
+
 ## 9. Planned changes and open questions for 0.2
 
 ### Done since the last draft
@@ -680,10 +734,7 @@ A reader MUST NOT read a member through the recorded footer without checking the
 - Grid references by fingerprint only (§1.5, §3.7), instead of an `href` and a fingerprint, so references survive moves; the reader finds the grid. Cell subsets: a file whose arrays cover some cells of an irregular grid.
 - Exact coverage (§2.4) in place of the per-entry `extent` range: boxes of the positions that hold data, so gaps along an axis, and combinations across axes, are visible.
 - Crosswalks between grids (§1.7, §3.8, §3.9): `overlay` and `zones` crosswalk files, `resample` from the grid definitions, and projection with the overview methods plus `count`.
-
-### Planned
-
-- A **library** (§8.3): a JSON file listing the datasets under a directory or URL prefix (files, collection indexes, grids) so a client can browse them without opening each one. Each record has an `href`, a kind, a human-readable `title` and `description` (copied from the file's manifest `attrs`, which stay authoritative), the grid (fingerprint, CRS, cell count, levels, bounding box in its CRS and in WGS84), each array (dtype, units, axes with first and last values, entry count, catalog columns, and the distinct values of small categorical columns), and the footer pointer, size and update time, so a stale record can be detected. Libraries can link to child libraries. Grid records map fingerprints to grid files, which is how a client resolves a file's grid reference (§1.5). Crosswalk records give each crosswalk file's kind and its source and target fingerprints, so a client can list the grids it can project a dataset onto. Field names follow STAC where they overlap, so a STAC export is mechanical. Proposed name: `weft-library.json` at the prefix, so a client can find it without a listing.
+- Libraries (§8.3): a `weft-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
 
 ### Open questions
 

@@ -1375,7 +1375,9 @@ class Grids:
     - a local directory: its ``*.weft`` files are scanned for embedded grids (grid-only files
       first), once per ``Grids`` object;
     - a mapping from fingerprint to any of the above;
-    - a callable taking a fingerprint and returning one of the above, or None.
+    - a callable taking a fingerprint and returning one of the above, or None;
+    - a ``weft.Library``, or the path or URL of a library (``*.json``), whose grid records
+      (and children's) are searched (SPEC §8.3).
 
     A file found through a mapping or callable that has another fingerprint is an error; a
     path given directly that doesn't match is skipped. ``open_file(..., grids=)`` and
@@ -1385,6 +1387,7 @@ class Grids:
     def __init__(self, *sources):
         self.sources = list(sources)
         self._dirs: dict[str, dict[str, str]] = {}
+        self._libs: dict = {}
 
     @classmethod
     def of(cls, grids) -> Grids:
@@ -1404,6 +1407,15 @@ class Grids:
                            "of them, or a mapping from fingerprint to path or URL)")
 
     def _try(self, src, fp):
+        if hasattr(src, "grid_href"):  # a weft.Library (SPEC §8.3)
+            target = src.grid_href(fp)
+            return None if target is None else self._open(target, fp, strict=True)
+        if isinstance(src, (str, os.PathLike)) and os.fspath(src).endswith(".json"):
+            from .library import open_library
+            key = os.fspath(src)
+            if key not in self._libs:
+                self._libs[key] = open_library(key)
+            return self._try(self._libs[key], fp)
         if _is_grid(src):
             return (src, None) if src.fingerprint == fp else None
         if isinstance(src, dict):
