@@ -43,9 +43,9 @@ for ec in (1, 4):
     for r in range(RUNS):
         for y in np.unique(year_of):
             sel = np.flatnonzero(year_of == y)
-            with weft.open(p, "a") as f:
+            with weft.open(p, "a", grids=grid) as f:
                 f["temp"].write(data[r][sel][None], entry=r, calendar_day=int(sel[0]))
-        st = weft.compact(p)
+        st = weft.compact(p, grids=grid)
         rewritten.append(st["rewritten"])
     print(f"{N:,} cells, 10 years, entry chunk {ec}: rewritten {', '.join(mb(b) for b in rewritten)}; "
           f"before the last compaction {mb(st['size_before'])}, final {mb(os.path.getsize(p))} "
@@ -78,8 +78,8 @@ for label, dec in (("exact", None), ("rounded", "auto")):
     with weft.create(p, grid_file=grid) as f:
         f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256), overview="mean",
                        overview_decimals=dec).append({"run": list(range(RUNS))}, cube)
-    weft.compact(p)
-    with weft.open(p) as f:
+    weft.compact(p, grids=grid)
+    with weft.open(p, grids=grid) as f:
         a = f["temp"]
         ov[label] = sum(int(pg.c[..., 1].sum()) for lv in range(1, a.levels + 1) for pg in a._level(lv).all().values())
         if label == "exact":
@@ -108,8 +108,8 @@ for masked in (True, False):
         a = f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
                            overview="mean", pipelines=pipes)
         a.append({"run": list(range(RUNS))}, cube)
-    weft.compact(p)  # writes all the data at once, so there is nothing to merge; the last time chunk is padded with NaN
-    with weft.open(p) as f:
+    weft.compact(p, grids=grid)  # writes all the data at once, so there is nothing to merge; the last time chunk is padded with NaN
+    with weft.open(p, grids=grid) as f:
         a = f["temp"]
         lv0 = sum(int(pg.c[..., 1].sum()) for pg in a._level(0).all().values())
     print(f"{RUNS} runs x {len(days):,} days x {N:,} cells, decimal mask={masked}: level 0 {mb(lv0)}, "
@@ -128,8 +128,8 @@ for stem, label, ps in (("mask", "-0.0 masked", pipes),
     with weft.create(p, grid_file=grid) as f:
         f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
                        overview="mean", pipelines=ps).append({"run": list(range(RUNS))}, cube)
-    weft.compact(p)
-    with weft.open(p) as f:
+    weft.compact(p, grids=grid)
+    with weft.open(p, grids=grid) as f:
         lv0 = sum(int(pg.c[..., 1].sum()) for pg in f["temp"]._level(0).all().values())
     print(f"{RUNS} runs x {len(days):,} days x {N:,} cells around 5 C ({n_neg:,} -0.0 values), {label}: "
           f"level 0 {mb(lv0)}")

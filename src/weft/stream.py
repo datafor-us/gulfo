@@ -5,7 +5,6 @@ from __future__ import annotations
 import bisect
 import json
 import math
-import os
 import struct
 import zlib
 from dataclasses import dataclass
@@ -16,8 +15,7 @@ import zstandard
 
 from . import codecs, table
 from . import container as C
-from .file import _axis_values
-from .grid import read_grid
+from .file import _axis_values, _resolve_grid
 
 
 @dataclass
@@ -100,12 +98,13 @@ def _read_exact(f, n):
     return b
 
 
-def iter_stream(f, grid=None, base_dir=None, decode=True):
+def iter_stream(f, grids=None, decode=True):
     """Yield events from a binary file object read strictly sequentially.
 
-    ``grid`` supplies the grid when the stream references an external grid file; otherwise
-    ``href`` is resolved against ``base_dir``. A chunk key can appear more than once (after
-    appends), and slices write parts of chunks: apply CHNK and SLCE events in order.
+    ``grids`` finds the grid when the stream references it by fingerprint, as in
+    ``open_file`` (a grid object, a grid file, a directory of them, a mapping, ...). A chunk
+    key can appear more than once (after appends), and slices write parts of chunks: apply
+    CHNK and SLCE events in order.
     """
     head = _read_exact(f, C.HEADER_SIZE)
     C.unpack_header(head)
@@ -130,16 +129,8 @@ def iter_stream(f, grid=None, base_dir=None, decode=True):
         if rtype == b"BLOB":
             blobs.add(pos, rh + payload)
         elif rtype == b"GRID":
-            gdef = json.loads(payload)
-            if "href" in gdef:
-                if grid is None:
-                    from .file import open_file
-                    gf = open_file(os.path.join(base_dir or ".", gdef["href"]))
-                    grid = gf.grid
-                if grid.fingerprint != gdef["fingerprint"]:
-                    raise C.FormatError("external grid fingerprint does not match")
-            else:
-                grid = read_grid(gdef, blobs)
+            # a reference's grid reader stays open while the events are used
+            grid, _ = _resolve_grid(json.loads(payload), blobs, grids)
             yield GridEvent(grid)
         elif rtype == b"SCHM":
             meta = json.loads(payload)
@@ -200,10 +191,10 @@ def _peek_end(f):
     raise ValueError("stream must support peek() or seek()")
 
 
-def read_stream(f, grid=None, base_dir=None):
+def read_stream(f, grids=None):
     """Assemble a whole stream into memory: (grid, {array name: {catalog, axes, levels}})."""
     out, grid_obj = {}, None
-    for ev in iter_stream(f, grid, base_dir):
+    for ev in iter_stream(f, grids):
         if isinstance(ev, GridEvent):
             grid_obj = ev.grid
         elif isinstance(ev, SchemaEvent):

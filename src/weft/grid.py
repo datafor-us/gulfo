@@ -779,5 +779,91 @@ class IrregularGrid:
         return f"IrregularGrid({self.counts[0]} cells, {self.crs}, overview counts={self.counts[1:]})"
 
 
+class SubsetGrid:
+    """Some level-0 cells of an irregular ``grid``, given by their storage ``indexes``
+    (strictly increasing), as used by a file that stores arrays over those cells only (SPEC
+    §1.5). It has no overview levels. Cell ``i`` of the subset is cell ``indexes[i]`` of the
+    grid; the fingerprint is the grid's."""
+    type = "subset"
+
+    def __init__(self, grid: IrregularGrid, indexes):
+        if not isinstance(grid, IrregularGrid):
+            raise TypeError("a cell subset needs an irregular grid")
+        idx = np.asarray(indexes, np.int64)
+        if idx.ndim != 1 or len(idx) == 0:
+            raise ValueError("a cell subset needs at least one cell")
+        if (np.diff(idx) <= 0).any():
+            raise ValueError("subset cells must be strictly increasing storage indexes")
+        if idx[0] < 0 or idx[-1] >= grid.counts[0]:
+            raise ValueError("subset cells out of range")
+        self.grid = grid
+        self.indexes = idx
+        self.crs = grid.crs
+        self.fingerprint = grid.fingerprint
+        self.counts = [len(idx)]
+        self.levels = 0
+        self.spatial_dims = ("cell",)
+
+    def spatial_shape(self, level=0):
+        return (len(self.indexes),)
+
+    def mask(self, level=0):
+        return None
+
+    def _check(self, level):
+        if level:
+            raise ValueError("a cell subset has no overview levels")
+
+    def column(self, name, level=0) -> np.ndarray:
+        self._check(level)
+        return self.grid.column_at(name, self.indexes)
+
+    def column_at(self, name, rows, level=0) -> np.ndarray:
+        self._check(level)
+        return self.grid.column_at(name, self.indexes[np.asarray(rows, np.int64)])
+
+    def ids(self, level=0) -> np.ndarray:
+        return self.column("id", level)
+
+    def area(self, level=0) -> np.ndarray:
+        return self.column("area", level)
+
+    def geometries(self, level=0) -> np.ndarray:
+        self._check(level)
+        return self.grid.geometries(0)[self.indexes]
+
+    def _positions(self, full):
+        """Subset positions of the grid's storage indexes ``full``, and which are in the subset."""
+        pos = np.clip(np.searchsorted(self.indexes, full), 0, len(self.indexes) - 1)
+        return pos, self.indexes[pos] == full
+
+    def index_of(self, ids, level=0) -> np.ndarray:
+        self._check(level)
+        pos, ok = self._positions(self.grid.index_of(ids))
+        if not ok.all():
+            bad = np.atleast_1d(np.asarray(ids, np.int64))[~ok]
+            raise KeyError(f"cell ids not in the subset: {bad[:10].tolist()}")
+        return pos
+
+    def cells_in_bbox(self, bbox, level=0) -> np.ndarray:
+        self._check(level)
+        pos, ok = self._positions(self.grid.cells_in_bbox(bbox))
+        return pos[ok]
+
+    def cell_at(self, x, y, level=0) -> int | None:
+        self._check(level)
+        c = self.grid.cell_at(x, y)
+        if c is None:
+            return None
+        pos, ok = self._positions(np.array([c]))
+        return int(pos[0]) if ok[0] else None
+
+    def aggregate(self, *a, **k):
+        raise ValueError("a cell subset has no overview levels")
+
+    def __repr__(self):
+        return f"SubsetGrid({len(self.indexes)} of {self.grid.counts[0]} cells, {self.crs})"
+
+
 def read_grid(d: dict, reader: C.Reader):
     return {"regular": RegularGrid, "irregular": IrregularGrid}[d["type"]].read(d, reader)

@@ -71,6 +71,11 @@ def unzstd(b):
     return zstandard.ZstdDecompressor().decompress(b)
 
 
+def grids_of(root, case):
+    """A case's grids, {fingerprint: path relative to the corpus}, as {fingerprint: path}."""
+    return {fp: os.path.join(root, rel) for fp, rel in case.get("grids", {}).items()}
+
+
 class Out:
     """Where a corpus is written: files/, expected/ and the case list."""
 
@@ -104,8 +109,11 @@ class Out:
 
 
 def grid_json(out: Out, stem: str, reader: C.Reader, gdef: dict, g) -> dict:
-    if "href" in gdef:
-        return {"href": gdef["href"], "fingerprint": gdef["fingerprint"]}
+    if "type" not in gdef:  # a reference (§1.5): the grid itself is checked through its own file
+        exp = {"fingerprint": gdef["fingerprint"]}
+        if "cells" in gdef:
+            exp["cells"] = np.frombuffer(unzstd(reader.record(gdef["cells"])), "<i4").tolist()
+        return exp
     exp = {"type": gdef["type"], "fingerprint": gdef["fingerprint"], "levels": []}
     n = g.levels + 1
     for lv in range(n):
@@ -130,12 +138,12 @@ def grid_json(out: Out, stem: str, reader: C.Reader, gdef: dict, g) -> dict:
     return exp
 
 
-def file_json(out: Out, stem: str, path: str) -> dict:
+def file_json(out: Out, stem: str, path: str, grids=None) -> dict:
     """Everything a reader must decode from a file."""
     reader = C.open_reader(path)
     man = C.read_manifest(reader)["manifest"]
     exp = {"arrays": {}}
-    with weft.open(path) as f:
+    with weft.open(path, grids=grids) as f:
         exp["grid"] = grid_json(out, stem, reader, man["grid"], f.grid)
         for name, m in man["arrays"].items():
             a = f[name]
@@ -153,11 +161,11 @@ def file_json(out: Out, stem: str, path: str) -> dict:
     return exp
 
 
-def collection_json(out: Out, stem: str, path: str) -> dict:
+def collection_json(out: Out, stem: str, path: str, grids=None) -> dict:
     reader = C.open_reader(path)
     ci = C.read_manifest(reader)["manifest"]["collection"]
     exp = {"members": [m["path"] for m in ci["members"]], "arrays": {}}
-    with weft.open_collection(path) as c:
+    with weft.open_collection(path, grids=grids) as c:
         for name, d in ci["arrays"].items():
             a = c[name]
             exp["arrays"][name] = {
@@ -315,20 +323,33 @@ def topology(out: Out, rng):
     v = np.stack([base + np.round(np.sin(np.arange(30) / 5)[:, None] * k, 2) for k in (1, 2, 3)]).astype("float32")
     v[1, :, :10] = rng.random((30, 10)).astype("float32")  # noise: not decimal
     v[2, 12:15, 20:25] = np.nan
+    grids = {g.fingerprint: gp}
+    case_grids = {g.fingerprint: "files/topo.grid.weft"}
     p = out.file("topo.weft")
     with weft.create(p, grid_file=gp) as f:
         a = f.create_array("v", "float32", axes={"day": days}, chunks=(1, 10, 64), overview="mean")
         a.append({"scenario": ["low", "mid", "high"], "n": [1, 2, 3]}, None)
         a.write(v[:2], entry=0)
     for s in range(0, 30, 10):
-        with weft.open(p, "a") as f:
+        with weft.open(p, "a", grids=grids) as f:
             f["v"].write(v[2:, s : s + 10], entry=2, day=s)
-    with weft.open(p) as f:
+    with weft.open(p, grids=grids) as f:
         assert np.array_equal(f["v"].read().data, v, equal_nan=True)
-    out.case(name="topology_data", kind="file", path="files/topo.weft",
-             about="float32 data on an external topology grid; date32 axis; one entry filled over three "
-                   "sessions (slices); NaN values",
-             expect=out.json("topo.json", file_json(out, "topo", p)))
+    out.case(name="topology_data", kind="file", path="files/topo.weft", grids=case_grids,
+             about="float32 data on an external topology grid, referenced by fingerprint; date32 axis; one "
+                   "entry filled over three sessions (slices); NaN values",
+             expect=out.json("topo.json", file_json(out, "topo", p, grids)))
+
+    with weft.open(gp) as gf:
+        pick = np.arange(3, n, 5)[:25]  # no draws from rng: the later cases stay as they were
+        q = out.file("topo_subset.weft")
+        with weft.create(q, grid_file=gf.grid, cells=gf.grid.ids()[pick]) as f:
+            f.create_array("v", "float32", axes={"day": days[:7]}, chunks=(2, 7, 16), overview="mean").append(
+                {"scenario": ["low", "mid", "high"]}, v[:, :7, pick])
+    out.case(name="topology_subset", kind="file", path="files/topo_subset.weft", grids=case_grids,
+             about="float32 data on 25 cells of the external topology grid (a cell subset: level 0 only, "
+                   "spatial chunks over the subset's cells, the last one partial) (§1.5)",
+             expect=out.json("topo_subset.json", file_json(out, "topo_subset", q, grids)))
 
 
 def polygons(out: Out, rng):
@@ -421,7 +442,8 @@ def grid_mismatch(out: Out, rng):
     os.remove(gp)
     weft.write_grid(gp, g2).close()
     out.case(name="grid_mismatch", kind="error", path="files/mismatch.weft", stage="open",
-             about="the external grid's fingerprint differs from the one the data file records (§1.5)")
+             grids={g1.fingerprint: "files/mismatch.grid.weft"},
+             about="the grid file given for the fingerprint the data file references holds another grid (§1.5)")
 
 
 def collections(out: Out, rng):
@@ -441,28 +463,31 @@ def collections(out: Out, rng):
     member("c0.weft", [10, 11], d[:2], 6)
     member("c1.weft", [12], d[2:3], 6)
     member("c2.weft", [13, 14], d[3:], 4)  # runs still in progress: a shorter sorted axis
+    grids = {g.fingerprint: gp}
+    case_grids = {g.fingerprint: "files/cgrid.grid.weft"}
     idx = out.file("c.weftc")
-    weft.write_collection_index(idx, [out.file(f"c{i}.weft") for i in range(3)])
-    with weft.open_collection(idx) as c:
+    weft.write_collection_index(idx, [out.file(f"c{i}.weft") for i in range(3)], grids=grids)
+    with weft.open_collection(idx, grids=grids) as c:
         exp = np.where(mask, d, -1)
         exp[3:, 4:] = -1
         assert np.array_equal(c["elev"].read().data, exp)
-    out.case(name="collection", kind="collection", path="files/c.weftc",
+    out.case(name="collection", kind="collection", path="files/c.weftc", grids=case_grids,
              about="collection index over three members sharing an external grid; one member's sorted "
                    "axis is a prefix of the others' (§8)",
-             expect=out.json("c.json", collection_json(out, "c", idx)))
+             expect=out.json("c.json", collection_json(out, "c", idx, grids)))
 
     member("s0.weft", [20, 21], d[:2], 6)
     member("s1.weft", [22], d[2:3], 6)
     sidx = out.file("stale.weftc")
-    weft.write_collection_index(sidx, [out.file("s0.weft"), out.file("s1.weft")])
-    with weft.open(out.file("s0.weft"), "a") as f:  # rewritten values: the index stays valid
+    weft.write_collection_index(sidx, [out.file("s0.weft"), out.file("s1.weft")], grids=grids)
+    with weft.open(out.file("s0.weft"), "a", grids=grids) as f:  # rewritten values: the index stays valid
         f["elev"].write(np.full((1, 2, 5, 5), 7, "int32"), entry=1, window_origin=(10, 10), year=1)
-    with weft.open(out.file("s1.weft"), "a") as f:  # a new entry: the index is stale for s1
+    with weft.open(out.file("s1.weft"), "a", grids=grids) as f:  # a new entry: the index is stale for s1
         f["elev"].append({"run": [23], "tag": ["r23"]}, d[3:4])
-    with weft.open(out.file("s0.weft")) as f:
+    with weft.open(out.file("s0.weft"), grids=grids) as f:
         s0 = f["elev"].read().data
     out.case(name="collection_stale", kind="collection_stale", path="files/stale.weftc", array="elev",
+             grids=case_grids,
              about="after indexing, s0.weft had values rewritten (its footer moved but its entries and "
                    "axes didn't, so the index still holds) and s1.weft gained an entry (the index is "
                    "stale for it). Collection entries 0-1 must read s0's new values; reading entry 2 "
@@ -623,11 +648,12 @@ def check(root) -> list[str]:
         for case in cases:
             path = os.path.join(root, case["path"])
             name, kind = case["name"], case["kind"]
+            grids = grids_of(root, case)
             try:
                 if kind == "file":
                     with open(os.path.join(root, case["expect"])) as fh:
                         want = json.load(fh)
-                    got = file_json(scratch, name, path)
+                    got = file_json(scratch, name, path, grids)
                     for arr, a in got["arrays"].items():
                         for lv, rel in enumerate(a.pop("data")):
                             if not _same(np.load(os.path.join(tmp, rel)), np.load(os.path.join(root, want["arrays"][arr]["data"][lv]))):
@@ -644,13 +670,13 @@ def check(root) -> list[str]:
                 elif kind == "collection":
                     with open(os.path.join(root, case["expect"])) as fh:
                         want = json.load(fh)
-                    with weft.open_collection(path) as c:
+                    with weft.open_collection(path, grids=grids) as c:
                         for arr, a in want["arrays"].items():
                             for lv, rel in enumerate(a["data"]):
                                 if not _same(c[arr].read(level=lv).data, np.load(os.path.join(root, rel))):
                                     fails.append(f"{name}: {arr} level {lv} data")
                 elif kind == "collection_stale":
-                    with weft.open_collection(path) as c:
+                    with weft.open_collection(path, grids=grids) as c:
                         a = c[case["array"]]
                         if not _same(a.read(entries=case["readable"]["entries"]).data,
                                      np.load(os.path.join(root, case["readable"]["data"]))):
@@ -662,14 +688,14 @@ def check(root) -> list[str]:
                             pass
                 elif kind == "error":
                     try:
-                        with weft.open(path) as f:
+                        with weft.open(path, grids=grids) as f:
                             if case["stage"] == "read":
                                 f[case["array"]].read(level=case["level"])
                         fails.append(f"{name}: no error")
                     except C.FormatError:
                         if case["stage"] == "read":
                             try:
-                                weft.open(path).close()
+                                weft.open(path, grids=grids).close()
                             except C.FormatError:
                                 fails.append(f"{name}: failed to open, but only reading should fail")
                 elif kind == "journal":

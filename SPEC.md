@@ -65,9 +65,13 @@ An axis is a name, a one-column table (§2.5) of **values** (integers, dates, ti
 
 Extending an axis appends values at the end and never moves existing positions, so chunks already written stay valid (§2.3, §4.2).
 
-### 1.5 External grids
+### 1.5 External grids and cell subsets
 
-A grid can be embedded in the data file or stored in a separate **grid file**: a weft file with a grid and no arrays. A data file that uses an external grid records the grid file's `href` (a relative path or URL) and the grid's **fingerprint** (§3.6). Readers MUST check that the referenced grid's fingerprint matches, because storage order and overview definitions have to be identical.
+A grid can be embedded in the data file or stored in a separate **grid file**: a weft file with a grid and no arrays. A data file that uses an external grid references it by the grid's **fingerprint** (§3.6) alone (§3.7). The file doesn't say where the grid is: the application does, from a library (§8.3), a directory of grid files or its own configuration. Readers MUST check that the grid they find has the referenced fingerprint, because storage order and overview definitions have to be identical, and MUST fail if they can't find one. Any weft file that embeds the grid can serve as its grid file.
+
+Without a location in the file, a reference doesn't break when files move, are served from another host, or are sent as an HTTP response from a temporary path.
+
+A reference to an irregular grid MAY name a **cell subset**: some of the grid's level-0 cells, in storage order. The file's arrays then cover those cells only. The spatial dimension `cell` has one position per subset cell, position `i` being the subset's `i`-th cell, and arrays have no overview levels (`overview.levels` is 0). A response to a query for a few hundred cells can then name its cells exactly, without carrying the grid or padding the arrays to every cell of it.
 
 ### 1.6 Overviews of arrays
 
@@ -181,7 +185,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 {
   "format": "weft",
   "version": [0, 1],
-  "grid": { ... } | {"href": "zones_v001.weft", "fingerprint": "sha256:..."},
+  "grid": { ... } | {"fingerprint": "sha256:..."},
   "arrays": {
     "sal": {
       "id": 0,
@@ -213,7 +217,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 - `index[k]` points to the page directory BLOB of overview level `k`, which locates its chunk and slice indexes (§4.6).
 - `extent` points to a BLOB of zstd-compressed `int64` values with shape `(entries, max(1, axes), 2)`: for each entry and axis, the half-open range `[first, last + 1)` of positions written, or `(0, 0)` if nothing has been written. It is a hull: positions inside it that were never written read as fill. An array without axes stores `(0, 1)` for written entries.
 
-**Placement.** At each commit, writers SHOULD write every BLOB that opening the file needs immediately before the FOOT record: the axis values, catalog, extent and page directories of every array, and the index pages the commit changed. This includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Index pages a commit didn't change stay where they were written. Compaction (§4.3) keeps this order. A remote reader can then open a file with one read of its last few hundred kilobytes (§6.1). The grid is the exception: an embedded grid's BLOBs stay where they were written, and an external grid is a separate file.
+**Placement.** At each commit, writers SHOULD write every BLOB that opening the file needs immediately before the FOOT record: the axis values, catalog, extent and page directories of every array, and the index pages the commit changed. This includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Index pages a commit didn't change stay where they were written. Compaction (§4.3) keeps this order. A remote reader can then open a file with one read of its last few hundred kilobytes (§6.1). The grid is the exception: an embedded grid's BLOBs and a cell subset's `cells` BLOB stay where they were written, before the `GRID` record (§7), and an external grid is a separate file.
 
 ### 2.5 Tables
 
@@ -362,6 +366,20 @@ The writer computes the fingerprint and stores it in the grid definition's `fing
 - *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `index`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of hex SHA-256 digests of the BLOB payloads in order: level-0 `cells` (then `arcs` for topology, then `index` if present), then each level's `parent`, `cells` (`arcs`, `index`).
 
 Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), applied after replacing non-finite floats with the strings `"NaN"`, `"Infinity"` and `"-Infinity"`: keys sorted by UTF-16 code units, no whitespace, UTF-8, strings escaping only `"`, `\` and control characters, and numbers as ECMAScript writes them (`1e-7`, `500000`, `0.25`, `1e+21`). Integers in a definition MUST be at most 2^53 in magnitude. Two grids with the same fingerprint have identical storage order and overview hierarchy.
+
+### 3.7 Grid references
+
+A manifest `grid` entry without `type` is a reference to an external grid (§1.5):
+
+```json
+"grid": {"fingerprint": "sha256:...", "count": 40, "cells": {"offset": 64, "length": 92}}
+```
+
+- `fingerprint` is the referenced grid's (§3.6).
+- `cells` (optional, irregular grids only) makes the file a cell subset. It points to a BLOB of zstd-compressed little-endian `int32` level-0 storage indexes into the grid, strictly increasing; `count` is how many. Readers MUST reject a subset whose indexes aren't strictly increasing or lie outside the grid's level-0 cells, and one whose arrays have overview levels.
+- The fingerprint identifies the grid, not the subset: files on different subsets of a grid reference the same fingerprint.
+
+The `GRID` record (§7) holds the same JSON as the manifest entry.
 
 ---
 
@@ -530,7 +548,7 @@ A collection is how a dataset too large for one file is partitioned, for example
 
 Members MUST have:
 
-- the same grid fingerprint;
+- the same grid fingerprint, and none on a cell subset (§1.5);
 - for each array name present in several members: the same dtype, fill value, catalog schema (column names, order and types), and axes (names, dtypes, sortedness, in the same order).
 
 Axis values MUST agree. For a **sorted** axis, every member's values MUST be a prefix of the longest member's: a member whose runs haven't reached their last year yet has a shorter axis, and positions past its end read as fill. A **categorical** axis MUST be identical in every member. Chunk shapes, pipelines and overview depth MAY differ; a collection offers the overview levels that every member has.
@@ -545,7 +563,7 @@ Choosing the partition (guidance, not normative):
 A **collection index** is an optional weft file (suggested extension `.weftc`) that lets a reader find entries without opening every member. It has a GRID record and a footer like any weft file. Its manifest has no arrays (`"arrays": {}`). It has an extra `"collection"` key:
 
 ```jsonc
-"grid": {"href": "dem_grid.weft", "fingerprint": "sha256:..."},
+"grid": {"fingerprint": "sha256:..."},
 "arrays": {},
 "collection": {
   "members": [
@@ -570,6 +588,7 @@ A **collection index** is an optional weft file (suggested extension `.weftc`) t
 - `catalog` is the union catalog in collection entry order. It has two extra columns: `__member` (index into `members`) and `__entry` (the entry index within that member).
 - `axes` holds the collection's axis values (the longest member's, for sorted axes).
 - `footer` records each member's committed footer pointer and crc (from its header) when the index was written.
+- `grid` references the members' grid by fingerprint (§3.7). A reader finds it as for any reference, or uses a member that embeds it.
 
 The members are authoritative and the index is a cache. A reader opening a member SHOULD compare the member's header footer pointer with the recorded one. If they differ, the member was appended to or compacted since the index was written. The index is still valid for that member if the member's entry counts are unchanged and each of its axes is still a prefix of the index's axis values. Otherwise the reader MUST NOT trust the index for that member and SHOULD report that the index needs rewriting.
 
@@ -586,10 +605,11 @@ A reader MUST NOT read a member through the recorded footer without checking the
 - Tables in weft's own encoding (§2.5) instead of Apache Parquet and Arrow IPC, for catalogs, axis values, `CATL` rows, grid cell tables and the collection index.
 - Slices (`SLCE`, §2.3, §4.2, §4.6): writes that fill part of a chunk no longer rewrite it; compaction merges them into chunks.
 - Paged chunk and slice indexes (§4.6): one page per entry chunk, located by a page directory per level, so a commit rewrites only the pages it changed and a read loads only the pages it needs.
+- Grid references by fingerprint only (§1.5, §3.7), instead of an `href` and a fingerprint, so references survive moves; the reader finds the grid. Cell subsets: a file whose arrays cover some cells of an irregular grid.
 
 ### Planned
 
-- A **library** (§8.3): a JSON file listing the datasets under a directory or URL prefix (files, collection indexes, grids) so a client can browse them without opening each one. Each record has an `href`, a kind, a human-readable `title` and `description` (copied from the file's manifest `attrs`, which stay authoritative), the grid (fingerprint, CRS, cell count, levels, bounding box in its CRS and in WGS84), each array (dtype, units, axes with first and last values, entry count, catalog columns, and the distinct values of small categorical columns), and the footer pointer, size and update time, so a stale record can be detected. Libraries can link to child libraries. Field names follow STAC where they overlap, so a STAC export is mechanical. Proposed name: `weft-library.json` at the prefix, so a client can find it without a listing.
+- A **library** (§8.3): a JSON file listing the datasets under a directory or URL prefix (files, collection indexes, grids) so a client can browse them without opening each one. Each record has an `href`, a kind, a human-readable `title` and `description` (copied from the file's manifest `attrs`, which stay authoritative), the grid (fingerprint, CRS, cell count, levels, bounding box in its CRS and in WGS84), each array (dtype, units, axes with first and last values, entry count, catalog columns, and the distinct values of small categorical columns), and the footer pointer, size and update time, so a stale record can be detected. Libraries can link to child libraries. Grid records map fingerprints to grid files, which is how a client resolves a file's grid reference (§1.5). Field names follow STAC where they overlap, so a STAC export is mechanical. Proposed name: `weft-library.json` at the prefix, so a client can find it without a listing.
 
 ### Open questions
 

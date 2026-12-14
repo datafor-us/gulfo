@@ -13,6 +13,8 @@ The reference writer is deterministic, so a rebuild reproduces these files byte 
 
 Every case has a `name`, a `kind`, a `path` relative to this directory and an `about` line saying what it exercises. Some cases modify files (journal replay), so readers should run each case on a copy.
 
+A case whose files reference their grid by fingerprint (§1.5) has `grids`: `{"<fingerprint>": "<grid file path relative to this directory>"}`, which is where the reader should find each grid, as a library would tell it. A reader must check that the grid file it opens has that fingerprint.
+
 | `kind` | What a reader must do |
 |---|---|
 | `file` | Open `path` and decode everything in `expect` (below). |
@@ -42,6 +44,6 @@ Every case has a `name`, a `kind`, a `path` relative to this directory and an `a
 
 - **Arrays** are `.npy` files with the array's dtype (`bool` as `|b1`), little-endian, C order. Compare floats bit for bit, so NaN payloads and -0.0 count.
 - **Tables** are `{"<column>": {"type": "<table type>", "values": [...]}}` (§2.5). Values are JSON: `null` for nulls, `"NaN"`, `"Infinity"` and `"-Infinity"` for non-finite floats, lowercase hex for `binary`, the stored integer for `date32`, `timestamp[u]` and `duration[u]`, and nested lists for `list<T>`.
-- **The grid** is `{"href", "fingerprint"}` for a data file with an external grid; the grid file is its own case. An embedded grid or a grid file gives `type`, `fingerprint` (readers should recompute it, §3.6) and `levels`, one per level, 0 first:
+- **The grid** is `{"fingerprint"}` for a data file that references its grid; the grid file is its own case. A reference to a cell subset adds `"cells"`: the subset's level-0 storage indexes into that grid, in order. The arrays' `shape` and `data` then cover those cells only. An embedded grid or a grid file gives `type`, `fingerprint` (readers should recompute it, §3.6) and `levels`, one per level, 0 first:
   - regular: `{"shape": [h, w], "mask": "expected/....npy" | null}`;
   - irregular: `{"count", "cells": <table>, "parent": [...] (levels ≥ 1), "geometry": [...] (topology only)}`. `cells` includes `faces` (topology) or the WKB `geometry` column (polygons). `geometry` gives each cell's decoded polygons as `null` or a list of polygons, each a list of rings (exterior first), each a list of `[x, y]` coordinates with the closing vertex repeated, in the order the faces list them. Coordinates are bit-exact (§3.5).

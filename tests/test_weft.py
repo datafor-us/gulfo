@@ -443,23 +443,92 @@ def test_canonical_json():
 
 def test_external_grid_and_fingerprint(tmp_path):
     g, _ids, _ = irregular_grid(300)
-    gp = tmp_path / "grid.weft"
+    gp = tmp_path / "grids" / "grid.weft"
+    gp.parent.mkdir()
     weft.write_grid(gp, g).close()
     p = tmp_path / "d.weft"
     with weft.create(p, grid_file=gp) as f:
         f.create_array("v", "int32", chunks=(1, 300), fill_value=-9999).append(
             {"k": [1]}, np.arange(300, dtype="int32").reshape(1, 300))
-    with weft.open(p) as f:
-        assert f.grid.fingerprint == g.fingerprint
-        assert f.grid_def == {"href": "grid.weft", "fingerprint": g.fingerprint}
-        assert f["v"].read().data.ravel().tolist() == list(range(300))
+    # the reference is the fingerprint alone; the reader says where grids are
+    with pytest.raises(weft.GridNotFound):
+        weft.open(p)
+    with weft.open(gp) as gf:
+        sources = [gp, str(gp.parent), {g.fingerprint: gp}, gf.grid, lambda fp: gp, weft.Grids(tmp_path, gp.parent)]
+        for src in sources:
+            with weft.open(p, grids=src) as f:
+                assert f.grid.fingerprint == g.fingerprint
+                assert f.grid_def == {"fingerprint": g.fingerprint}
+                assert f["v"].read().data.ravel().tolist() == list(range(300))
     # data file is much smaller than the grid file
     assert p.stat().st_size < gp.stat().st_size / 5
-    # a different grid with the same href is rejected
+    # a different grid: skipped when found by path or directory scan, an error when named for the fingerprint
     g2, _, _ = irregular_grid(300)
     weft.write_grid(gp, g2).close()
+    with pytest.raises(weft.GridNotFound):
+        weft.open(p, grids=gp)
+    with pytest.raises(weft.GridNotFound):
+        weft.open(p, grids=gp.parent)
     with pytest.raises(C.FormatError):
-        weft.open(p)
+        weft.open(p, grids={g.fingerprint: gp})
+    with pytest.raises(ValueError):
+        weft.create(tmp_path / "x.weft", grid_file=p)  # p references its grid; it doesn't embed one
+
+
+def test_cell_subset(tmp_path):
+    g, _ids, _geoms = irregular_grid(300)
+    gp = tmp_path / "grid.weft"
+    weft.write_grid(gp, g).close()
+    with weft.open(gp) as gf:
+        full = gf.grid
+        store = full.ids()
+        pick = np.sort(RNG.choice(300, 40, replace=False))  # storage indexes
+        sub_ids = store[pick]
+        p = tmp_path / "s.weft"
+        with pytest.raises(ValueError):
+            weft.create(p, grid_file=gp, cells=sub_ids[::-1])  # not in storage order
+        with pytest.raises(KeyError):
+            weft.create(p, grid_file=gp, cells=[-5])
+        data = RNG.integers(0, 100, (3, 2, 40)).astype("int32")
+        with weft.create(p, grid_file=full, cells=sub_ids) as f:
+            a = f.create_array("v", "int32", axes={"t": [0, 1]}, chunks=(2, 2, 16), fill_value=-1, overview="mean")
+            a.append({"k": [1, 2, 3]}, data)
+            assert a.levels == 0 and a.shape() == (3, 2, 40)
+        with pytest.raises(weft.GridNotFound):
+            weft.open(p)
+        with weft.open(p, grids=full) as f:
+            assert f.grid_def["fingerprint"] == full.fingerprint and f.grid_def["count"] == 40
+            sg = f.grid
+            assert isinstance(sg, weft.SubsetGrid) and np.array_equal(sg.indexes, pick)
+            assert np.array_equal(sg.ids(), sub_ids) and np.array_equal(sg.area(), full.area()[pick])
+            a = f["v"]
+            assert np.array_equal(a.read().data, data)
+            s = a.read(cells=sub_ids[[7, 3]], t=1)
+            assert np.array_equal(s.data[:, 0], data[:, 1][:, [7, 3]])
+            with pytest.raises(KeyError):
+                a.read(cells=[store[np.setdiff1d(np.arange(300), pick)[0]]])
+            bbox = (1000, 1000, 3000, 3000)
+            hit = sg.cells_in_bbox(bbox)
+            assert np.array_equal(pick[hit], np.intersect1d(full.cells_in_bbox(bbox), pick))
+            x, y = shapely.get_coordinates(shapely.point_on_surface(sg.geometries()[5]))[0]
+            assert sg.cell_at(x, y) == 5
+        # sequential reading resolves the reference the same way
+        with open(p, "rb") as fh:
+            grid, res = read_stream(fh, grids=gp)
+        assert isinstance(grid, weft.SubsetGrid) and np.array_equal(res["v"]["levels"][0], data)
+        # compaction keeps the subset's cells BLOB
+        with weft.open(p, "a", grids=gp) as f:
+            f["v"].append({"k": [4]}, data[:1])
+        weft.compact(p, grids=gp)
+        with weft.open(p, grids=gp) as f:
+            assert np.array_equal(f.grid.indexes, pick)
+            assert np.array_equal(f["v"].read().data, np.concatenate([data, data[:1]]))
+        # a subset is not a collection member
+        with weft.create(tmp_path / "w.weft", grid_file=gp) as f:
+            f.create_array("v", "int32", axes={"t": [0, 1]}, chunks=(2, 2, 16), fill_value=-1).append(
+                {"k": [9]}, np.zeros((1, 2, 300), "int32"))
+        with pytest.raises(weft.CollectionError):
+            weft.open_collection([tmp_path / "w.weft", p], grids=gp)
 
 
 # ---------------------------------------------------------------- streaming
@@ -794,24 +863,24 @@ def test_collection_union_read_and_index(tmp_path):
     exp[3:, 4:] = -1
     members = sorted(tmp_path.glob("m*.weft"))
 
-    with weft.open_collection(str(tmp_path / "m*.weft")) as c:
+    with weft.open_collection(str(tmp_path / "m*.weft"), grids=gp) as c:
         a = c["elev"]
         assert a.shape() == (5, 6, 70, 90) and a.catalog["run"].to_list() == [10, 11, 12, 13, 14]
         assert np.array_equal(a.read().data, exp)
         s = a.read(run=[14, 11], year=(2023, 2025), window=(10, 20, 30, 45))
         assert np.array_equal(s.data, exp[[1, 4]][:, 3:6, 10:20, 30:45])
         assert a.members(run=13)["member_entry"].to_list() == [0]
-        with weft.open(members[0]) as f:
+        with weft.open(members[0], grids=gp) as f:
             assert np.array_equal(a.read(run=[10, 11], level=2).data, f["elev"].read(level=2).data)
         ext = a.extent()
         assert ext["year_last"].to_list() == [2025, 2025, 2025, 2023, 2023]
 
     idx = tmp_path / "elev.weftc"
-    weft.write_collection_index(idx, members)
+    weft.write_collection_index(idx, members, grids=gp)
     h = C.read_manifest(C.open_reader(str(idx)))
     sig = h["manifest"]["collection"]["arrays"]["elev"]["signature"]
     assert sig["catalog"] == [["run", "int64"]] and sig["axes"] == [["year", "int64", True]]  # table types
-    with weft.open_collection(idx, max_memory=1) as c:
+    with weft.open_collection(idx, grids=tmp_path, max_memory=1) as c:
         a = c["elev"]
         assert c.io_stats["files_open"] == 0  # the catalog comes from the index alone
         s = a.read(run=12, year=2021)
@@ -824,16 +893,16 @@ def test_collection_union_read_and_index(tmp_path):
         assert np.array_equal(s.data, exp[[1, 4]][:, 3:6])
 
     # a member that only gained years since the index was written is still fine ...
-    with weft.open(members[2], "a") as f:
+    with weft.open(members[2], "a", grids=gp) as f:
         f["elev"].extend_axis("year", yrs[4:])
         f["elev"].write(d[3:, 4:], year=4)
     exp[3:, 4:] = np.where(mask, d[3:, 4:], -1)
-    with weft.open_collection(idx) as c:
+    with weft.open_collection(idx, grids=gp) as c:
         assert np.array_equal(c["elev"].read().data, exp)
     # ... one that gained entries makes the index stale
-    with weft.open(members[1], "a") as f:
+    with weft.open(members[1], "a", grids=gp) as f:
         f["elev"].append({"run": [15]}, d[:1])
-    with weft.open_collection(idx) as c, pytest.raises(weft.CollectionError):
+    with weft.open_collection(idx, grids=gp) as c, pytest.raises(weft.CollectionError):
         c["elev"].read(run=12)
 
 
@@ -845,16 +914,16 @@ def test_collection_rejects_mismatches(tmp_path):
     _member(tmp_path / "a.weft", gp, [1], [2020, 2021], d)
     _member(tmp_path / "b.weft", gp, [2], [2020, 2022], d)  # not a prefix
     with pytest.raises(weft.CollectionError):
-        weft.open_collection([tmp_path / "a.weft", tmp_path / "b.weft"])
+        weft.open_collection([tmp_path / "a.weft", tmp_path / "b.weft"], grids=gp)
     with weft.create(tmp_path / "c.weft", grid_file=gp) as f:  # different catalog schema
         f.create_array("elev", "int32", axes={"year": [2020, 2021]}, chunks=(1, 2, 32, 32), fill_value=-1,
                        overview="mean").append({"run": ["x"]}, d)
     with pytest.raises(weft.CollectionError):
-        weft.open_collection([tmp_path / "a.weft", tmp_path / "c.weft"])
+        weft.open_collection([tmp_path / "a.weft", tmp_path / "c.weft"], grids=gp)
     g2 = weft.RegularGrid("EPSG:26915", [100, 0, 0, 0, -100, 7000], (70, 90), levels=2)
     weft.create(tmp_path / "d.weft", g2).close()
     with pytest.raises(weft.CollectionError):
-        weft.open_collection([tmp_path / "a.weft", tmp_path / "d.weft"])
+        weft.open_collection([tmp_path / "a.weft", tmp_path / "d.weft"], grids=gp)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -879,27 +948,28 @@ def test_http_reader_matches_local(http_dir):
     weft.write_grid(gp, g).close()
     data = RNG.integers(0, 1000, (3, 6, 70, 90)).astype("int32")
     _member(d / "m0.weft", gp, [10, 11, 12], np.arange(2020, 2026), data)
-    with weft.open(d / "m0.weft") as f:
+    with weft.open(d / "m0.weft", grids=gp) as f:
         local = f["elev"].read().data
         lv2 = f["elev"].read(level=2, year=2021).data
     log.clear()
-    with weft.open(url + "m0.weft", reader_options={"tail": 1 << 20}) as f:
+    grids = url + "grid.weft"
+    with weft.open(url + "m0.weft", grids=grids, reader_options={"tail": 1 << 20}) as f:
         opened = len(log)
         assert opened == 1 + 1  # one tail request for the member, one for the external grid
         a = f["elev"]
         assert np.array_equal(a.read().data, local)
         assert np.array_equal(a.read(level=2, year=2021).data, lv2)
         with pytest.raises(ValueError):
-            weft.open(url + "m0.weft", "a")
+            weft.open(url + "m0.weft", "a", grids=grids)
     # a small tail forces separate requests for the footer and the catalog/index blobs
     log.clear()
-    with weft.open(url + "m0.weft", reader_options={"tail": 64, "gap": 0, "workers": 1}) as f:
+    with weft.open(url + "m0.weft", grids=grids, reader_options={"tail": 64, "gap": 0, "workers": 1}) as f:
         s = f["elev"].read(run=11, year=2023, window=(0, 32, 0, 32))
         assert np.array_equal(s.data[0, 0], local[1, 3, :32, :32])
     assert all(r is not None and r.startswith("bytes=") for _, r in log)
     # collection index over HTTP
-    weft.write_collection_index(d / "c.weftc", [d / "m0.weft"])
-    with weft.open_collection(url + "c.weftc") as c:
+    weft.write_collection_index(d / "c.weftc", [d / "m0.weft"], grids=gp)
+    with weft.open_collection(url + "c.weftc", grids={g.fingerprint: grids}) as c:
         assert np.array_equal(c["elev"].read(run=12).data[0], local[2])
 
 
@@ -919,22 +989,22 @@ def test_http_reader_caches_and_splits_requests(http_dir):
     weft.write_grid(gp, g).close()
     data = RNG.integers(0, 1000, (3, 6, 70, 90)).astype("int32")
     _member(d / "m0.weft", gp, [10, 11, 12], np.arange(2020, 2026), data)
-    with weft.open(d / "m0.weft") as f:
+    with weft.open(d / "m0.weft", grids=gp) as f:
         local = f["elev"].read().data
     opts = {"tail": 64, "gap": 1 << 16, "max_request": 4096}
-    with weft.open(url + "m0.weft", reader_options=opts) as f:
+    with weft.open(url + "m0.weft", grids=gp, reader_options=opts) as f:
         log.clear()
         assert np.array_equal(f["elev"].read().data, local)
         n = len(log)
         assert n > 1  # a whole read is split into requests of at most max_request bytes
         assert np.array_equal(f["elev"].read().data, local)
         assert len(log) == n  # and read again from the cache
-    with weft.open(url + "m0.weft", reader_options={**opts, "cache": 0}) as f:
+    with weft.open(url + "m0.weft", grids=gp, reader_options={**opts, "cache": 0}) as f:
         f["elev"].read()  # loads the index pages, which are kept regardless
         log.clear()
         f["elev"].read()
         assert len(log) > 0
-    with weft.open(url + "m0.weft", max_memory=16 << 20, reader_options={"max_request": 4096}) as f:
+    with weft.open(url + "m0.weft", grids=gp, max_memory=16 << 20, reader_options={"max_request": 4096}) as f:
         assert f._reader.cache == 4 << 20 and f._reader.max_request == 4096  # options given win
         assert np.array_equal(f["elev"].read().data, local)
 

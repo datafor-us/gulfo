@@ -1,6 +1,6 @@
 # weft
 
-A single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files and append support.
+A single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
 
 - [SPEC.md](SPEC.md): format specification, draft 0.1
 - [src/weft](src/weft): Python prototype (reference reader/writer)
@@ -16,21 +16,25 @@ import numpy as np, weft
 from weft.grid import clean_coverage
 geoms = clean_coverage(shapely_geoms, quantum=1e-4)       # 0.1 mm
 grid = weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:32615")   # -> topology encoding
-weft.write_grid("zones_v001.weft", grid).close()
+weft.write_grid("grids/zones_v001.weft", grid).close()
 
-with weft.create("temp_daily.weft", grid_file="zones_v001.weft") as f:
+with weft.create("temp_daily.weft", grid_file="grids/zones_v001.weft") as f:
     # dims (entry, calendar_day, cell): the catalog identifies runs, axes are shared by all runs
     a = f.create_array("temp", "float32", axes={"calendar_day": days},
                        chunks=(1, 366, 256), overview="mean")
     a.append(catalog_df, values)            # values: (entries, days, cells)
 
-with weft.open("temp_daily.weft", "a") as f:  # later: more runs, or later years of existing runs
+# the data file references the grid by fingerprint only; the reader says where grids are
+# (a grid file, a directory of them, a {fingerprint: path or URL} mapping, a grid object, ...)
+grids = weft.Grids("grids/")
+
+with weft.open("temp_daily.weft", "a", grids=grids) as f:  # later: more runs, or later years
     f["temp"].append(more_catalog)                           # rows only; data comes later
     f["temp"].write(one_year, entry=4, calendar_day=366)     # region write at axis positions
     f["temp"].extent()                      # catalog + first/last day written per entry
-weft.compact("temp_daily.weft")             # once the run is complete: rewrites only the tail
+weft.compact("temp_daily.weft", grids=grids)  # once the run is complete: rewrites only the tail
 
-with weft.open("temp_daily.weft") as f:
+with weft.open("temp_daily.weft", grids=grids) as f:
     a = f["temp"]
     m = a.read(run_id=500, calendar_day=np.datetime64("2020-07-01"))   # map
     s = a.read(cells=[350])                                                     # ensemble series
@@ -50,6 +54,8 @@ a = f.create_array("damage", "float64",
 a.read(scenario_id=7, asset_type=[1, 3], calendar_year=2050)   # catalog columns and axes select alike
 a.extend_axis("asset_type", [6])                               # append values; existing chunks stay valid
 ```
+
+A file can also hold arrays over some cells of a grid only, such as the answer to a query for a few hundred cells: `weft.create(path, grid_file=grid, cells=ids)` with the cell ids in the grid's storage order (sort them by `grid.index_of(ids)`). It references the whole grid's fingerprint, lists its cells, and has no overview levels; `f.grid` is then a `weft.SubsetGrid`.
 
 For regular grids, use `weft.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. `weft.create(path, grid, stream=True)` writes a file that can be sent while it is written (an HTTP response, say): it only ever appends, and each `flush()` is a commit point that a cut-off copy still opens at. Streams are read with `weft.stream.iter_stream(fileobj)`.
 
@@ -105,13 +111,13 @@ The budget doesn't cover the catalog or the index pages read so far either. They
 When a single file would grow too large, or several writers produce data independently, write one file per run (or per scenario) on a shared grid file and read them as one:
 
 ```python
-c = weft.open_collection("depth/depth_*.weft")      # or a list of paths, or an index file / URL
+c = weft.open_collection("depth/depth_*.weft", grids="grids/")   # or a list of paths, or an index file / URL
 a = c["depth"]                                      # same select/read API as a single file
 a.read(run_id=501, window=(0, 512, 0, 512))         # reads only the member file holding run 501
 a.read(window=(4500, 4501, 9500, 9501))             # point series across every member, one array
 a.members()                                         # entry -> member path and member entry
-weft.write_collection_index("depth/depth.weftc", sorted(glob.glob("depth/depth_*.weft")))
-c = weft.open_collection("depth/depth.weftc")       # combined catalog + axes, opens in one read
+weft.write_collection_index("depth/depth.weftc", sorted(glob.glob("depth/depth_*.weft")), grids="grids/")
+c = weft.open_collection("depth/depth.weftc", grids="grids/")   # combined catalog + axes, opens in one read
 ```
 
 Splitting lets runs be written concurrently and compacted on their own. It isn't needed to keep opens or commits fast: the chunk index is paged by entry chunk, so a commit rewrites only the pages it changed and a read loads only the pages it needs (SPEC.md §4.6).
@@ -124,6 +130,7 @@ Members must share the grid, dtype, fill value, catalog schema and axes. A sorte
 
 ```python
 f = weft.open("https://example.org/depth/depth_000.weft",
+              grids={fingerprint: "https://example.org/grids/dem_grid.weft"},
               reader_options={"tail": 1 << 20, "gap": 1 << 16, "workers": 8,
                               "max_request": 8 << 20, "cache": 128 << 20})
 ```

@@ -23,7 +23,8 @@ import pyarrow as pa
 
 from . import container as C
 from . import table
-from .file import Array, File, Selection, _axis_bytes, _axis_values, _AxisState, _output, _spatial_selection, open_file
+from .file import Array, File, GridNotFound, Grids, Selection, _axis_bytes, _axis_values, _AxisState, _output, _spatial_selection, open_file
+from .grid import SubsetGrid
 
 INDEX_KEY = "collection"
 
@@ -178,8 +179,9 @@ class Collection:
     def close(self):
         for m in self.members:
             m.close()
-        if getattr(self, "_grid_file", None) is not None:
-            self._grid_file.close()
+        if getattr(self, "_grid_reader", None) is not None:
+            self._grid_reader.close()
+            self._grid_reader = None
 
     @property
     def io_stats(self):
@@ -192,6 +194,8 @@ class Collection:
         m = self.members[mi]
         new = m._file is None
         f = m.file
+        if new and isinstance(f.grid, SubsetGrid):
+            raise CollectionError(f"{m.path}: a file on a cell subset cannot be a collection member")
         if new and self._from_index:
             h = C.unpack_header(f._reader.read_at(0, C.HEADER_SIZE))
             moved = (h["footer_offset"], h["footer_length"], h["footer_crc"]) != \
@@ -215,6 +219,8 @@ class Collection:
         arrays: dict[str, dict] = {}
         for mi, m in enumerate(self.members):
             f = m.file
+            if isinstance(f.grid, SubsetGrid):
+                raise CollectionError(f"{m.path}: a file on a cell subset cannot be a collection member")
             if fp is None:
                 fp, self.grid = f.grid.fingerprint, f.grid
             elif f.grid.fingerprint != fp:
@@ -249,10 +255,12 @@ class Collection:
         return {"arrays": arrays}
 
 
-def open_collection(source, **options) -> Collection:
+def open_collection(source, *, grids=None, **options) -> Collection:
     """Open a collection from a list of member paths, a glob pattern, or a collection index
-    file written by ``write_collection_index``. ``options`` (``workers``, ``max_memory``,
-    ``reader_options``) apply to each member as in ``open_file``."""
+    file written by ``write_collection_index``. ``grids`` finds the grid when the members (or
+    the index) reference it by fingerprint, as in ``open_file``. ``options`` (``workers``,
+    ``max_memory``, ``reader_options``) apply to each member as in ``open_file``."""
+    options = {**options, "grids": Grids.of(grids)}
     if C.is_url(source):
         return _open_index(source, options)
     if isinstance(source, (str, os.PathLike)) and not _glob.has_magic(os.fspath(source)):
@@ -264,16 +272,17 @@ def open_collection(source, **options) -> Collection:
     return Collection([_Member(p, options=options) for p in paths])
 
 
-def write_collection_index(path, members) -> dict:
+def write_collection_index(path, members, *, grids=None) -> dict:
     """Write a collection index: a small weft file without arrays of its own. Its manifest
     lists the members (relative paths, footer pointers, entry counts) and, per array, the
     signature, axes and overview levels; BLOBs hold the axis values and the union catalog
-    (with ``__member`` and ``__entry`` columns)."""
-    coll = open_collection(list(members))
+    (with ``__member`` and ``__entry`` columns). The grid is referenced by fingerprint;
+    ``grids`` is needed if the members reference it too."""
+    coll = open_collection(list(members), grids=grids)
     base = os.path.dirname(os.path.abspath(path))
     w = C.Writer(path, "w")
     try:
-        gdef = {"href": os.path.relpath(_grid_path(coll.members[0]), base), "fingerprint": coll.grid.fingerprint}
+        gdef = {"fingerprint": coll.grid.fingerprint}
         w.write_record(b"GRID", C.dumps(gdef))
         mem = []
         for m in coll.members:
@@ -302,13 +311,6 @@ def write_collection_index(path, members) -> dict:
     return manifest
 
 
-def _grid_path(m: _Member) -> str:
-    f = m.file
-    if "href" in f.grid_def:
-        return os.path.join(os.path.dirname(os.path.abspath(m.path)), f.grid_def["href"])
-    return os.path.abspath(m.path)  # embedded grid: the member itself serves as the grid file
-
-
 def _open_index(path, options) -> Collection:
     r = C.open_reader(path)
     try:
@@ -330,11 +332,17 @@ def _open_index(path, options) -> Collection:
                             "catalog": df.drop("__member", "__entry"),
                             "member": df["__member"].to_numpy().astype(np.int32),
                             "local": df["__entry"].to_numpy().astype(np.int64)}
-        gf = open_file(C.join(path, man["grid"]["href"]))
-        if gf.grid.fingerprint != man["grid"]["fingerprint"]:
-            raise CollectionError("grid file fingerprint does not match the collection index")
+        fp = man["grid"]["fingerprint"]
+        try:
+            grid, owned = options["grids"].resolve(fp)
+        except GridNotFound:
+            # a member that embeds the grid serves as the grid file
+            got = Grids._open(members[0].path, fp, strict=False)
+            if got is None:
+                raise
+            grid, owned = got
     finally:
         r.close()
-    coll = Collection(members, {"arrays": arrays, "grid": gf.grid})
-    coll._grid_file = gf
+    coll = Collection(members, {"arrays": arrays, "grid": grid})
+    coll._grid_reader = owned
     return coll

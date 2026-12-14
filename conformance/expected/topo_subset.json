@@ -1,0 +1,97 @@
+{
+ "arrays": {
+  "v": {
+   "dtype": "float32",
+   "dims": [
+    "entry",
+    "day",
+    "cell"
+   ],
+   "fill_value": "NaN",
+   "shape": [
+    [
+     3,
+     7,
+     25
+    ]
+   ],
+   "catalog": {
+    "scenario": {
+     "type": "string",
+     "values": [
+      "low",
+      "mid",
+      "high"
+     ]
+    }
+   },
+   "axes": {
+    "day": {
+     "type": "date32",
+     "values": [
+      18628,
+      18629,
+      18630,
+      18631,
+      18632,
+      18633,
+      18634
+     ]
+    }
+   },
+   "extent": [
+    [
+     [
+      0,
+      7
+     ]
+    ],
+    [
+     [
+      0,
+      7
+     ]
+    ],
+    [
+     [
+      0,
+      7
+     ]
+    ]
+   ],
+   "data": [
+    "expected/topo_subset.v.L0.npy"
+   ]
+  }
+ },
+ "grid": {
+  "fingerprint": "sha256:6882010b64fbd539d97579545e32c72b3279c215177ddfe0fe2b806b2c3f5fec",
+  "cells": [
+   3,
+   8,
+   13,
+   18,
+   23,
+   28,
+   33,
+   38,
+   43,
+   48,
+   53,
+   58,
+   63,
+   68,
+   73,
+   78,
+   83,
+   88,
+   93,
+   98,
+   103,
+   108,
+   113,
+   118,
+   123
+  ]
+ }
+}

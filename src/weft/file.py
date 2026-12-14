@@ -20,7 +20,7 @@ import zstandard
 
 from . import codecs, table
 from . import container as C
-from .grid import IrregularGrid, RegularGrid, aggregate_irregular, aggregate_regular, read_grid
+from .grid import IrregularGrid, RegularGrid, SubsetGrid, aggregate_irregular, aggregate_regular, read_grid
 
 DEFAULT_WORKERS = min(8, os.cpu_count() or 1)  # encoding scales ~2.5-3x on threads, flat past 8
 # Peak memory of one item of work, in multiples of the array's raw chunk bytes (measured on
@@ -1264,7 +1264,7 @@ class File:
             size = self._reader.size
             info = C.read_manifest(self._reader)
             man, foot = info["manifest"], info["footer"]
-        live = C.HEADER_SIZE + foot["length"] + C.TRAILER.size + _sum_refs(man.get("grid")) * ("href" not in man["grid"])
+        live = C.HEADER_SIZE + foot["length"] + C.TRAILER.size + _sum_refs(man.get("grid"))
         for name, a in self.arrays.items():
             m = man["arrays"][name]
             live += _sum_refs(m)
@@ -1286,7 +1286,8 @@ class File:
                 if self._reader is not None:
                     self._reader.close()
                     self._reader = None
-                compact(self.path, merge="full", workers=self.workers, max_memory=self.max_memory)  # mid-run: keep slices of unfilled chunks
+                compact(self.path, merge="full", workers=self.workers, max_memory=self.max_memory,
+                        grids=_full_grid(self.grid))  # mid-run: keep slices of unfilled chunks
         if self._reader is not None:
             self._reader.close()
             self._reader = None
@@ -1295,22 +1296,138 @@ class File:
             self._grid_reader = None
 
 
-def _resolve_grid(f: File, gdef: dict, base: str):
-    if "href" in gdef:
-        path = C.join(base, gdef["href"])
-        gr = C.open_reader(path)
-        info = C.read_manifest(gr)
-        inner = info["manifest"]["grid"]
-        if inner.get("fingerprint") != gdef["fingerprint"]:
-            raise C.FormatError(f"grid file {path} fingerprint does not match")
-        f._grid_reader = gr
-        return read_grid(inner, gr)
-    return read_grid(gdef, f._reader)
+class GridNotFound(LookupError):
+    """No grid source has the fingerprint a file references."""
 
 
-def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=None, attrs=None,
+def _full_grid(g):
+    return g.grid if isinstance(g, SubsetGrid) else g
+
+
+def _is_grid(x):
+    return isinstance(x, (RegularGrid, IrregularGrid, SubsetGrid))
+
+
+class Grids:
+    """Where to find the grids that files reference by fingerprint (SPEC §1.5, §3.7). Each
+    source is tried in order:
+
+    - a grid object (``RegularGrid``/``IrregularGrid``, as read from a file);
+    - a path or http(s) URL of a file that embeds a grid;
+    - a local directory: its ``*.weft`` files are scanned for embedded grids (grid-only files
+      first), once per ``Grids`` object;
+    - a mapping from fingerprint to any of the above;
+    - a callable taking a fingerprint and returning one of the above, or None.
+
+    A file found through a mapping or callable that has another fingerprint is an error; a
+    path given directly that doesn't match is skipped. ``open_file(..., grids=)`` and
+    ``open_collection(..., grids=)`` take a ``Grids`` or anything its constructor takes (one
+    source or a list of them)."""
+
+    def __init__(self, *sources):
+        self.sources = list(sources)
+        self._dirs: dict[str, dict[str, str]] = {}
+
+    @classmethod
+    def of(cls, grids) -> Grids:
+        if isinstance(grids, Grids):
+            return grids
+        if grids is None:
+            return cls()
+        return cls(*grids) if isinstance(grids, (list, tuple)) else cls(grids)
+
+    def resolve(self, fingerprint):
+        """(grid, reader to close or None) for ``fingerprint``. Raises GridNotFound."""
+        for src in self.sources:
+            got = self._try(src, fingerprint)
+            if got is not None:
+                return got
+        raise GridNotFound(f"no grid with fingerprint {fingerprint}: pass grids= (a grid file, a directory "
+                           "of them, or a mapping from fingerprint to path or URL)")
+
+    def _try(self, src, fp):
+        if _is_grid(src):
+            return (src, None) if src.fingerprint == fp else None
+        if isinstance(src, dict):
+            target = src.get(fp)
+            return None if target is None else self._open(target, fp, strict=True)
+        if callable(src):
+            target = src(fp)
+            return None if target is None else self._open(target, fp, strict=True)
+        if not C.is_url(src) and os.path.isdir(src):
+            target = self._scan(os.fspath(src)).get(fp)
+            return None if target is None else self._open(target, fp, strict=True)
+        return self._open(src, fp, strict=False)
+
+    def _scan(self, d):
+        if d not in self._dirs:
+            found, data = {}, {}
+            for name in sorted(os.listdir(d)):
+                p = os.path.join(d, name)
+                if not name.endswith(".weft") or not os.path.isfile(p):
+                    continue
+                try:
+                    r = C.open_reader(p)
+                except (C.FormatError, OSError):
+                    continue
+                try:
+                    man = C.read_manifest(r)["manifest"]
+                except (C.FormatError, OSError):
+                    continue
+                finally:
+                    r.close()
+                g = man.get("grid") or {}
+                if "type" in g and g.get("fingerprint"):
+                    (data if man.get("arrays") else found).setdefault(g["fingerprint"], p)
+            self._dirs[d] = {**data, **found}
+        return self._dirs[d]
+
+    @staticmethod
+    def _open(target, fp, strict):
+        if _is_grid(target):
+            if target.fingerprint != fp:
+                raise C.FormatError(f"grid for {fp} has fingerprint {target.fingerprint}")
+            return target, None
+        r = C.open_reader(target if C.is_url(target) else os.fspath(target))
+        g = C.read_manifest(r)["manifest"]["grid"]
+        if "type" not in g or g.get("fingerprint") != fp:
+            r.close()
+            if strict:
+                raise C.FormatError(f"grid file {target} does not have fingerprint {fp}")
+            return None
+        return read_grid(g, r), r
+
+
+def _resolve_grid(gdef: dict, reader, grids):
+    """The grid of a manifest's (or GRID record's) grid entry: embedded, or a reference
+    resolved through ``grids`` (SPEC §1.5). Returns (grid, grid reader to close or None)."""
+    if "type" in gdef:
+        return read_grid(gdef, reader), None
+    full, owned = Grids.of(grids).resolve(gdef["fingerprint"])
+    if "cells" not in gdef:
+        return full, owned
+    idx = np.frombuffer(zstandard.ZstdDecompressor().decompress(reader.record(gdef["cells"])), "<i4")
+    try:
+        if len(idx) != gdef["count"]:
+            raise ValueError(f"{len(idx)} subset cells, count says {gdef['count']}")
+        return SubsetGrid(full, idx), owned
+    except (ValueError, TypeError) as e:
+        if owned is not None:
+            owned.close()
+        raise C.FormatError(f"bad grid reference: {e}") from None
+
+
+def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=None, cells=None, attrs=None,
            workers=None, max_memory=None, stream=False) -> File:
-    """Create a file with an embedded ``grid`` or a reference to an external ``grid_file``.
+    """Create a file with an embedded ``grid``, or a reference to the grid of ``grid_file``
+    (a path or URL of a file that embeds it, or a grid object read from one). A reference
+    holds only the grid's fingerprint (SPEC §1.5): readers find the grid through
+    ``open_file(..., grids=)``.
+
+    With ``cells`` (level-0 cell ids of an irregular ``grid_file``, in storage order: sort
+    them with ``grid.index_of``), the file's arrays cover only those cells and have no
+    overview levels.
+
     ``workers`` is the number of threads that encode chunks (default ``DEFAULT_WORKERS``);
     ``max_memory`` limits them as in ``open_file``.
 
@@ -1321,6 +1438,37 @@ def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=N
     normally."""
     if (grid is None) == (grid_file is None):
         raise ValueError("give exactly one of grid= or grid_file=")
+    if cells is not None and grid_file is None:
+        raise ValueError("cells= needs grid_file=")
+    if isinstance(grid, SubsetGrid):
+        raise TypeError("a cell subset is written with grid_file= and cells=")
+    full, owned = None, None
+    if grid_file is not None:
+        if _is_grid(grid_file):
+            full = grid_file
+        else:
+            gr = C.open_reader(grid_file if C.is_url(grid_file) else os.fspath(grid_file))
+            g = C.read_manifest(gr)["manifest"]["grid"]
+            if "type" not in g:
+                gr.close()
+                raise ValueError(f"{grid_file} does not embed a grid")
+            full, owned = read_grid(g, gr), gr
+        if isinstance(full, SubsetGrid) or not full.fingerprint:
+            raise ValueError("grid_file must be a grid as written to a file")
+        sub = None
+        if cells is not None:
+            try:
+                if not isinstance(full, IrregularGrid):
+                    raise TypeError("cells= needs an irregular grid")
+                idx = full.index_of(cells)
+                if (np.diff(idx) <= 0).any():
+                    raise ValueError("cells must be unique and in the grid's storage order "
+                                     "(sort them by grid.index_of(cells))")
+                sub = SubsetGrid(full, idx)
+            except (ValueError, KeyError, TypeError):
+                if owned is not None:
+                    owned.close()
+                raise
     f = File()
     f.path = os.fspath(path)
     f.workers, f.max_memory = workers or DEFAULT_WORKERS, max_memory
@@ -1332,12 +1480,12 @@ def create(path, grid: RegularGrid | IrregularGrid | None = None, *, grid_file=N
         f.grid_def = _embed_grid(grid, f._writer)
         f.grid = grid
     else:
-        gf = open_file(grid_file)
-        rel = os.path.relpath(os.path.abspath(grid_file), os.path.dirname(os.path.abspath(path)))
-        f.grid_def = {"href": rel, "fingerprint": gf.grid.fingerprint}
-        f.grid = gf.grid
-        f._grid_reader = gf._reader
-        gf._reader = None
+        f.grid_def = {"fingerprint": full.fingerprint}
+        f.grid, f._grid_reader = full, owned
+        if sub is not None:
+            blob = zstandard.ZstdCompressor(level=9).compress(sub.indexes.astype("<i4").tobytes())
+            f.grid_def.update(count=len(sub.indexes), cells=f._writer.write_record(b"BLOB", blob))
+            f.grid = sub
     f._writer.write_record(b"GRID", C.dumps(f.grid_def))
     return f
 
@@ -1389,9 +1537,12 @@ def _map_refs(obj, fn):
     return obj
 
 
-def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reader_options=None,
+def open_file(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False, reader_options=None,
               workers=None, max_memory=None) -> File:
     """Open a path or an http(s) URL (read-only) for reading ("r") or appending ("a").
+    A file that references its grid by fingerprint (SPEC §1.5) needs ``grids``: a ``Grids``
+    or the sources it takes (a grid file, a directory of them, a mapping from fingerprint
+    to path or URL, ...).
     ``reader_options`` go to the HTTP reader (tail, gap, workers). By default compaction is
     explicit (``weft.compact``), e.g. once a run is complete. An append session can instead
     compact the file in place on close, merging full chunks only (``merge="full"``): with
@@ -1422,10 +1573,17 @@ def open_file(path, mode="r", *, compact_threshold=None, merge_full=False, reade
     man = info["manifest"]
     f.grid_def = man["grid"]
     f.attrs = man.get("attrs", {})
-    f.grid = _resolve_grid(f, man["grid"], f.path)
+    try:
+        f.grid, f._grid_reader = _resolve_grid(man["grid"], f._reader, grids)
+    except Exception:
+        f._reader.close()
+        raise
     for name, meta in man["arrays"].items():
         # pipelines are chosen from the first data written; until then the schema is pending
         a = Array(f, name, {**meta, "_schema_written": meta.get("pipelines") is not None})
+        if a.levels > f.grid.levels:
+            f.close()
+            raise C.FormatError(f"array {name!r} has {a.levels} overview levels; its grid has {f.grid.levels}")
         # default float pipelines committed before any data was written were chosen without a sample
         nothing = not a._extent[: a.n_entries, :, 1].any()
         a._provisional = (a.dtype.kind == "f" and nothing
@@ -1501,8 +1659,7 @@ def _plan(s: File, merge) -> dict:
     man, foot = info["manifest"], info["footer"]
     end = foot["offset"] + foot["length"] + C.TRAILER.size
     blobs = set()
-    if "href" not in man["grid"]:
-        blobs |= {r["offset"] for r in _iter_refs(man["grid"])}
+    blobs |= {r["offset"] for r in _iter_refs(man["grid"])}
     chunks, slices, pages, merge_keys = set(), set(), set(), {}
     for name, a in s.arrays.items():
         m = man["arrays"][name]
@@ -1679,11 +1836,11 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
                     for e, (c, r, kc, ks) in sorted(pages[name, lv].items())}
             m["index"].append(a._level(lv).commit(w, rows))
         arrays[name] = m
-    w.commit({**man, "grid": _map_refs(man["grid"], remap) if "href" not in man["grid"] else man["grid"],
+    w.commit({**man, "grid": _map_refs(man["grid"], remap),
               "arrays": arrays})
 
 
-def compact(src, dst=None, *, slack=0.01, merge=True, workers=None, max_memory=None) -> dict:
+def compact(src, dst=None, *, slack=0.01, merge=True, workers=None, max_memory=None, grids=None) -> dict:
     """Reclaim dead space (SPEC §4.3) and merge pending slices into single chunk records
     (§4.2): ``merge=True`` (the default) merges every chunk that has slices, for when a run is
     complete; ``merge="full"`` only chunks whose slices cover the whole chunk, for compacting
@@ -1700,13 +1857,14 @@ def compact(src, dst=None, *, slack=0.01, merge=True, workers=None, max_memory=N
     use it (then ``os.replace``) when readers may be active.
 
     Merged chunks are encoded on ``workers`` threads (default ``DEFAULT_WORKERS``), fewer
-    if needed to stay within ``max_memory`` (bytes; see ``open_file``).
+    if needed to stay within ``max_memory`` (bytes; see ``open_file``). A file that references
+    its grid needs ``grids``, as for ``open_file``.
 
     Returns {"size_before", "size_after", "rewritten"} in bytes."""
     if merge not in (True, False, "full"):
         raise ValueError(f"merge must be True, False or 'full', not {merge!r}")
     C.replay_journal(src)
-    s = open_file(src, workers=workers, max_memory=max_memory)
+    s = open_file(src, grids=grids, workers=workers, max_memory=max_memory)
     try:
         plan = _plan(s, merge)
         pending = plan["pending"]
