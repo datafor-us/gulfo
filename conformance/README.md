@@ -35,7 +35,7 @@ A case whose files reference their grid by fingerprint (§1.5) has `grids`: `{"<
       "dtype": "int16", "dims": [...], "fill_value": <as in the manifest>,
       "shape": [[...], ...],          // one per level, 0 first
       "catalog": <table>, "axes": {"<axis>": <column>},
-      "extent": [[[first, last + 1], ...], ...],   // per entry, per axis (§2.4)
+      "coverage": [[entry_start, entry_stop, lo, hi, ...], ...],   // rows of the coverage BLOB (§2.4)
       "data": ["expected/x.L0.npy", ...]           // the whole array at each level
     }
   }

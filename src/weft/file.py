@@ -20,6 +20,7 @@ import zstandard
 
 from . import codecs, table
 from . import container as C
+from . import coverage as cov
 from .grid import IrregularGrid, RegularGrid, SubsetGrid, aggregate_irregular, aggregate_regular, read_grid
 
 DEFAULT_WORKERS = min(8, os.cpu_count() or 1)  # encoding scales ~2.5-3x on threads, flat past 8
@@ -528,15 +529,17 @@ class Array:
             vals = a["array"] if "array" in a else \
                 _axis_values(file._reader.record(a["values"]))
             self.axes.append(_AxisState(a["name"], vals, a["sorted"], a.get("values")))
-        k = len(self.axes)
         shape = meta.get("shape", [0])
         self.n_entries = shape[0]
-        ke = max(k, 1)  # an array without axes keeps one (0, 1) "written" extent per entry
-        if meta.get("extent"):
-            raw = zstandard.ZstdDecompressor().decompress(file._reader.record(meta["extent"]))
-            self._extent = np.frombuffer(raw, "<i8").reshape(-1, ke, 2).copy()
-        else:
-            self._extent = np.zeros((self.n_entries, ke, 2), np.int64)
+        # per entry, the boxes of axis positions holding data (SPEC §2.4, coverage.py)
+        self._cov: list[list] = [[] for _ in range(self.n_entries)]
+        if meta.get("coverage"):
+            raw = zstandard.ZstdDecompressor().decompress(file._reader.record(meta["coverage"]))
+            try:
+                self._cov = cov.decode(np.frombuffer(raw, "<i8"), self.n_entries, [len(a.values) for a in self.axes])
+            except ValueError as e:
+                raise C.FormatError(f"array {name!r}: {e}") from None
+        self._wrote = None  # whether any chunk or slice exists (lazy; see _has_data)
 
     # shape ------------------------------------------------------------------------------
     @property
@@ -808,7 +811,7 @@ class Array:
         self.file._writer.write_record(b"CATL", struct.pack("<HQ", self.id, start) + table.encode(rows))
         self._catalog = pl.concat([self.catalog, rows], how="vertical_relaxed") if len(self.catalog) else rows
         self.n_entries += n
-        self._extent = np.concatenate([self._extent, np.zeros((n, *self._extent.shape[1:]), np.int64)])
+        self._cov.extend([] for _ in range(n))
         if data is not None:
             self.write(data, entry=start)
         return np.arange(start, start + n)
@@ -832,14 +835,31 @@ class Array:
         if data.size == 0:
             return
         self._write_region(data, start, 0)
-        ext = self._extent[entry : entry + data.shape[0]]
-        spans = [(s, s + n) for s, n in zip(a0, data.shape[1 : 1 + self._k])] or [(0, 1)]
-        for j, (lo, hi) in enumerate(spans):
-            e = ext[:, j]
-            empty = e[:, 1] == 0
-            e[:, 0] = np.where(empty, lo, np.minimum(e[:, 0], lo))
-            e[:, 1] = np.maximum(e[:, 1], hi)
+        any_data = self._update_coverage(data, start, a0)
+        # blocks of fill alone aren't stored (_store), so chunks exist once data has been written
+        self._wrote = self._has_data() or any_data
         self._mark_dirty(start[: 1 + self._k], data.shape[: 1 + self._k])
+
+    def _update_coverage(self, data, start, a0):
+        """A position (entry and axis positions) holds data if any of its cells has a value
+        other than fill or NaN at an unmasked cell. A write of every cell replaces the
+        coverage of the positions it wrote; a partial write can only add to it, since cells
+        it didn't write may still hold data."""
+        from .grid import _valid
+        k = self._k
+        sp = tuple(range(1 + k, data.ndim))
+        has = _valid(data, self.fill_value, self._spatial_mask(data, start, 0)).any(axis=sp)
+        whole = not any(start[1 + k :]) and data.shape[1 + k :] == tuple(self.shape(0)[1 + k :])
+        region = tuple((s, s + n) for s, n in zip(a0, data.shape[1 : 1 + k]))
+        for i in range(data.shape[0]):
+            e = start[0] + i
+            self._cov[e] = cov.update(self._cov[e], region if whole else None, cov.boxes_of(has[i], a0), k)
+        return bool(has.any())
+
+    def _has_data(self) -> bool:
+        if self._wrote is None:
+            self._wrote = bool(self._level(0).directory()[:, :4].any())
+        return self._wrote
 
     def _mark_dirty(self, start, shape):
         """Record, per (entry, *axes) chunk key, the hull of positions written, so overviews are
@@ -863,20 +883,55 @@ class Array:
         self._schema_written = False  # stream readers see a new SCHM with the longer axis
         self._ensure_schema(None)
 
+    def _catalog_or_index(self) -> pl.DataFrame:
+        return self.catalog if len(self.catalog) else pl.DataFrame({"entry": np.arange(self.n_entries)})
+
     def extent(self) -> pl.DataFrame:
-        """Catalog plus, per axis, the first and last value written for each entry (null if
-        none). A hull: positions inside it may still be unwritten. Arrays without axes get a
-        boolean ``written`` column."""
-        ext = self._extent[: self.n_entries]
-        has = ext[:, 0, 1] > 0
-        cat = self.catalog if len(self.catalog) else pl.DataFrame({"entry": np.arange(self.n_entries)})
+        """Catalog plus, per axis, the first and last value with data for each entry (null if
+        none): the hull of ``coverage()``, so positions inside it may hold no data. Arrays
+        without axes get a boolean ``written`` column."""
+        cat = self._catalog_or_index()
+        has = np.array([bool(c) for c in self._cov], bool)
         if not self.axes:
             return cat.with_columns(pl.Series("written", has))
-        cols = [pl.Series(f"{a.name}_{suffix}", a.values[np.where(has, pos, 0)])
-                for j, a in enumerate(self.axes)
-                for suffix, pos in (("first", ext[:, j, 0]), ("last", ext[:, j, 1] - 1))]
+        hulls = [cov.hull(c, self._k) or [(0, 1)] * self._k for c in self._cov]
+        cols = [pl.Series(f"{a.name}_{suffix}", a.values[np.array([h[j][0] if first else h[j][1] - 1
+                                                                    for h in hulls], np.int64)])
+                for j, a in enumerate(self.axes) for suffix, first in (("first", True), ("last", False))]
         return cat.with_columns(cols).with_columns(
             [pl.when(pl.Series(has)).then(pl.col(c.name)).otherwise(None) for c in cols])
+
+    def coverage(self, expand=False) -> pl.DataFrame:
+        """Which axis positions of each entry hold data (SPEC §2.4), exactly.
+
+        By default one row per box: the catalog columns plus, per axis, the first and last
+        value of a run of positions that all hold data, ``<axis>_first`` and ``<axis>_last``.
+        An entry has as many rows as boxes, and none if it has no data. With ``expand``, one
+        row per position: the catalog columns plus one column per axis. Arrays without axes
+        get one row per entry with data either way."""
+        cat = self._catalog_or_index()
+        k = self._k
+        ents, los, his = [], [], []
+        for e, boxes in enumerate(self._cov):
+            for b in boxes:
+                ents.append(e)
+                los.append([lo for lo, _ in b])
+                his.append([hi for _, hi in b])
+        ents = np.array(ents, np.int64)
+        los = np.array(los, np.int64).reshape(len(ents), k)
+        his = np.array(his, np.int64).reshape(len(ents), k)
+        if not expand or not k:
+            return cat[ents].with_columns(
+                [pl.Series(f"{a.name}_{suffix}", a.values[pos])
+                 for j, a in enumerate(self.axes) for suffix, pos in (("first", los[:, j]), ("last", his[:, j] - 1))])
+        parts_e, parts_p = [], []
+        for e, lo, hi in zip(ents, los, his):
+            grid = np.stack(np.meshgrid(*[np.arange(a, b) for a, b in zip(lo, hi)], indexing="ij"), -1).reshape(-1, k)
+            parts_e.append(np.full(len(grid), e))
+            parts_p.append(grid)
+        e_idx = np.concatenate(parts_e) if parts_e else np.zeros(0, np.int64)
+        p_idx = np.concatenate(parts_p) if parts_p else np.zeros((0, k), np.int64)
+        return cat[e_idx].with_columns([pl.Series(a.name, a.values[p_idx[:, j]]) for j, a in enumerate(self.axes)])
 
     def _delta_axis(self):
         """Dimension for delta/xor candidates: the sorted axis with the longest chunk."""
@@ -892,7 +947,7 @@ class Array:
         # exponent). If they were chosen without a sample (catalog rows appended first), the
         # first data re-chooses them and a new SCHM replaces the old one, which SPEC §7 allows
         # until the array has chunks.
-        fresh = sample is not None and sample.size > 0 and not self._extent[: self.n_entries, :, 1].any()
+        fresh = sample is not None and sample.size > 0 and not self._has_data()
         repick = self._provisional and fresh
         redecimals = self._auto_decimals and fresh
         if self._schema_written and not (repick or redecimals):
@@ -1123,7 +1178,7 @@ class Array:
             a.ref = w.write_record(b"BLOB", _axis_bytes(a.name, a.values))
         m = self._meta()
         m["catalog"] = w.write_record(b"BLOB", table.encode(self.catalog)) if len(self.catalog) else None
-        m["extent"] = w.write_record(b"BLOB", _zstd_i8(self._extent[: self.n_entries]))
+        m["coverage"] = w.write_record(b"BLOB", _zstd_i8(cov.encode(self._cov[: self.n_entries], self._k)))
         m["index"] = [self._level(lv).commit(w) for lv in range(self.levels + 1)]
         self._catalog_ref, self._index_refs = m["catalog"], m["index"]
         return m
@@ -1589,7 +1644,7 @@ def open_file(path, mode="r", *, grids=None, compact_threshold=None, merge_full=
             f.close()
             raise C.FormatError(f"array {name!r} has {a.levels} overview levels; its grid has {f.grid.levels}")
         # default float pipelines committed before any data was written were chosen without a sample
-        nothing = not a._extent[: a.n_entries, :, 1].any()
+        nothing = not a._has_data()
         a._provisional = (a.dtype.kind == "f" and nothing
                           and a.pipelines == codecs.default_pipelines(a.dtype, axis=a._delta_axis()))
         a._auto_decimals = nothing and _wants_decimals(a.dtype, a.overview) and "decimals" not in a.overview
@@ -1831,7 +1886,7 @@ def _rewrite(s: File, plan: dict, cut: int, w: C.Writer):
 
         m = dict(src_meta)
         m["axes"] = [{**ax, "values": fresh(ax["values"])} for ax in src_meta["axes"]]
-        for key in ("catalog", "extent"):
+        for key in ("catalog", "coverage"):
             if src_meta.get(key):
                 m[key] = fresh(src_meta[key])
         m["index"] = []

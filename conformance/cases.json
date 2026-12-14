@@ -33,7 +33,7 @@
    "grids": {
     "sha256:6882010b64fbd539d97579545e32c72b3279c215177ddfe0fe2b806b2c3f5fec": "files/topo.grid.weft"
    },
-   "about": "float32 data on an external topology grid, referenced by fingerprint; date32 axis; one entry filled over three sessions (slices); NaN values",
+   "about": "float32 data on an external topology grid, referenced by fingerprint; date32 axis; one entry filled over three sessions (slices); NaN values, and days without data that split an entry's coverage",
    "expect": "expected/topo.json"
   },
   {
@@ -174,7 +174,7 @@
    "journal": "files/journal_truncated.weft.weft-journal",
    "about": "an in-place compaction that crashed after truncating the file, before copying the journal's tail back. A reader must replay the journal (work on a copy): afterwards the journal is gone and the file has the given SHA-256",
    "journal_valid": true,
-   "sha256_after": "7e1dac0c029e64bfb5814f2766a91f905046f0e931583725f539afe831e3c4fa",
+   "sha256_after": "eaad92c01fceb69400675c6d80cd79fa677ff02db533bd8805a3768de550c28f",
    "data": "expected/journal.v.L0.npy"
   },
   {
@@ -184,7 +184,7 @@
    "journal": "files/journal_corrupt.weft.weft-journal",
    "about": "a journal whose CRC doesn't check, so the compaction never modified the file. A reader must delete the journal (work on a copy) and read the file as it is",
    "journal_valid": false,
-   "sha256_after": "43b1370b076c1340f541afd518770ca6385426685ec2ac7b43e1e868d4ecd99d",
+   "sha256_after": "a4771463c18f6a83ece51a79e028c4390ff0e4346df2bbae53d9f964a665cc70",
    "data": "expected/journal.v.L0.npy"
   },
   {

@@ -253,7 +253,7 @@ class HTTPReader(Reader):
     """Random-access reads over HTTP range requests (SPEC §6.1).
 
     Opening fetches the last ``tail`` bytes in one request. Commits write the catalog, chunk
-    index and extent BLOBs just before the footer, so that request usually holds everything
+    index and coverage BLOBs just before the footer, so that request usually holds everything
     an open needs. ``read_many`` merges ranges less than ``gap`` bytes apart into requests of
     up to ``max_request`` bytes (so a large read is spread over connections) and issues them
     on ``workers`` connections. The ranges read are kept in an LRU cache of up to ``cache``

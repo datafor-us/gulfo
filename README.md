@@ -31,7 +31,7 @@ grids = weft.Grids("grids/")
 with weft.open("temp_daily.weft", "a", grids=grids) as f:  # later: more runs, or later years
     f["temp"].append(more_catalog)                           # rows only; data comes later
     f["temp"].write(one_year, entry=4, calendar_day=366)     # region write at axis positions
-    f["temp"].extent()                      # catalog + first/last day written per entry
+    f["temp"].coverage()                    # catalog + runs of days with data, per entry
 weft.compact("temp_daily.weft", grids=grids)  # once the run is complete: rewrites only the tail
 
 with weft.open("temp_daily.weft", grids=grids) as f:

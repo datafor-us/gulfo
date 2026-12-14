@@ -147,6 +147,15 @@ class CollectionArray:
             parts.append(f[self.name].extent().with_columns(pl.lit(self.collection.members[mi].path).alias("path")))
         return pl.concat(parts, how="vertical_relaxed")
 
+    def coverage(self, expand=False) -> pl.DataFrame:
+        """Each member's ``Array.coverage``, with a ``path`` column."""
+        parts = []
+        for mi in np.unique(self._member):
+            f = self.collection._member_file(mi)
+            parts.append(f[self.name].coverage(expand).with_columns(
+                pl.lit(self.collection.members[mi].path).alias("path")))
+        return pl.concat(parts, how="vertical_relaxed")
+
 
 class Collection:
     def __init__(self, members: list[_Member], index: dict | None = None):

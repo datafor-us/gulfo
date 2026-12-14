@@ -147,14 +147,13 @@ def file_json(out: Out, stem: str, path: str, grids=None) -> dict:
         exp["grid"] = grid_json(out, stem, reader, man["grid"], f.grid)
         for name, m in man["arrays"].items():
             a = f[name]
-            n = m["shape"][0]
-            ext = np.frombuffer(unzstd(reader.record(m["extent"])), "<i8").reshape(n, max(1, len(m["axes"])), 2)
+            cov = np.frombuffer(unzstd(reader.record(m["coverage"])), "<i8").reshape(-1, 2 + 2 * len(m["axes"]))
             exp["arrays"][name] = {
                 "dtype": m["dtype"], "dims": m["dims"], "fill_value": m["fill_value"],
                 "shape": [list(a.shape(lv)) for lv in range(a.levels + 1)],
                 "catalog": table_json(reader.record(m["catalog"])) if m.get("catalog") else {},
                 "axes": {ax["name"]: table_json(reader.record(ax["values"]))[ax["name"]] for ax in m["axes"]},
-                "extent": ext.tolist(),
+                "coverage": cov.tolist(),
                 "data": [out.npy(f"{stem}.{name}.L{lv}.npy", a.read(level=lv).data) for lv in range(a.levels + 1)],
             }
     reader.close()
@@ -323,6 +322,7 @@ def topology(out: Out, rng):
     v = np.stack([base + np.round(np.sin(np.arange(30) / 5)[:, None] * k, 2) for k in (1, 2, 3)]).astype("float32")
     v[1, :, :10] = rng.random((30, 10)).astype("float32")  # noise: not decimal
     v[2, 12:15, 20:25] = np.nan
+    v[0, 5:8] = np.nan  # days with no data: a gap in entry 0's coverage
     grids = {g.fingerprint: gp}
     case_grids = {g.fingerprint: "files/topo.grid.weft"}
     p = out.file("topo.weft")
@@ -337,7 +337,8 @@ def topology(out: Out, rng):
         assert np.array_equal(f["v"].read().data, v, equal_nan=True)
     out.case(name="topology_data", kind="file", path="files/topo.weft", grids=case_grids,
              about="float32 data on an external topology grid, referenced by fingerprint; date32 axis; one "
-                   "entry filled over three sessions (slices); NaN values",
+                   "entry filled over three sessions (slices); NaN values, and days without data that split an "
+                   "entry's coverage",
              expect=out.json("topo.json", file_json(out, "topo", p, grids)))
 
     with weft.open(gp) as gf:
