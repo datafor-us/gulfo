@@ -206,8 +206,114 @@ pub fn slice_payload(array_id: u16, level: u8, coords: &[u32], start: &[u32], sh
 
 /// Manifest and record JSON: keys sorted, no whitespace. Non-finite numbers can't be held in
 /// a `Value`; callers store them as the strings "NaN", "Infinity" and "-Infinity".
+/// JSON for container records (manifest, grid and schema records): keys sorted, as the
+/// reference implementation writes them, so both write the same bytes.
 pub fn dumps(v: &Value) -> Vec<u8> {
-    serde_json::to_vec(v).expect("JSON values serialise")
+    let mut out = String::new();
+    py_json(v, true, &mut out);
+    out.into_bytes()
+}
+
+/// JSON with keys in insertion order (table headers).
+pub fn dumps_ordered(v: &Value) -> Vec<u8> {
+    let mut out = String::new();
+    py_json(v, false, &mut out);
+    out.into_bytes()
+}
+
+/// Python's `json.dumps(v, separators=(",", ":"), sort_keys=sorted)`: ASCII output with
+/// `\uXXXX` escapes, and floats as Python's `repr`.
+fn py_json(v: &Value, sorted: bool, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(i), _, _) => out.push_str(&i.to_string()),
+            (_, Some(u), _) => out.push_str(&u.to_string()),
+            (_, _, Some(f)) => out.push_str(&py_float(f)),
+            _ => out.push_str(&n.to_string()),
+        },
+        Value::String(s) => py_string(s, out),
+        Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                py_json(x, sorted, out);
+            }
+            out.push(']');
+        }
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            if sorted {
+                keys.sort(); // UTF-8 byte order is code point order, as Python sorts str
+            }
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                py_string(k, out);
+                out.push(':');
+                py_json(&m[k], sorted, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn py_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let mut buf = [0u16; 2];
+                for u in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{u:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// Python's `repr` of a float: the shortest digits that round-trip, positional for decimal
+/// exponents -4..16 (with ".0" when integral), otherwise `d.ddde+XX`.
+fn py_float(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let sci = format!("{f:e}"); // shortest round-trip digits, e.g. "-1.5e16"
+    let (mant, exp) = sci.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let (sign, mant) = mant.strip_prefix('-').map_or(("", mant), |m| ("-", m));
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    if (-4..16).contains(&exp) {
+        let n = digits.len() as i32;
+        let body = if exp < 0 {
+            format!("0.{}{digits}", "0".repeat((-exp - 1) as usize))
+        } else if exp + 1 >= n {
+            format!("{digits}{}.0", "0".repeat((exp + 1 - n) as usize))
+        } else {
+            format!("{}.{}", &digits[..(exp + 1) as usize], &digits[(exp + 1) as usize..])
+        };
+        format!("{sign}{body}")
+    } else {
+        let m = if digits.len() > 1 { format!("{}.{}", &digits[..1], &digits[1..]) } else { digits };
+        format!("{sign}{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    }
 }
 
 pub fn zstd_decompress(b: &[u8]) -> Result<Vec<u8>> {
@@ -672,5 +778,16 @@ mod tests {
         let p = chunk_payload(3, 1, &[0, 2, 5], 1, b"xyz");
         let (k, pi, d) = parse_chunk_payload(&p).unwrap();
         assert_eq!((k.array_id, k.level, k.coords, pi, d), (3, 1, vec![0, 2, 5], 1, &b"xyz"[..]));
+    }
+
+    #[test]
+    fn dumps_matches_python_json() {
+        // expected strings are json.dumps(..., sort_keys=True, separators=(",", ":")) output
+        let v = serde_json::json!({"b": [1e-05, 1e16, 0.1, 100.0, 1.2345678901234568e17, -0.0, 0.0001, 123.456, -7], "a": "caf\u{e9} \u{1f30a} \"\n\u{1}"});
+        assert_eq!(
+            String::from_utf8(dumps(&v)).unwrap(),
+            r#"{"a":"caf\u00e9 \ud83c\udf0a \"\n\u0001","b":[1e-05,1e+16,0.1,100.0,1.2345678901234568e+17,-0.0,0.0001,123.456,-7]}"#
+        );
+        assert_eq!(String::from_utf8(dumps_ordered(&serde_json::json!({"z": 1, "a": 2}))).unwrap(), r#"{"z":1,"a":2}"#);
     }
 }

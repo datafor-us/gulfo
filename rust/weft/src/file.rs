@@ -278,7 +278,6 @@ impl File {
                 arrays.push(a);
             }
         }
-        arrays.sort_by_key(|a| a.id);
         Ok(File {
             path: path.to_path_buf(),
             attrs: manifest.get("attrs").cloned().unwrap_or_else(|| json!({})),
@@ -448,8 +447,11 @@ impl File {
     pub fn flush(&mut self) -> Result<()> {
         let w = self.writer()?;
         let mut arrays = Map::new();
+        // every array's overviews, then every array's metadata, as the reference implementation does
         for a in &mut self.arrays {
             a.build_overviews()?;
+        }
+        for a in &mut self.arrays {
             arrays.insert(a.name.clone(), a.commit_meta(&w)?);
         }
         let mut manifest = json!({

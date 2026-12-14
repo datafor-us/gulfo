@@ -545,7 +545,7 @@ pub fn encode(t: &Table, group_rows: Option<usize>) -> Result<Vec<u8>> {
     if let Some(g) = grouped {
         h["group_rows"] = json!(g);
     }
-    let header = codecs::zstd_compress(&crate::container::dumps(&h), ZLEVEL);
+    let header = codecs::zstd_compress(&crate::container::dumps_ordered(&h), ZLEVEL);
     let mut out = Vec::with_capacity(4 + header.len() + data.len());
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(&header);

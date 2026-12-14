@@ -1537,21 +1537,24 @@ pub(crate) fn write_page(
     counts: &[i64],
 ) -> Result<Vec<i64>> {
     let pair = |r: Option<Ref>| r.map_or([0, 0], |r| [r.offset as i64, r.length as i64]);
+    // the chunk index before the slice index, as the reference implementation writes them
+    let cref = match keep.0 {
+        Some(c) => Some(c),
+        None if c.chunks_exact(2).any(|x| x[1] != 0) => {
+            Some(w.write_record(b"BLOB", &zstd_i8(&c.iter().map(|&x| x as i64).collect::<Vec<_>>()))?)
+        }
+        None => None,
+    };
     let sref = match keep.1 {
         Some(s) => Some(s),
         None if rows.is_empty() => None,
         None => Some(w.write_record(b"BLOB", &zstd_i8(rows))?),
     };
-    if let Some(cref) = keep.0 {
-        let mut row: Vec<i64> = pair(Some(cref)).into_iter().chain(pair(sref)).collect();
+    if keep.0.is_some() {
+        let mut row: Vec<i64> = pair(cref).into_iter().chain(pair(sref)).collect();
         row.extend_from_slice(counts);
         return Ok(row);
     }
-    let cref = if c.chunks_exact(2).any(|x| x[1] != 0) {
-        Some(w.write_record(b"BLOB", &zstd_i8(&c.iter().map(|&x| x as i64).collect::<Vec<_>>()))?)
-    } else {
-        None
-    };
     let mut row: Vec<i64> = pair(cref).into_iter().chain(pair(sref)).collect();
     row.extend(pshape[..k].iter().map(|&x| x as i64));
     Ok(row)

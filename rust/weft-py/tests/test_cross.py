@@ -46,6 +46,10 @@ def _catalog(rows, start):
     })
 
 
+# awkward JSON for byte-identical output: non-ASCII text, floats in exponent form, key order
+ATTRS = {"title": "synthetic", "note": "caf\u00e9 \u2713 \U0001f30a \"q\"\n", "z": 1e-05, "a": 1e16, "m": [0.1, -2.5e-7, 3]}
+
+
 # --- regular -----------------------------------------------------------------------------------
 
 
@@ -58,7 +62,7 @@ def _regular_grid(mod):
 def _build_regular(mod, path):
     rng = np.random.default_rng(1)
     years = np.array([2030, 2040, 2050], np.int32)
-    with mod.create(path, _regular_grid(mod), attrs={"title": "synthetic"}) as f:
+    with mod.create(path, _regular_grid(mod), attrs=ATTRS) as f:
         a = f.create_array("depth", "float32", axes={"year": years}, chunks=(1, 2, 32, 32), fill_value=float("nan"),
                            overview="mean", attrs={"units": "m"})
         b = f.create_array("cls", "uint8", axes={"kind": mod.Axis(np.array(["b", "a"]), sorted=False)}, chunks=(2, 1, 64, 64),
@@ -69,6 +73,8 @@ def _build_regular(mod, path):
         a.append(_catalog([3], 2))
         a.write(d[:1, 1:, 20:40, 30:60], entry=2, window_origin=(20, 30), year=1)
         b.append({"run": [1, 2, 3]}, rng.integers(0, 5, (3, 2, 70, 90), dtype=np.uint8))
+        c = f.create_array("total", "float64", chunks=(1, 70, 90), overview="sum", overview_decimals=None, codec_selection="smallest")
+        c.append({"run": [1]}, rng.random((1, 70, 90)) * 1e3)
     with mod.open(path, "a") as f:
         f["depth"].extend_axis("year", [2060])
         f["depth"].write(np.full((1, 1, 70, 90), 4.25, np.float32), entry=1, year=3)
@@ -98,14 +104,33 @@ def test_regular(tmp_path, writer):
     _build_regular(MODS[writer], p)
     with weft.open(p) as fa, weft_rs.open(p) as fb:
         _compare(fa, fb)
-        assert fb["depth"].attrs == {"units": "m"} and fb.attrs == {"title": "synthetic", "edited": True}
+        assert fb["depth"].attrs == {"units": "m"} and fb.attrs == {**ATTRS, "edited": True}
+
+
+def _identical(a, b):
+    """The Rust writer writes the same bytes as the reference implementation."""
+    ba, bb = a.read_bytes(), b.read_bytes()
+    assert len(ba) == len(bb) and ba == bb, f"{a.name} and {b.name} differ from byte {next(i for i, (x, y) in enumerate(zip(ba, bb)) if x != y) if len(ba) == len(bb) else min(len(ba), len(bb))}"
 
 
 def test_regular_writers_agree(tmp_path):
     for k, mod in MODS.items():
         _build_regular(mod, tmp_path / f"{k}.weft")
+    _identical(tmp_path / "py.weft", tmp_path / "rs.weft")
     with weft.open(tmp_path / "py.weft") as fa, weft_rs.open(tmp_path / "rs.weft") as fb:
         _compare(fa, fb)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_new_file_writers_agree(tmp_path, stream):
+    """One session, grid-only files and streams."""
+    for k, mod in MODS.items():
+        mod.write_grid(tmp_path / f"{k}.grid.weft", _regular_grid(mod)).close()
+        with mod.create(tmp_path / f"{k}.weft", _regular_grid(mod), attrs=ATTRS, stream=stream) as f:
+            a = f.create_array("v", "int16", chunks=(1, 32, 32), fill_value=-1, overview="max")
+            a.append({"run": [1, 2]}, np.arange(2 * 70 * 90, dtype=np.int16).reshape(2, 70, 90))
+    _identical(tmp_path / "py.grid.weft", tmp_path / "rs.grid.weft")
+    _identical(tmp_path / "py.weft", tmp_path / "rs.weft")
 
 
 def test_selections(tmp_path):
@@ -140,6 +165,10 @@ def test_compact(tmp_path, merge):
         _build_regular(weft, tmp_path / f"{k}.weft")
         r = mod.compact(tmp_path / f"{k}.weft", tmp_path / f"{k}.c.weft", merge=merge)
         assert set(r) == {"size_before", "size_after", "rewritten"}
+    _identical(tmp_path / "py.c.weft", tmp_path / "rs.c.weft")
+    for k, mod in MODS.items():  # in place
+        mod.compact(tmp_path / f"{k}.weft", merge=merge)
+    _identical(tmp_path / "py.weft", tmp_path / "rs.weft")
     with weft.open(tmp_path / "py.c.weft") as fa, weft_rs.open(tmp_path / "rs.c.weft") as fb:
         _compare(fa, fb)
     with weft.open(tmp_path / "rs.c.weft") as fa, weft_rs.open(tmp_path / "py.weft") as fb:
@@ -220,11 +249,26 @@ def test_irregular(tmp_path, grid_file, how, writer):
             gb.index_of([-5])
 
 
-def test_irregular_writers_agree(tmp_path, grid_file):
+@pytest.mark.parametrize("how", ["embed", "reference", "subset"])
+def test_irregular_writers_agree(tmp_path, grid_file, how):
+    grids = None if how == "embed" else [grid_file]
     for k, mod in MODS.items():
-        _build_irregular(mod, tmp_path / f"{k}.weft", grid_file, "embed")
-    with weft.open(tmp_path / "py.weft") as fa, weft_rs.open(tmp_path / "rs.weft") as fb:
+        _build_irregular(mod, tmp_path / f"{k}.weft", grid_file, how)
+        mod.compact(tmp_path / f"{k}.weft", tmp_path / f"{k}.c.weft", grids=grids)
+    _identical(tmp_path / "py.weft", tmp_path / "rs.weft")
+    _identical(tmp_path / "py.c.weft", tmp_path / "rs.c.weft")
+    with weft.open(tmp_path / "py.weft", grids=grids) as fa, weft_rs.open(tmp_path / "rs.weft", grids=grids) as fb:
         _compare(fa, fb)
+
+
+def test_append_compaction_writers_agree(tmp_path):
+    """Compaction on close of an append session (compact_threshold and merge_full)."""
+    for k, mod in MODS.items():
+        p = tmp_path / f"{k}.weft"
+        _build_regular(mod, p)
+        with mod.open(p, "a", compact_threshold=1.01, merge_full=True) as f:
+            f["depth"].write(np.full((1, 1, 32, 32), 1.5, np.float32), entry=2, year=0)
+    _identical(tmp_path / "py.weft", tmp_path / "rs.weft")
 
 
 def test_collection(tmp_path, grid_file):
