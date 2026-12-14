@@ -28,6 +28,17 @@ pub enum ColType {
 }
 
 impl ColType {
+    /// The type two columns share when one of them is null, or a list of nulls, where the
+    /// other has values: the other's type.
+    pub fn unify_null(a: &ColType, b: &ColType) -> Option<ColType> {
+        match (a, b) {
+            _ if a == b => Some(a.clone()),
+            (ColType::Null, t) | (t, ColType::Null) => Some(t.clone()),
+            (ColType::List(x), ColType::List(y)) => Some(ColType::List(Box::new(ColType::unify_null(x, y)?))),
+            _ => None,
+        }
+    }
+
     pub fn parse(s: &str) -> Result<ColType> {
         if let Some(inner) = s.strip_prefix("list<").and_then(|r| r.strip_suffix('>')) {
             return Ok(ColType::List(Box::new(ColType::parse(inner)?)));
@@ -112,6 +123,25 @@ impl Values {
             ColType::Prim(DType::Bool) => Values::Prim(Data::Bool(vec![])),
             t => Values::Prim(Data::filled(t.physical().unwrap(), 0, crate::data::Scalar::Int(0))),
         }
+    }
+
+    /// Null values (or lists of them) as `to`, for `n` rows of type `from`.
+    fn cast_null(self, from: &ColType, to: &ColType, n: usize) -> Result<Values> {
+        Ok(match (self, from, to) {
+            (v, f, t) if f == t => v,
+            (Values::Null(_), _, ColType::Prim(DType::Bool)) => Values::Prim(Data::Bool(vec![0; n])),
+            (Values::Null(_), _, ColType::String | ColType::Binary) => Values::Bytes { lens: vec![0; n], data: vec![] },
+            (Values::Null(_), _, ColType::List(c)) => Values::List { lens: vec![0; n], child: Box::new(Values::empty(c)) },
+            (Values::Null(_), _, t) => Values::Prim(Data::filled(t.physical().unwrap(), n, crate::data::Scalar::Int(0))),
+            (Values::List { lens, child }, ColType::List(f), ColType::List(t)) => {
+                let k = child.len();
+                if matches!(*child, Values::Null(_)) && k > 0 {
+                    bail!("lists may not hold nulls");
+                }
+                Values::List { lens, child: Box::new(child.cast_null(f, t, k)?) }
+            }
+            _ => bail!("cannot cast {} to {}", from.name(), to.name()),
+        })
     }
 
     pub(crate) fn append(&mut self, other: Values) -> Result<()> {
@@ -253,6 +283,17 @@ pub struct Column {
 }
 
 impl Column {
+    /// A null column (or list of nulls) as type `ty`; null rows become null slots of `ty`.
+    fn cast_null(&mut self, ty: &ColType, rows: usize) -> Result<()> {
+        let values = std::mem::replace(&mut self.values, Values::Null(0));
+        if self.ty == ColType::Null {
+            self.validity = Some(vec![false; rows]);
+        }
+        self.values = values.cast_null(&self.ty, ty, rows)?;
+        self.ty = ty.clone();
+        Ok(())
+    }
+
     pub fn new(name: impl Into<String>, ty: ColType, values: Values) -> Column {
         Column { name: name.into(), ty, tz: None, validity: None, values }
     }
@@ -312,8 +353,21 @@ impl Table {
                 bail!("cannot concatenate tables with different columns");
             }
             for (a, b) in out.columns.iter_mut().zip(&t.columns) {
+                let mut b = std::borrow::Cow::Borrowed(b);
                 if a.ty != b.ty {
-                    bail!("column {:?}: {} and {}", a.name, a.ty.name(), b.ty.name());
+                    // a null column (or list of nulls) takes the other side's type, as in the reference implementation
+                    let Some(ty) = ColType::unify_null(&a.ty, &b.ty) else {
+                        bail!("column {:?}: {} and {}", a.name, a.ty.name(), b.ty.name());
+                    };
+                    if a.ty != ty {
+                        a.cast_null(&ty, out.rows)?;
+                    }
+                    if b.ty != ty {
+                        b.to_mut().cast_null(&ty, t.rows)?;
+                    }
+                    if a.tz.is_none() {
+                        a.tz = b.tz.clone();
+                    }
                 }
                 let va = a.validity.take().unwrap_or_else(|| vec![true; out.rows]);
                 let vb = b.validity.clone().unwrap_or_else(|| vec![true; t.rows]);
@@ -627,5 +681,39 @@ mod tests {
             assert_eq!(ColType::parse(s).unwrap().name(), s);
         }
         assert!(ColType::parse("timestamp[h]").is_err());
+    }
+
+    #[test]
+    fn concat_promotes_null_columns() {
+        let t = |cols: Vec<Column>, rows| Table { rows, columns: cols };
+        let ints = |v: Vec<i64>| Values::Prim(Data::Int64(v));
+        let list_i64 = ColType::List(Box::new(ColType::Prim(DType::Int64)));
+        let list_null = ColType::List(Box::new(ColType::Null));
+        let a = t(
+            vec![
+                Column::new("x", ColType::Null, Values::Null(2)),
+                Column::new("l", list_i64.clone(), Values::List { lens: vec![1, 0], child: Box::new(ints(vec![5])) }),
+            ],
+            2,
+        );
+        let b = t(
+            vec![
+                Column::new("x", ColType::Prim(DType::Int64), ints(vec![7])),
+                Column::new("l", list_null.clone(), Values::List { lens: vec![0], child: Box::new(Values::Null(0)) }),
+            ],
+            1,
+        );
+        let c = Table::concat(&[a, b]).unwrap();
+        let x = c.column("x").unwrap();
+        assert_eq!(x.ty, ColType::Prim(DType::Int64));
+        assert_eq!(x.values, ints(vec![0, 0, 7]));
+        assert_eq!(x.validity, Some(vec![false, false, true]));
+        let l = c.column("l").unwrap();
+        assert_eq!(l.ty, list_i64);
+        assert_eq!(l.values, Values::List { lens: vec![1, 0, 0], child: Box::new(ints(vec![5])) });
+        // lists that hold nulls cannot take a type
+        let bad = t(vec![Column::new("l", list_null, Values::List { lens: vec![1], child: Box::new(Values::Null(1)) })], 1);
+        let ok = t(vec![Column::new("l", list_i64, Values::List { lens: vec![0], child: Box::new(ints(vec![])) })], 1);
+        assert!(Table::concat(&[ok, bad]).is_err());
     }
 }

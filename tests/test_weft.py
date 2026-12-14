@@ -909,6 +909,19 @@ def test_collection_union_read_and_index(tmp_path):
         c["elev"].read(run=12)
 
 
+def test_collection_of_members_on_irregular_grid(tmp_path):
+    g, _, _ = irregular_grid(n=200)
+    gp = tmp_path / "grid.weft"
+    weft.write_grid(gp, g).close()
+    d = RNG.random((3, 200)).astype("float32")
+    for i, rows in enumerate([[0, 1], [2]]):
+        with weft.create(tmp_path / f"m{i}.weft", grid_file=gp) as f:
+            f.create_array("v", "float32", chunks=(1, 64)).append({"run": rows}, d[rows])
+    with weft.open_collection(str(tmp_path / "m*.weft"), grids=gp) as c:
+        s = c["v"].read()  # level-0 reads need the grid's cell ids after the members were scanned
+        assert np.array_equal(s.data, d) and np.array_equal(s.cells, g.ids())
+
+
 def test_collection_rejects_mismatches(tmp_path):
     g, _ = regular_grid()
     gp = tmp_path / "grid.weft"

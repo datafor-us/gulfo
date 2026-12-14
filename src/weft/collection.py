@@ -255,7 +255,8 @@ class Collection:
                     if len(x.values) > len(cur.values):
                         d["axes"][j] = _AxisState(x.name, x.values, x.sorted, None)
                 d["parts"].append((mi, cat))
-            m.close()  # reopened on demand; keeps file handles bounded for large collections
+            if mi:  # the first member stays open: the collection reads its grid
+                m.close()  # reopened on demand; keeps file handles bounded for large collections
         for d in arrays.values():
             parts = d.pop("parts")
             d["catalog"] = pl.concat([c for _, c in parts], how="vertical_relaxed")

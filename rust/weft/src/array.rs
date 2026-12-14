@@ -946,7 +946,9 @@ impl Array {
     // --- writing ----------------------------------------------------------------------
 
     fn writer(&self) -> Result<&Arc<Writer>> {
-        self.writer.as_ref().ok_or_else(|| value_err(format!("array {:?}: file is not open for writing", self.name)))
+        self.writer
+            .as_ref()
+            .ok_or_else(|| crate::Error::Io(std::io::Error::other(format!("array {:?}: file is not open for writing", self.name))))
     }
 
     /// Append entries: `catalog` rows and optionally their data, of shape (n, *axes,

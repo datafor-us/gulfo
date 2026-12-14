@@ -28,3 +28,6 @@ dist/
 !/conformance/files/*.weft
 !/conformance/files/*.weftc
 !/conformance/files/*.weft-journal
+
+# Native extension built by maturin in place (rust/weft-py)
+*.so

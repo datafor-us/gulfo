@@ -1,0 +1,240 @@
+"""weft_rs against the reference implementation (``weft``): files written by either must read
+the same with both, and the Python API must behave the same."""
+
+import datetime as dt
+
+import numpy as np
+import polars as pl
+import pytest
+import shapely
+import weft
+import weft_rs
+
+RNG = np.random.default_rng(7)
+MODS = {"py": weft, "rs": weft_rs}
+
+
+def _same(a, b):
+    a, b = np.asarray(a), np.asarray(b)
+    assert a.shape == b.shape and a.dtype == b.dtype, (a.shape, a.dtype, b.shape, b.dtype)
+    if a.dtype.kind == "f":
+        assert np.array_equal(a.view(f"u{a.itemsize}"), b.view(f"u{b.itemsize}"))
+    else:
+        assert np.array_equal(a, b)
+
+
+def _frames(a: pl.DataFrame, b: pl.DataFrame):
+    """Frames equal; Object columns (lists, from ``Selection.to_polars``) by value."""
+    assert a.schema == b.schema, (a.schema, b.schema)
+    obj = [c for c, t in a.schema.items() if t == pl.Object]
+    assert a.drop(obj).equals(b.drop(obj))
+    for c in obj:
+        assert [None if v is None else list(v) for v in a[c]] == [None if v is None else list(v) for v in b[c]]
+
+
+def _catalog(rows, start):
+    n = len(rows)
+    return pl.DataFrame({
+        "run": rows,
+        "name": [None if i % 3 == 1 else f"run-{start + i}" for i in range(n)],
+        "day": [dt.date(2030, 1, 1) + dt.timedelta(days=start + i) for i in range(n)],
+        "at": pl.Series([dt.datetime(2030, 1, 1, 12) + dt.timedelta(hours=start + i) for i in range(n)]).dt.replace_time_zone("UTC"),
+        "w": [None if i % 2 else 0.5 * (start + i) for i in range(n)],
+        "tags": [[start + i, 7] if i % 2 else [] for i in range(n)],
+        "ok": [bool(i % 2) for i in range(n)],
+        "blob": [bytes([start + i]) * i for i in range(n)],
+    })
+
+
+# --- regular -----------------------------------------------------------------------------------
+
+
+def _regular_grid(mod):
+    mask = np.zeros((70, 90), bool)
+    mask[10:60, 5:85] = True
+    return mod.RegularGrid("EPSG:26915", [100, 0, 0, 0, -100, 7000], (70, 90), mask=mask, levels=2)
+
+
+def _build_regular(mod, path):
+    rng = np.random.default_rng(1)
+    years = np.array([2030, 2040, 2050], np.int32)
+    with mod.create(path, _regular_grid(mod), attrs={"title": "synthetic"}) as f:
+        a = f.create_array("depth", "float32", axes={"year": years}, chunks=(1, 2, 32, 32), fill_value=float("nan"),
+                           overview="mean", attrs={"units": "m"})
+        b = f.create_array("cls", "uint8", axes={"kind": mod.Axis(np.array(["b", "a"]), sorted=False)}, chunks=(2, 1, 64, 64),
+                           fill_value=255, overview="mode")
+        d = np.round(rng.random((2, 3, 70, 90)) * 10, 2).astype(np.float32)
+        d[:, :, ::7, ::5] = np.nan
+        a.append(_catalog([1, 2], 0), d)
+        a.append(_catalog([3], 2))
+        a.write(d[:1, 1:, 20:40, 30:60], entry=2, window_origin=(20, 30), year=1)
+        b.append({"run": [1, 2, 3]}, rng.integers(0, 5, (3, 2, 70, 90), dtype=np.uint8))
+    with mod.open(path, "a") as f:
+        f["depth"].extend_axis("year", [2060])
+        f["depth"].write(np.full((1, 1, 70, 90), 4.25, np.float32), entry=1, year=3)
+        f["cls"].append({"run": [4]})
+        f.attrs["edited"] = True
+
+
+def _compare(fa, fb, **sel):
+    assert sorted(fa.arrays) == sorted(fb.arrays)
+    assert fa.attrs == fb.attrs
+    assert fa.grid.fingerprint == fb.grid.fingerprint
+    for name in fa.arrays:
+        a, b = fa[name], fb[name]
+        assert a.dtype == b.dtype and a.dims == b.dims and a.levels == b.levels and a.chunks == b.chunks
+        assert a.catalog.equals(b.catalog), (a.catalog, b.catalog)
+        for x in a.axis_names:
+            _same(a.axis(x), b.axis(x))
+        assert a.coverage().equals(b.coverage())
+        for lv in range(a.levels + 1):
+            assert a.shape(lv) == b.shape(lv)
+            _same(a.read(level=lv).data, b.read(level=lv).data)
+
+
+@pytest.mark.parametrize("writer", ["py", "rs"])
+def test_regular(tmp_path, writer):
+    p = tmp_path / "r.weft"
+    _build_regular(MODS[writer], p)
+    with weft.open(p) as fa, weft_rs.open(p) as fb:
+        _compare(fa, fb)
+        assert fb["depth"].attrs == {"units": "m"} and fb.attrs == {"title": "synthetic", "edited": True}
+
+
+def test_regular_writers_agree(tmp_path):
+    for k, mod in MODS.items():
+        _build_regular(mod, tmp_path / f"{k}.weft")
+    with weft.open(tmp_path / "py.weft") as fa, weft_rs.open(tmp_path / "rs.weft") as fb:
+        _compare(fa, fb)
+
+
+def test_selections(tmp_path):
+    p = tmp_path / "r.weft"
+    _build_regular(weft, p)
+    with weft.open(p) as fa, weft_rs.open(p) as fb:
+        for kw in [{}, {"entries": [2, 0], "year": (2035, 2060)}, {"run": [1, 3], "bbox": (1000, 2000, 4000, 5000)},
+                   {"entries": pl.col("name").is_null(), "window": (1, 5, 2, 9), "level": 1}, {"year": slice(1, None, 2), "level": 2},
+                   {"year": 2040, "ok": True}]:
+            x, y = fa["depth"].read(**kw), fb["depth"].read(**kw)
+            _same(x.data, y.data)
+            assert x.catalog.equals(y.catalog) and x.window == y.window and x.level == y.level
+            _frames(x.to_polars(), y.to_polars())
+        x, y = fa["cls"].read(kind="a"), fb["cls"].read(kind="a")
+        _same(x.data, y.data)
+        _frames(x.to_polars(drop_fill=False), y.to_polars(drop_fill=False))
+        out = np.empty_like(y.data)
+        assert fb["cls"].read(kind="a", out=out).data is out
+        _same(fa["depth"].read_chunk((0, 1, 1, 2), level=0), fb["depth"].read_chunk((0, 1, 1, 2), level=0))
+        assert fa["depth"].coverage(expand=True).equals(fb["depth"].coverage(expand=True))
+        assert fa.grid.window((1000, 2000, 4000, 5000), 1) == fb.grid.window((1000, 2000, 4000, 5000), 1)
+        _same(fa.grid.mask(1), fb.grid.mask(1))
+        with pytest.raises(KeyError):
+            fb["depth"].read(year=2031)
+        with pytest.raises(KeyError):
+            fb["depth"].read(nope=1)
+
+
+@pytest.mark.parametrize("merge", [True, "full", False])
+def test_compact(tmp_path, merge):
+    for k, mod in MODS.items():
+        _build_regular(weft, tmp_path / f"{k}.weft")
+        r = mod.compact(tmp_path / f"{k}.weft", tmp_path / f"{k}.c.weft", merge=merge)
+        assert set(r) == {"size_before", "size_after", "rewritten"}
+    with weft.open(tmp_path / "py.c.weft") as fa, weft_rs.open(tmp_path / "rs.c.weft") as fb:
+        _compare(fa, fb)
+    with weft.open(tmp_path / "rs.c.weft") as fa, weft_rs.open(tmp_path / "py.weft") as fb:
+        _compare(fa, fb)
+
+
+def test_errors(tmp_path):
+    with pytest.raises(weft_rs.FormatError):
+        (tmp_path / "x.weft").write_bytes(b"not a weft file at all" * 10)
+        weft_rs.open(tmp_path / "x.weft")
+    with pytest.raises(ValueError):
+        weft_rs.create(tmp_path / "y.weft")
+    p = tmp_path / "r.weft"
+    _build_regular(weft_rs, p)
+    with weft_rs.open(p) as f, pytest.raises(OSError):
+        f.create_array("z", "int8", chunks=(1, 8, 8))
+    f = weft_rs.open(p)
+    f.close()
+    f.close()
+
+
+# --- irregular ---------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def grid_file(tmp_path_factory):
+    n = 400
+    pts = RNG.random((n, 2)) * 5000
+    geoms = shapely.buffer(shapely.points(pts), 30, quad_segs=2)
+    geoms[:3] = None
+    ids = RNG.permutation(np.arange(1000, 1000 + 2 * n))[:n]
+    p = tmp_path_factory.mktemp("grid") / "g.grid.weft"
+    weft.write_grid(p, weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915", min_cells=16)).close()
+    return p
+
+
+def _build_irregular(mod, path, grid_file, how):
+    g = weft.open(grid_file).grid
+    if how == "embed":
+        f = mod.create(path, g if mod is weft else grid_file)
+    elif how == "reference":
+        f = mod.create(path, grid_file=grid_file)
+    else:
+        f = mod.create(path, grid_file=grid_file, cells=g.ids()[::3])
+    with f:
+        rng = np.random.default_rng(2)
+        n = f.grid.spatial_shape(0)[0]
+        days = np.array(["2030-01-01", "2030-01-02", "2030-01-05"], "datetime64[D]")
+        a = f.create_array("v", "float64", axes={"date": days}, chunks=(1, 2, 64), fill_value=-9999.0,
+                           overview=None if how == "subset" else "mean")
+        d = np.round(rng.random((2, 3, n)) * 100, 1)
+        d[:, :, ::11] = -9999.0
+        a.append(_catalog([1, 2], 0), d)
+        a.write(d[:1, :1], entry=1, date=2)
+
+
+@pytest.mark.parametrize("how", ["embed", "reference", "subset"])
+@pytest.mark.parametrize("writer", ["py", "rs"])
+def test_irregular(tmp_path, grid_file, how, writer):
+    p = tmp_path / "i.weft"
+    _build_irregular(MODS[writer], p, grid_file, how)
+    grids = None if how == "embed" else [grid_file]
+    with weft.open(p, grids=grids) as fa, weft_rs.open(p, grids=grids) as fb:
+        _compare(fa, fb)
+        ga, gb = fa.grid, fb.grid
+        assert ga.levels == gb.levels and ga.spatial_shape(0) == gb.spatial_shape(0)
+        _same(ga.ids(), gb.ids())
+        ids = ga.ids()[[5, 0, 9]]
+        _same(ga.index_of(ids), gb.index_of(ids))
+        bbox = (1000, 1000, 3000, 2500)
+        _same(ga.cells_in_bbox(bbox), gb.cells_in_bbox(bbox))
+        for kw in [{"cells": ids}, {"bbox": bbox, "date": np.datetime64("2030-01-02")}, {"level": gb.levels}]:
+            x, y = fa["v"].read(**kw), fb["v"].read(**kw)
+            _same(x.data, y.data)
+            _same(x.cells, y.cells)
+            _frames(x.to_polars(), y.to_polars())
+        with pytest.raises(KeyError):
+            gb.index_of([-5])
+
+
+def test_irregular_writers_agree(tmp_path, grid_file):
+    for k, mod in MODS.items():
+        _build_irregular(mod, tmp_path / f"{k}.weft", grid_file, "embed")
+    with weft.open(tmp_path / "py.weft") as fa, weft_rs.open(tmp_path / "rs.weft") as fb:
+        _compare(fa, fb)
+
+
+def test_collection(tmp_path, grid_file):
+    paths = []
+    for i in range(2):
+        p = tmp_path / f"m{i}.weft"
+        _build_irregular(weft_rs, p, grid_file, "reference")
+        paths.append(p)
+    with weft.open_collection(paths, grids=[grid_file]) as ca, weft_rs.open_collection(paths, grids=[grid_file]) as cb:
+        x, y = ca["v"].read(), cb["v"].read()
+        _same(x.data, y.data)
+        assert x.catalog.equals(y.catalog)
+        _same(ca["v"].read(entries=[3, 0], level=1).data, cb["v"].read(entries=[3, 0], level=1).data)

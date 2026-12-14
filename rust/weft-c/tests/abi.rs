@@ -1,7 +1,8 @@
-//! The C interface, from C (`tests/c/regular.c`, built with the system C compiler) and from
-//! Fortran (`tests/fortran/regular.f90`, when `gfortran` is installed): each writes the
-//! regular-grid file of the writer tests, which must read exactly like the one the Rust API
-//! writes (and so like Python's: see `weft/tests/writer.rs`), and checks what it reads back.
+//! The C interface, from C (`tests/c`, built with the system C compiler) and from Fortran
+//! (`tests/fortran`, built with `gfortran` and the module in `fortran/weft.f90`). Each program
+//! writes a file of the writer tests, the regular-grid one or the irregular-grid one (embedded,
+//! referenced or on a subset, then compacted), which must read exactly like the one the Rust
+//! API writes (and so like Python's: see `weft/tests/writer.rs`).
 
 #[path = "../../weft/tests/common/mod.rs"]
 mod common;
@@ -30,10 +31,6 @@ fn static_lib() -> PathBuf {
             .expect("cargo built no libweft_c.a")
     })
     .clone()
-}
-
-fn has(tool: &str) -> bool {
-    Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 fn run(cmd: &mut Command) -> String {
@@ -88,41 +85,56 @@ fn c() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Run an irregular-grid program for each way of holding the grid, and check the file it
+/// writes, and its compacted copy, against the Rust writer's.
+fn check_irregular(exe: &Path, dir: &Path) {
+    for how in ["embed", "reference", "subset"] {
+        let ours = dir.join(format!("prog-{how}.weft"));
+        let reference = dir.join(format!("rust-{how}.weft"));
+        assert_eq!(run(Command::new(exe).arg(&ours).arg(topo()).arg(how)).trim(), "ok");
+        write_irregular(&reference, how);
+        let want = rust_summary(&reference);
+        assert_eq!(rust_summary(&ours), want, "{how}");
+        assert_eq!(rust_summary(&dir.join(format!("prog-{how}.weft.c.weft"))), want, "{how}, compacted");
+    }
+}
+
+/// Build a Fortran test program with the module.
+fn gfortran(src: &str, exe: &Path, dir: &Path) {
+    run(Command::new("gfortran")
+        .args(["-std=f2018", "-Wall", "-Werror", "-O1", "-J"])
+        .arg(dir)
+        .arg("-o")
+        .arg(exe)
+        .arg(here().join("fortran/weft.f90"))
+        .arg(here().join("tests/fortran").join(src))
+        .arg(static_lib())
+        .args(SYS_LIBS));
+}
+
 #[test]
 fn c_irregular() {
     let dir = scratch("abi-c-irregular");
     let exe = dir.join("irregular");
     cc("irregular.c", &exe);
-    for how in ["embed", "reference", "subset"] {
-        let ours = dir.join(format!("c-{how}.weft"));
-        let reference = dir.join(format!("rust-{how}.weft"));
-        assert_eq!(run(Command::new(&exe).arg(&ours).arg(topo()).arg(how)).trim(), "ok");
-        write_irregular(&reference, how);
-        let want = rust_summary(&reference);
-        assert_eq!(rust_summary(&ours), want, "{how}");
-        let compacted = dir.join(format!("c-{how}.weft.c.weft"));
-        assert_eq!(rust_summary(&compacted), want, "{how}, compacted");
-    }
+    check_irregular(&exe, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fortran() {
-    if !has("gfortran") {
-        eprintln!("skipped: gfortran is not installed");
-        return;
-    }
     let dir = scratch("abi-fortran");
     let exe = dir.join("regular");
-    run(Command::new("gfortran")
-        .args(["-std=f2018", "-Wall", "-O1", "-J"])
-        .arg(&dir)
-        .arg("-o")
-        .arg(&exe)
-        .arg(here().join("fortran/weft.f90"))
-        .arg(here().join("tests/fortran/regular.f90"))
-        .arg(static_lib())
-        .args(SYS_LIBS));
+    gfortran("regular.f90", &exe, &dir);
     check_program(&exe, &dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fortran_irregular() {
+    let dir = scratch("abi-fortran-irregular");
+    let exe = dir.join("irregular");
+    gfortran("irregular.f90", &exe, &dir);
+    check_irregular(&exe, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -467,6 +467,8 @@ contains
     gp = c_null_ptr
     sl = 0.01_c_double
     mg = WEFT_MERGE_ALL
+    b = 0
+    a = 0
     if (present(dst)) then
       d = cstr(dst)
       dp = c_loc(d)

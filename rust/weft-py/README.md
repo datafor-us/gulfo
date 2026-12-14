@@ -1,0 +1,26 @@
+# weft-rs
+
+Python bindings to the Rust implementation of weft (`rust/weft`), imported as `weft_rs`. The API follows the reference implementation (`weft`, in `src/weft`): `open`, `create`, `compact` and `open_collection` return objects with the same methods, selections and polars catalogs. Decoding, encoding, overviews and compaction run in Rust and release the GIL.
+
+```python
+import numpy as np
+import weft_rs
+
+with weft_rs.create("depth.weft", weft_rs.RegularGrid("EPSG:26915", [100, 0, 0, 0, -100, 7000], (70, 90))) as f:
+    a = f.create_array("depth", "float32", axes={"year": [2030, 2040]}, chunks=(1, 1, 64, 64), overview="mean")
+    a.append({"run": [1]}, np.zeros((1, 2, 70, 90), "float32"))
+
+with weft_rs.open("depth.weft") as f:
+    s = f["depth"].read(run=1, year=2040, bbox=(1000, 2000, 4000, 5000))
+```
+
+Irregular grids are built with the reference implementation (`weft.write_grid`); `weft_rs.create` embeds the grid of an existing file (`grid=<path>`) or references it (`grid_file=<path>`, optionally with `cells=` for a subset).
+
+## Development
+
+```sh
+cd rust/weft-py
+uv run pytest        # builds the extension with maturin, then runs the tests
+```
+
+`tests/test_conformance.py` runs the conformance corpus; `tests/test_cross.py` checks files written by either implementation read the same through both.

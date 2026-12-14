@@ -75,7 +75,7 @@ program regular
   call weft_array_shape(f, 'v', shp)
   if (any(shp /= [int(W, int64), int(H, int64), 4_int64, 3_int64])) error stop 6
   allocate (full(W, H, 4, 3))
-  call weft_read(f, 'v', all)
+  call weft_read(f, 'v', full)
   bad = 0
   do e = 0, 2
     do y = 0, 3

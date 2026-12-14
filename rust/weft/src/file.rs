@@ -429,7 +429,7 @@ impl File {
     }
 
     fn writer(&self) -> Result<Arc<Writer>> {
-        self.writer.clone().ok_or_else(|| value_err("file is not open for writing"))
+        self.writer.clone().ok_or_else(|| crate::Error::Io(std::io::Error::other("file is not open for writing")))
     }
 
     /// Define a new array with dims (entry, *axes, *spatial).

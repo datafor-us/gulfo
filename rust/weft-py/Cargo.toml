@@ -1,0 +1,20 @@
+[package]
+name = "weft-py"
+description = "Python bindings for the weft geospatial array format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "_weft"
+crate-type = ["cdylib"]
+# the extension links against the interpreter that loads it, so it has no Rust tests of its own
+test = false
+doctest = false
+
+[dependencies]
+numpy = "0.30"
+pyo3 = "0.30"
+serde_json = "1.0"
+weft = { path = "../weft" }
