@@ -39,7 +39,10 @@ _GEO = ("IrregularGrid", "clean_coverage", "detect_quantum", "snap")
 def __getattr__(name):
     # grid building needs shapely: import it on first use
     if name in _GEO:
-        from . import _irregular
+        try:
+            from . import _irregular
+        except ModuleNotFoundError as e:
+            raise ModuleNotFoundError(f"gulfo.{name} needs shapely: install gulfo[geo]") from e
 
         return getattr(_irregular, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

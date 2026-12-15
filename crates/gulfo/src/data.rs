@@ -310,7 +310,7 @@ impl Data {
 
     /// Elements from little-endian bytes. Bool bytes other than 0 read as true.
     pub fn from_le_bytes(dtype: DType, b: &[u8]) -> Result<Data> {
-        if b.len() % dtype.size() != 0 {
+        if !b.len().is_multiple_of(dtype.size()) {
             bail!("{} bytes is not a whole number of {} values", b.len(), dtype.name());
         }
         Ok(match dtype {

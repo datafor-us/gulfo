@@ -152,7 +152,7 @@ pub fn encode(cov: &[Vec<CovBox>]) -> Vec<i64> {
 pub fn decode(rows: &[i64], n_entries: usize, axis_lens: &[usize]) -> Result<Vec<Vec<CovBox>>> {
     let k = axis_lens.len();
     let w = 2 + 2 * k;
-    if rows.len() % w != 0 {
+    if !rows.len().is_multiple_of(w) {
         bail!("coverage has {} values, not a multiple of {w}", rows.len());
     }
     let mut cov = vec![Vec::new(); n_entries];

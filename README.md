@@ -157,7 +157,7 @@ with gulfo.open_crosswalk("xw/dem_to_zones.gulfo", grids="grids/") as x, gulfo.o
 x = gulfo.Crosswalk.resample(fine, coarse)                        # two open files on regular grids
 ```
 
-Cell geometries (`f.grid.geometries()`) and writing crosswalks need shapely; install `gulfo[geo]`, which also brings pyproj for comparing CRSs and for the WGS84 boxes in libraries.
+Building irregular grids, cell geometries (`f.grid.geometries()`) and writing crosswalks need shapely; install `gulfo[geo]`, which also brings pyproj for comparing CRSs and for the WGS84 boxes in libraries.
 
 ### Remote reading
 
@@ -186,3 +186,5 @@ cargo test                              # the Rust implementation and its C ABI
 ```
 
 `conformance/` holds a corpus of GULFo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that both implementations pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run --project reference python conformance/generate.py`.
+
+GitHub Actions runs all of this on every push and pull request (`.github/workflows/ci.yml`), along with rustfmt, clippy in both feature configurations, a build with the oldest supported Rust (`rust-version` in `Cargo.toml`), the Python tests on the oldest and newest supported Pythons, and ruff. `.github/workflows/wheels.yml` builds the `gulfo` wheels (see [crates/gulfo-py](crates/gulfo-py/README.md#development)).

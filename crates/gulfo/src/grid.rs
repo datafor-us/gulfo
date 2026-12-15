@@ -491,7 +491,7 @@ impl IrregularGrid {
             bail!("group index of {} bytes", b.len());
         }
         let v: Vec<f64> = crate::data::vec_from_le(&b);
-        Ok(Some(v.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()))
+        Ok(Some(v.as_chunks::<4>().0.to_vec()))
     }
 
     /// Geometry of every cell of a topology grid (`None` for cells without geometry).

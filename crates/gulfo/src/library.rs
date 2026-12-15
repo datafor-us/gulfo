@@ -68,18 +68,18 @@ impl Library {
     /// the children that list it.
     pub fn grid_href(&self, fingerprint: &str) -> Result<Option<PathBuf>> {
         for g in self.list("grids") {
-            if g.get("fingerprint").and_then(Value::as_str) == Some(fingerprint) {
-                if let Some(h) = g.get("href").and_then(Value::as_str) {
-                    return Ok(Some(self.href(h)));
-                }
+            if g.get("fingerprint").and_then(Value::as_str) == Some(fingerprint)
+                && let Some(h) = g.get("href").and_then(Value::as_str)
+            {
+                return Ok(Some(self.href(h)));
             }
         }
         for c in self.list("children") {
             let lists = c.get("grids").and_then(Value::as_array).is_some_and(|g| g.iter().any(|x| x.as_str() == Some(fingerprint)));
-            if let (true, Some(h)) = (lists, c.get("href").and_then(Value::as_str)) {
-                if let Some(p) = self.child(h)?.grid_href(fingerprint)? {
-                    return Ok(Some(p));
-                }
+            if let (true, Some(h)) = (lists, c.get("href").and_then(Value::as_str))
+                && let Some(p) = self.child(h)?.grid_href(fingerprint)?
+            {
+                return Ok(Some(p));
             }
         }
         Ok(None)
@@ -215,7 +215,7 @@ fn iso_date(days: i64) -> String {
 fn iso_time(secs: i64, nanos: u32) -> String {
     let (days, s) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let mut out = format!("{}T{:02}:{:02}:{:02}", iso_date(days), s / 3600, s / 60 % 60, s % 60);
-    if nanos % 1000 != 0 {
+    if !nanos.is_multiple_of(1000) {
         out.push_str(&format!(".{nanos:09}"));
     } else if nanos != 0 {
         out.push_str(&format!(".{:06}", nanos / 1000));
@@ -388,7 +388,7 @@ fn array_record(src: &dyn Source, m: &Value, max_distinct: usize) -> Result<Valu
     let boxes = match truthy(m.get("coverage")) {
         Some(r) => {
             let b = zstd_decompress(&read_record(src, Ref::from_json(r)?)?)?;
-            let rows: Vec<i64> = b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+            let rows: Vec<i64> = b.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect();
             coverage::decode(&rows, n, &lens)?
         }
         None => vec![Vec::new(); n],

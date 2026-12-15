@@ -261,10 +261,10 @@ impl Page {
 
     /// Whether chunk `coords` has slices.
     fn has(&self, coords: &[usize]) -> bool {
-        if let Some(&n) = self.last.get(coords) {
-            if n >= self.cuts.get(coords).copied().unwrap_or(0) {
-                return true;
-            }
+        if let Some(&n) = self.last.get(coords)
+            && n >= self.cuts.get(coords).copied().unwrap_or(0)
+        {
+            return true;
         }
         if self.cuts.contains_key(coords) {
             return false;
@@ -746,7 +746,7 @@ impl Array {
         }
         let Some(r) = self.coverage_ref else { return Ok(Vec::new()) };
         let v: Vec<i64> = vec_from_le(&zstd_decompress(&read_record(&*self.src, r)?)?);
-        if v.len() % w != 0 {
+        if !v.len().is_multiple_of(w) {
             bail!("array {:?}: coverage has {} values, not a multiple of {w}", self.name, v.len());
         }
         let rows: Vec<Vec<i64>> = v.chunks_exact(w).map(<[i64]>::to_vec).collect();
@@ -839,7 +839,7 @@ impl Array {
             }
             if row[3] != 0 {
                 let rows: Vec<i64> = vec_from_le(&zstd_decompress(&read_record(&*self.src, Ref::new(row[2] as u64, row[3] as u64))?)?);
-                if rows.len() % (3 * nd + 2) != 0 {
+                if !rows.len().is_multiple_of(3 * nd + 2) {
                     bail!("array {:?}: slice page has a partial row", self.name);
                 }
                 page.rows = rows;
@@ -1261,11 +1261,11 @@ impl Array {
     /// Validity per value: not fill, not NaN, and on a valid cell.
     fn valid_mask(&self, block: &NdArray, start: &[usize], level: usize) -> Result<Vec<bool>> {
         let mut v = block.data.valid(self.fill());
-        if let Some(m) = self.spatial_mask(&block.shape, start, level)? {
-            if !m.is_empty() {
-                for (i, x) in v.iter_mut().enumerate() {
-                    *x &= m[i % m.len()];
-                }
+        if let Some(m) = self.spatial_mask(&block.shape, start, level)?
+            && !m.is_empty()
+        {
+            for (i, x) in v.iter_mut().enumerate() {
+                *x &= m[i % m.len()];
             }
         }
         Ok(v)
@@ -1688,7 +1688,7 @@ impl Array {
             live += d.chunks_exact(4 + self.k()).map(|r| (r[1] + r[3]) as u64).sum::<u64>();
             for e in 0..self.n_chunks(level)[0] {
                 live += self.with_page(level, e, true, |p| {
-                    p.c.chunks_exact(2).map(|x| x[1]).sum::<u64>()
+                    p.c.as_chunks::<2>().0.iter().map(|x| x[1]).sum::<u64>()
                         + p.rows.chunks_exact(p.width()).map(|r| r[r.len() - 1] as u64).sum::<u64>()
                 })?;
             }
@@ -1713,7 +1713,7 @@ pub(crate) fn write_page(
     // the chunk index before the slice index, as the reference implementation writes them
     let cref = match keep.0 {
         Some(c) => Some(c),
-        None if c.chunks_exact(2).any(|x| x[1] != 0) => {
+        None if c.as_chunks::<2>().0.iter().any(|x| x[1] != 0) => {
             Some(w.write_record(b"BLOB", &zstd_i8(&c.iter().map(|&x| x as i64).collect::<Vec<_>>()))?)
         }
         None => None,

@@ -269,10 +269,12 @@ fn decode_serialized<'a>(
             },
             Step::Shuffle { element_size } => {
                 // a last shuffle by the value size: read the values straight from the planes
-                if k == 0 && size == Some(bytes.len()) && *element_size == ser.size() {
-                    if let Some(a) = unshuffle_values(&bytes, ser, want) {
-                        return Ok((a, sides, dtypes));
-                    }
+                if k == 0
+                    && size == Some(bytes.len())
+                    && *element_size == ser.size()
+                    && let Some(a) = unshuffle_values(&bytes, ser, want)
+                {
+                    return Ok((a, sides, dtypes));
                 }
                 unshuffle(&bytes, *element_size)
             }
@@ -378,7 +380,7 @@ fn unshuffle_values(src: &[u8], ser: DType, m: usize) -> Option<Data> {
         let planes: [&[u8]; S] = std::array::from_fn(|k| &src[k * n..k * n + m]);
         (0..m).map(|i| T::read_le(&std::array::from_fn::<u8, S, _>(|k| planes[k][i]))).collect()
     }
-    if src.len() % ser.size() != 0 || m > src.len() / ser.size() {
+    if !src.len().is_multiple_of(ser.size()) || m > src.len() / ser.size() {
         return None;
     }
     Some(match ser {

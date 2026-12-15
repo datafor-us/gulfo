@@ -307,7 +307,7 @@ impl Crosswalk {
                 if b.len() % 8 != 0 {
                     bail!("zones pixels are not int64");
                 }
-                let pixels: Vec<i64> = b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+                let pixels: Vec<i64> = b.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect();
                 if pixels.len() != nt {
                     bail!("{} pixel counts for {nt} target cells", pixels.len());
                 }

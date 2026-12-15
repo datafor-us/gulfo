@@ -50,4 +50,6 @@ cd crates/gulfo-py
 uv run pytest        # builds the extension with maturin, then runs the tests
 ```
 
+Wheels use Python's stable ABI (abi3): one wheel per platform serves every Python from 3.12 on. Build one with `uvx maturin build --release` and an sdist with `uvx maturin sdist`. `tests/smoke.py` checks an installed `gulfo` without the reference implementation (`--geo` also builds an irregular grid). The `Wheels` workflow builds wheels for Linux (x86_64 and aarch64, manylinux), macOS (arm64 and x86_64) and Windows (x86_64) on version tags, on pull requests that change the packaging, and on demand. It smoke-tests the wheels that run on their build machine with Pythons 3.12 and 3.14, and keeps wheels and sdist as artifacts; nothing is published.
+
 `tests/test_conformance.py` runs the conformance corpus; `tests/test_cross.py` checks files written by either implementation read the same through both, that both write the same bytes (data files, crosswalk files), and that the `gulfo` command behaves as `gulfo-reference` does.

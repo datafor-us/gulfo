@@ -1,0 +1,83 @@
+# Wheels of the Python bindings (gulfo): one abi3 wheel per platform for every Python >= 3.12,
+# plus an sdist. Each wheel that runs on its build machine is smoke-tested there on the
+# oldest and newest supported Pythons. Nothing is published: the wheels are artifacts.
+name: Wheels
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/wheels.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "crates/gulfo/Cargo.toml"
+      - "crates/gulfo-py/Cargo.toml"
+      - "crates/gulfo-py/pyproject.toml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64, smoke: true }
+          - { name: linux-aarch64, os: ubuntu-latest, target: aarch64, smoke: false }
+          - { name: macos-arm64, os: macos-latest, target: aarch64, smoke: true }
+          - { name: macos-x86_64, os: macos-latest, target: x86_64, smoke: false }
+          - { name: windows-x86_64, os: windows-latest, target: x64, smoke: true }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/gulfo-py
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: crates/gulfo-py/dist/*.whl
+      - if: matrix.smoke
+        uses: astral-sh/setup-uv@v10
+      - name: Smoke test
+        if: matrix.smoke
+        shell: bash
+        run: |
+          wheel=$(ls crates/gulfo-py/dist/*.whl)
+          for py in 3.12 3.14; do
+            uv venv --python "$py" "venv-$py"
+            VIRTUAL_ENV="venv-$py" uv pip install "gulfo[geo] @ $wheel"
+            uv run --no-project --python "venv-$py" python crates/gulfo-py/tests/smoke.py --geo
+          done
+          uv venv --python 3.12 venv-bare
+          VIRTUAL_ENV=venv-bare uv pip install "$wheel"
+          uv run --no-project --python venv-bare python crates/gulfo-py/tests/smoke.py
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: crates/gulfo-py
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: crates/gulfo-py/dist/*.tar.gz

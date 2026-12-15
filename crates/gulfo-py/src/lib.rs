@@ -794,11 +794,11 @@ fn usizes(v: Vec<i64>, what: &str) -> PyResult<Vec<usize>> {
 /// ring_part, ring_face (int64) and present (bool).
 fn new_rings(d: &Bound<'_, PyDict>) -> PyResult<NewCells> {
     let flat: Vec<f64> = vec_of(d, "coords")?;
-    if flat.len() % 2 != 0 {
+    if !flat.len().is_multiple_of(2) {
         return Err(value_error("coords needs x, y pairs"));
     }
     Ok(NewCells::Topology {
-        coords: flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect(),
+        coords: flat.as_chunks::<2>().0.iter().map(|c| [c[0], c[1]]).collect(),
         coord_ring: usizes(vec_of(d, "coord_ring")?, "ring index")?,
         ring_part: usizes(vec_of(d, "ring_part")?, "part index")?,
         ring_face: usizes(vec_of(d, "ring_face")?, "face index")?,

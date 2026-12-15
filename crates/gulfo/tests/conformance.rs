@@ -149,7 +149,7 @@ fn record_table(src: &FileSource, r: &Value) -> Table {
 
 fn record_i32(src: &FileSource, r: &Value) -> Vec<i64> {
     let b = zstd_decompress(&read_record(src, Ref::from_json(r).unwrap()).unwrap()).unwrap();
-    b.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap()) as i64).collect()
+    b.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c) as i64).collect()
 }
 
 // --- what a reader decodes from a file (generate.py's file_json) --------------------------------
@@ -420,10 +420,10 @@ fn check_error(case: &Value, fails: &mut Vec<String>) {
     match res {
         Ok(()) => fails.push(format!("{name}: no error")),
         Err(Error::Format(_)) => {
-            if case["stage"] == "read" {
-                if let Err(e) = File::open(&path, &grids) {
-                    fails.push(format!("{name}: failed to open, but only reading should fail: {e}"));
-                }
+            if case["stage"] == "read"
+                && let Err(e) = File::open(&path, &grids)
+            {
+                fails.push(format!("{name}: failed to open, but only reading should fail: {e}"));
             }
         }
         Err(e) => fails.push(format!("{name}: {e:?} is not a format error")),

@@ -148,7 +148,7 @@ fn plan(s: &File, merge: Merge) -> Result<Plan> {
             for (e, p) in pages(a, lv)?.iter().enumerate() {
                 let mk = merge_keys(a, lv, e, p, &shape, merge);
                 let mset: HashSet<usize> = mk.iter().copied().collect();
-                for (i, x) in p.c.chunks_exact(2).enumerate() {
+                for (i, x) in p.c.as_chunks::<2>().0.iter().enumerate() {
                     if x[1] > 0 && !mset.contains(&i) {
                         chunks.insert(x[0]);
                     }
@@ -312,14 +312,12 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
                         if a.is_all_fill(&block) {
                             return Ok((k, coords, None));
                         }
-                        if a.codec_selection == Selection::Ranked {
-                            if let Some((i, per_value)) = hint(src, a, lv, &p, &coords, &mset, &shape)? {
-                                if let Some(b) = codecs::encode(&block.data, &block.shape, &pipelines[i])? {
-                                    if b.len() as f64 <= HINT_SLACK * per_value * block.len() as f64 {
-                                        return Ok((k, coords, Some((i, b))));
-                                    }
-                                }
-                            }
+                        if a.codec_selection == Selection::Ranked
+                            && let Some((i, per_value)) = hint(src, a, lv, &p, &coords, &mset, &shape)?
+                            && let Some(b) = codecs::encode(&block.data, &block.shape, &pipelines[i])?
+                            && b.len() as f64 <= HINT_SLACK * per_value * block.len() as f64
+                        {
+                            return Ok((k, coords, Some((i, b))));
                         }
                         Ok((k, coords, Some(encode_best(&block.data, &block.shape, pipelines, a.codec_selection)?)))
                     };

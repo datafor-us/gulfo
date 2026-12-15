@@ -1,0 +1,89 @@
+# Tests: the Rust crates (with the C and Fortran ABI), the Python bindings and the reference
+# implementation, the conformance corpus, and lint.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # the writer tests compare with the reference implementation, run through uv
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      # the ABI tests build C and Fortran programs
+      - run: sudo apt-get update && sudo apt-get install -y gfortran
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets
+      - run: cargo clippy -p gulfo --all-targets --no-default-features
+      - run: cargo test
+
+  msrv:
+    name: Rust (minimum version)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain named by rust-version
+        run: |
+          v=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$v" --profile minimal
+          echo "MSRV=$v" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +"$MSRV" check --workspace --all-targets
+
+  python:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - name: Reference implementation
+        working-directory: reference
+        run: uv run --locked pytest
+      - name: Bindings (against the reference implementation)
+        working-directory: crates/gulfo-py
+        run: uv run --locked pytest
+
+  conformance:
+    name: Conformance and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+      - name: Conformance corpus is up to date
+        run: uv run --locked --project reference python conformance/generate.py --check
+      - run: uvx ruff check

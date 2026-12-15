@@ -2,7 +2,13 @@
 name = "gulfo"
 version = "0.1.0.dev0"
 description = "Python bindings for the Rust implementation of the GULFo grid data format"
+readme = "README.md"
 requires-python = ">=3.12"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: GIS",
+]
 dependencies = [
     "numpy>=2.0",
     "polars>=1.0",
@@ -34,6 +40,8 @@ build-backend = "maturin"
 [tool.maturin]
 python-source = "python"
 module-name = "gulfo._gulfo"
+# one wheel per platform for every Python >= 3.12 (pyo3's abi3-py312 feature, in Cargo.toml)
+exclude = ["**/__pycache__/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
