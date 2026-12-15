@@ -1,7 +1,7 @@
 [project]
 name = "gulfo-reference"
 version = "0.1.0.dev0"
-description = "Reference implementation (Python prototype) of the GULFo grid data format"
+description = "Reference implementation (Python prototype) of the Gulfo grid data format"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

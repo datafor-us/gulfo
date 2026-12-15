@@ -1,9 +1,9 @@
-# GULFo conformance corpus
+# Gulfo conformance corpus
 
-Files that exercise the GULFo 0.1 format (see [SPEC.md](../SPEC.md)), with the values a reader must decode from them and the files it must reject. Any implementation can run the corpus without the Python package. The expected values are JSON and NumPy `.npy` files, which most languages can read (in Rust, `serde_json` and `npyz`).
+Files that exercise the Gulfo 0.1 format (see [SPEC.md](../SPEC.md)), with the values a reader must decode from them and the files it must reject. Any implementation can run the corpus without the Python package. The expected values are JSON and NumPy `.npy` files, which most languages can read (in Rust, `serde_json` and `npyz`).
 
 - `cases.json`: the list of cases.
-- `files/`: the GULFo files, grid files, collection indexes and journals.
+- `files/`: the Gulfo files, grid files, collection indexes and journals.
 - `expected/`: what a reader must produce.
 - `generate.py`: rebuilds the corpus from seeded synthetic data with the reference writer (`uv run --project reference python conformance/generate.py`), or checks the reference reader against it (`--check`).
 

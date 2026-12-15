@@ -1,4 +1,4 @@
-//! Python bindings for GULFo: the native module `gulfo._gulfo`.
+//! Python bindings for Gulfo: the native module `gulfo._gulfo`.
 //!
 //! This layer is deliberately thin: it moves arrays, tables and definitions across the
 //! boundary and releases the GIL around file work. The Python package `gulfo` builds the
@@ -6,7 +6,7 @@
 //!
 //! Conventions:
 //! - Arrays cross as NumPy arrays in C order, with the array's own dtype.
-//! - Table columns cross as dicts: `name`, `type` (a GULFo table type, SPEC §2.5), `len`,
+//! - Table columns cross as dicts: `name`, `type` (a Gulfo table type, SPEC §2.5), `len`,
 //!   optional `tz` and `valid` (a bool array, present only when the column has nulls), and
 //!   the values: `values` (an array of the physical type) for primitives, dates, timestamps
 //!   and durations; `lens` (int32) and `data` (bytes) for strings and binary; `lens` and
@@ -32,11 +32,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::{Value, json};
 
-create_exception!(_gulfo, FormatError, PyException, "The file breaks the GULFo format.");
+create_exception!(_gulfo, FormatError, PyException, "The file breaks the Gulfo format.");
 create_exception!(_gulfo, GridNotFound, PyLookupError, "No grid source has the grid a file references.");
 create_exception!(_gulfo, CollectionError, FormatError, "A collection member disagrees with the collection or its index.");
 
-/// A GULFo error as the matching Python exception.
+/// A Gulfo error as the matching Python exception.
 fn err(e: gulfo::Error) -> PyErr {
     match e {
         gulfo::Error::Format(m) => FormatError::new_err(m),
@@ -452,7 +452,7 @@ fn array_meta(a: &gulfo::Array) -> Value {
 
 // --- files ----------------------------------------------------------------------------------
 
-/// An open GULFo file. Methods take the array name; the Python `gulfo.File` wraps them.
+/// An open Gulfo file. Methods take the array name; the Python `gulfo.File` wraps them.
 #[pyclass(module = "gulfo._gulfo", name = "File")]
 struct PyFile {
     inner: Mutex<Option<File>>,

@@ -1,4 +1,4 @@
-"""gulfo: the GULFo grid data format, through its Rust implementation.
+"""gulfo: the Gulfo grid data format, through its Rust implementation.
 
 The API follows the Python reference implementation (``gulfo_reference``): ``open`` and ``create``
 return a ``File`` whose arrays read into ``Selection`` objects and take catalog rows as
@@ -636,7 +636,7 @@ class Array(_Reads):
 
 
 class File:
-    """An open GULFo file: ``f["name"]`` is an array."""
+    """An open Gulfo file: ``f["name"]`` is an array."""
 
     def __init__(self, native):
         self._native = native
@@ -1101,7 +1101,7 @@ def write_library(root, *, title=None, description=None, attrs=None, max_distinc
     Every ``.gulfo`` and ``.gulfoc`` file below ``root`` is listed as a dataset, grid file or
     crosswalk file, with hrefs relative to ``root``. Members of a listed collection index
     appear under it, not separately. A subdirectory that already has a library is linked as
-    a child instead of being scanned. Files that aren't readable GULFo files are listed under
+    a child instead of being scanned. Files that aren't readable Gulfo files are listed under
     ``skipped``. Grid records get a WGS84 box when pyproj is installed."""
     return os.fspath(_gulfo.write_library(os.fspath(root), title, description, None if attrs is None else json.dumps(attrs),
                                          max_distinct, _bbox_wgs84))

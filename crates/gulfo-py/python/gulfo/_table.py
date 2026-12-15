@@ -1,6 +1,6 @@
 """Table columns between Arrow and the native module's column dicts (see ``src/lib.rs``).
 
-The GULFo table types (SPEC §2.5) are bool, integers, floats, date32, timestamp[unit] (with an
+The Gulfo table types (SPEC §2.5) are bool, integers, floats, date32, timestamp[unit] (with an
 optional time zone), duration[unit], string, binary, null and list<T>. Arrow variants with the
 same content (large and view strings, dictionaries, large lists...) map onto those, as in the
 reference implementation. Null rows hold zero or an empty value; lists may not hold nulls.

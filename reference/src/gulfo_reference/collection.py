@@ -1,11 +1,11 @@
-"""Collections: several GULFo files on one grid read as one dataset (SPEC §8).
+"""Collections: several Gulfo files on one grid read as one dataset (SPEC §8).
 
 A collection is a list of member files with the same grid fingerprint and, per array, the
 same dtype, fill value, catalog schema and axes (names, dtypes, sortedness). A sorted axis
 may be shorter in some members, as long as it is a prefix of the longest one (runs that
 haven't reached their last year yet); a categorical axis must match exactly.
 
-A collection index (``write_collection_index``) is an optional small GULFo file listing the
+A collection index (``write_collection_index``) is an optional small Gulfo file listing the
 members with their footer pointers and the union catalog, so a reader can find entries
 without opening every member. The members stay authoritative: a member whose footer has
 moved since the index was written is re-read.
@@ -283,7 +283,7 @@ def open_collection(source, *, grids=None, **options) -> Collection:
 
 
 def write_collection_index(path, members, *, grids=None) -> dict:
-    """Write a collection index: a small GULFo file without arrays of its own. Its manifest
+    """Write a collection index: a small Gulfo file without arrays of its own. Its manifest
     lists the members (relative paths, footer pointers, entry counts) and, per array, the
     signature, axes and overview levels; BLOBs hold the axis values and the union catalog
     (with ``__member`` and ``__entry`` columns). The grid is referenced by fingerprint;
@@ -328,7 +328,7 @@ def _open_index(path, options) -> Collection:
         man = info["manifest"]
         if INDEX_KEY not in man:
             r.close()
-            return Collection([_Member(path, options=options)])  # a plain GULFo file: a collection of one
+            return Collection([_Member(path, options=options)])  # a plain Gulfo file: a collection of one
         ci = man[INDEX_KEY]
         members = [_Member(C.join(path, m["path"]), m["footer"], m["entries"], options) for m in ci["members"]]
         arrays = {}

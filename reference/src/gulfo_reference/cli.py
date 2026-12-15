@@ -30,7 +30,7 @@ def _stale(args) -> int:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="gulfo-reference")
     sub = p.add_subparsers(dest="command", required=True)
-    lp = sub.add_parser("library", help="write DIR/gulfo-library.json listing the GULFo files under DIR")
+    lp = sub.add_parser("library", help="write DIR/gulfo-library.json listing the Gulfo files under DIR")
     lp.add_argument("dir")
     lp.add_argument("--title")
     lp.add_argument("--description")

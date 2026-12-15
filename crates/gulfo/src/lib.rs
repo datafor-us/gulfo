@@ -1,4 +1,4 @@
-//! GULFo: a lossless, filesystem-first format for gridded geospatial arrays.
+//! Gulfo: a lossless, filesystem-first format for gridded geospatial arrays.
 
 pub mod array;
 pub mod codecs;

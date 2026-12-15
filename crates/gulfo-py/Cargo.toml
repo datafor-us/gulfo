@@ -1,6 +1,6 @@
 [package]
 name = "gulfo-py"
-description = "Python bindings for the GULFo geospatial array format"
+description = "Python bindings for the Gulfo geospatial array format"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

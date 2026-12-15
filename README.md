@@ -1,6 +1,6 @@
-# GULFo
+# Gulfo: Geospatial Unified Lattice Format
 
-GULFo (Geospatial Unified Lattice Format) is a single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
+Gulfo is a single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
 
 - [SPEC.md](SPEC.md): format specification, draft 0.1
 - [crates/gulfo](crates/gulfo): the Rust implementation (reader and writer)
@@ -132,7 +132,7 @@ Members must share the grid, dtype, fill value, catalog schema and axes. A sorte
 
 ### Libraries
 
-A library is a `gulfo-library.json` listing the GULFo files under a directory: datasets with their arrays, catalog values, axes and coverage; grids with bounding boxes; and crosswalks. It is written from the files' footers alone, and serving the directory over HTTP makes it a browsable catalog (SPEC.md §8.3):
+A library is a `gulfo-library.json` listing the Gulfo files under a directory: datasets with their arrays, catalog values, axes and coverage; grids with bounding boxes; and crosswalks. It is written from the files' footers alone, and serving the directory over HTTP makes it a browsable catalog (SPEC.md §8.3):
 
 ```python
 gulfo.write_library("outputs/", title="Model outputs")   # or: gulfo library outputs/ --title "Model outputs"
@@ -185,6 +185,6 @@ cargo test                              # the Rust implementation and its C ABI
 (cd reference && uv run pytest)         # the reference implementation
 ```
 
-`conformance/` holds a corpus of GULFo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that both implementations pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run --project reference python conformance/generate.py`.
+`conformance/` holds a corpus of Gulfo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that both implementations pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run --project reference python conformance/generate.py`.
 
 GitHub Actions runs all of this on every push and pull request (`.github/workflows/ci.yml`), along with rustfmt, clippy in both feature configurations, a build with the oldest supported Rust (`rust-version` in `Cargo.toml`), the Python tests on the oldest and newest supported Pythons, and ruff. `.github/workflows/wheels.yml` builds the `gulfo` wheels (see [crates/gulfo-py](crates/gulfo-py/README.md#development)).

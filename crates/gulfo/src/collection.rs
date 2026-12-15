@@ -1,5 +1,5 @@
-//! Collections (SPEC §8): several GULFo files on one grid read as one dataset, from a list
-//! of members or a collection index file (a GULFo file whose manifest has `collection`).
+//! Collections (SPEC §8): several Gulfo files on one grid read as one dataset, from a list
+//! of members or a collection index file (a Gulfo file whose manifest has `collection`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -69,7 +69,7 @@ fn signature(a: &crate::array::Array, cat: &Table) -> Value {
 }
 
 impl Collection {
-    /// Open a collection index file, or a plain GULFo file as a collection of one. The grid
+    /// Open a collection index file, or a plain Gulfo file as a collection of one. The grid
     /// and member files' grids are resolved through `grids`, which keeps the collection's grid.
     pub fn open(path: impl AsRef<Path>, grids: Arc<Grids>) -> Result<Collection> {
         let path = path.as_ref();

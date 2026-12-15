@@ -1,7 +1,7 @@
 [project]
 name = "gulfo"
 version = "0.1.0.dev0"
-description = "Python bindings for the Rust implementation of the GULFo grid data format"
+description = "Python bindings for the Rust implementation of the Gulfo grid data format"
 readme = "README.md"
 requires-python = ">=3.12"
 classifiers = [

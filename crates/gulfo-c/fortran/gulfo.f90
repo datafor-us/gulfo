@@ -1,4 +1,4 @@
-!> GULFo: Fortran interface to the GULFo geospatial array format, over the C interface
+!> Gulfo: Fortran interface to the Gulfo geospatial array format, over the C interface
 !> (include/gulfo.h; link with libgulfo_c). Fortran 2018.
 !>
 !> Arrays are the C layout seen from Fortran: an array with dimensions (entry, *axes, y, x)

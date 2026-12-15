@@ -1,4 +1,4 @@
-//! Table BLOBs (SPEC §2.5): small columnar tables encoded with GULFo's chunk codecs.
+//! Table BLOBs (SPEC §2.5): small columnar tables encoded with Gulfo's chunk codecs.
 //!
 //! Layout: `[u32 n][zstd(JSON header), n bytes][part bytes ...]`. Columns are stored one
 //! after another; each column's parts repeat per row group, in group order.

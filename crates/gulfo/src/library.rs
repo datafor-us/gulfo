@@ -40,7 +40,7 @@ impl Library {
         }
         let data: Value = serde_json::from_slice(&read_all(&loc)?)?;
         if data.get("gulfo_library").and_then(Value::as_u64) != Some(VERSION) {
-            bail!("{}: not a GULFo library (version {})", loc.display(), data.get("gulfo_library").unwrap_or(&Value::Null));
+            bail!("{}: not a Gulfo library (version {})", loc.display(), data.get("gulfo_library").unwrap_or(&Value::Null));
         }
         Ok(Library { location: loc, data, kids: Mutex::new(HashMap::new()) })
     }
@@ -511,7 +511,7 @@ fn normpath(p: &str) -> String {
     if out.is_empty() { ".".into() } else { out.join("/") }
 }
 
-/// (files, children): GULFo files and collection indexes under `root`, as relative paths
+/// (files, children): Gulfo files and collection indexes under `root`, as relative paths
 /// with `/`, depth first in name order; subdirectories with their own library are children,
 /// not scanned.
 fn scan(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
@@ -702,7 +702,7 @@ pub fn build_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Va
 /// crosswalk file, with hrefs relative to `root`. Members of a listed collection index
 /// appear under it, not separately. A subdirectory that already has a library is linked as
 /// a child instead of being scanned, so nested libraries are built from the leaves up.
-/// Files that aren't readable GULFo files are listed under `skipped`.
+/// Files that aren't readable Gulfo files are listed under `skipped`.
 pub fn write_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<PathBuf> {
     let root = root.as_ref();
     let lib = build_library(root, opts)?;

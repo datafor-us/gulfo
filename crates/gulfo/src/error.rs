@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-/// Errors from reading or writing GULFo files.
+/// Errors from reading or writing Gulfo files.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The file breaks the format (SPEC §6): bad magic, CRC mismatch, a reference out of range...

@@ -180,7 +180,7 @@ print(f"{RUNS} runs in one file, one year of one run per session: commits {(chun
       f"index if no run were compacted)")
 
 # --- SPEC §5: Blosc, on level-0-sized chunks of this raster, a class map and a float field.
-# Blosc gets the whole chunk as one block, like GULFo's zstd step; ints are delta-coded first.
+# Blosc gets the whole chunk as one block, like Gulfo's zstd step; ints are delta-coded first.
 # Blosc maps clevel c to zstd level 2c - 1, so clevel 3 matches the zstd level 5 used here.
 blocks = np.stack([d for _, d in S.annual_raster((H, W), CHUNKS[1])])
 chunks = [blocks[:, y:y + 512, x:x + 512].copy() for y in range(0, H, 1024) for x in range(0, W, 1024)]

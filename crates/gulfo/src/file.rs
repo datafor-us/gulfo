@@ -1,4 +1,4 @@
-//! Opening GULFo files (SPEC §2) and finding the grids they reference (SPEC §1.5, §3.7).
+//! Opening Gulfo files (SPEC §2) and finding the grids they reference (SPEC §1.5, §3.7).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,7 +45,7 @@ pub enum GridSource {
     Map(HashMap<String, GridTarget>),
     /// Called with the fingerprint; a target with another fingerprint is an error.
     Lookup(GridLookup),
-    /// A GULFo library (`gulfo-library.json`) whose grid records, and children's, are searched.
+    /// A Gulfo library (`gulfo-library.json`) whose grid records, and children's, are searched.
     Library(PathBuf),
 }
 
@@ -298,7 +298,7 @@ pub struct Space {
     pub dead: u64,
 }
 
-/// A GULFo file open for reading, or for writing (`create`, `open_append`).
+/// A Gulfo file open for reading, or for writing (`create`, `open_append`).
 pub struct File {
     pub path: PathBuf,
     /// The committed manifest (null for a new file before its first `flush`).

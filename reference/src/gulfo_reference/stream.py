@@ -1,4 +1,4 @@
-"""Sequential (non-seeking) reading of a GULFo file or stream (SPEC §7)."""
+"""Sequential (non-seeking) reading of a Gulfo file or stream (SPEC §7)."""
 
 from __future__ import annotations
 

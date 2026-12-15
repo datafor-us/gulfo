@@ -1,4 +1,4 @@
-//! C ABI for GULFo (`include/gulfo.h`), and through it the Fortran module (`fortran/gulfo.f90`).
+//! C ABI for Gulfo (`include/gulfo.h`), and through it the Fortran module (`fortran/gulfo.f90`).
 //!
 //! Conventions, for every function:
 //! - A status return is 0 on success and -1 on error; `gulfo_last_error` then gives the

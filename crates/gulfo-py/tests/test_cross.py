@@ -199,7 +199,7 @@ def test_compact(tmp_path, merge):
 
 def test_errors(tmp_path):
     with pytest.raises(gulfo.FormatError):
-        (tmp_path / "x.gulfo").write_bytes(b"not a GULFo file at all" * 10)
+        (tmp_path / "x.gulfo").write_bytes(b"not a Gulfo file at all" * 10)
         gulfo.open(tmp_path / "x.gulfo")
     with pytest.raises(ValueError):
         gulfo.create(tmp_path / "y.gulfo")
@@ -736,7 +736,7 @@ def _library_dir(d, grid_file):
     tgt = _boxes(0, 0, 2500, 2, 2)
     gulfo_reference.write_grid(d / "zones.gulfo", gulfo_reference.IrregularGrid.from_geometries(np.arange(4), tgt, "EPSG:26915")).close()
     gulfo_reference.write_crosswalk(d / "xw.gulfo", d / "g.grid.gulfo", d / "zones.gulfo", attrs={"title": "to zones"})
-    (d / "junk.gulfo").write_bytes(b"not a GULFo file")
+    (d / "junk.gulfo").write_bytes(b"not a Gulfo file")
     (d / "kid").mkdir()
     gulfo_reference.write_grid(d / "kid" / "r.gulfo", gulfo_reference.RegularGrid("EPSG:26915", [5, 0, 0, 0, -5, 100], (20, 20))).close()
     gulfo_reference.write_library(d / "kid", title="Kid")

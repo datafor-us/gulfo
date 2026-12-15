@@ -1,6 +1,6 @@
 # gulfo
 
-Python bindings to the Rust implementation of GULFo (`crates/gulfo`), imported as `gulfo`. The API follows the reference implementation (`gulfo_reference`, in `reference/`): `open`, `create`, `compact` and `open_collection` return objects with the same methods, selections and polars catalogs. Decoding, encoding, overviews and compaction run in Rust and release the GIL.
+Python bindings to the Rust implementation of Gulfo (`crates/gulfo`), imported as `gulfo`. The API follows the reference implementation (`gulfo_reference`, in `reference/`): `open`, `create`, `compact` and `open_collection` return objects with the same methods, selections and polars catalogs. Decoding, encoding, overviews and compaction run in Rust and release the GIL.
 
 ```python
 import numpy as np

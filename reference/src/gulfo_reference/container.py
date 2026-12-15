@@ -120,7 +120,7 @@ def pack_header(footer_offset=0, footer_length=0, footer_crc=0) -> bytes:
 
 def unpack_header(b: bytes) -> dict:
     if len(b) < HEADER_SIZE or b[:8] != MAGIC:
-        raise FormatError("not a GULFo file (bad magic)")
+        raise FormatError("not a Gulfo file (bad magic)")
     major, minor, flags, fo, fl, fc = struct.unpack_from("<HHIQQI", b, 8)
     if major != VERSION[0]:
         raise FormatError(f"unsupported major version {major}")

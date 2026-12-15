@@ -1,4 +1,4 @@
-"""Build or check the GULFo conformance corpus (see README.md).
+"""Build or check the Gulfo conformance corpus (see README.md).
 
   uv run --project reference python conformance/generate.py            # rebuild conformance/ in place
   uv run --project reference python conformance/generate.py --out DIR  # build elsewhere

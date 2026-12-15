@@ -47,7 +47,7 @@ def _populate(d):
                 {"run": [10 + i]}, RNG.integers(0, 99, (1, 40, 50)).astype("int32"))
     gulfo_reference.write_collection_index(d / "coll" / "elev.gulfoc", sorted((d / "coll").glob("m*.gulfo")), grids=d / "grid.gulfo")
     gulfo_reference.write_crosswalk(d / "xw.gulfo", d / "grid.gulfo", d / "parcels.gulfo")
-    (d / "junk.gulfo").write_bytes(b"not a GULFo file")
+    (d / "junk.gulfo").write_bytes(b"not a Gulfo file")
     return g, ig
 
 

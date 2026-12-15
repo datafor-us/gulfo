@@ -1,6 +1,6 @@
-"""Libraries: a JSON index of the GULFo datasets under a directory or URL prefix (SPEC §8.3).
+"""Libraries: a JSON index of the Gulfo datasets under a directory or URL prefix (SPEC §8.3).
 
-``write_library(root)`` scans ``root`` for GULFo files and collection indexes and writes
+``write_library(root)`` scans ``root`` for Gulfo files and collection indexes and writes
 ``root/gulfo-library.json``. It reads only each file's header, footer and the small BLOBs an
 open needs (catalog, axis values, coverage), plus the grids. ``open_library`` reads one
 back. A ``Library`` is also a grid source: ``gulfo_reference.open(href, grids=library)`` finds grids
@@ -208,7 +208,7 @@ def _attrs_text(attrs, key):
 
 # ---------------------------------------------------------------- writing
 def _scan(root):
-    """(files, children): GULFo files and collection indexes under ``root``, relative paths
+    """(files, children): Gulfo files and collection indexes under ``root``, relative paths
     with ``/``; subdirectories with their own library are children, not scanned."""
     files, children = [], []
     for d, dirs, names in os.walk(root):
@@ -324,7 +324,7 @@ def write_library(root, *, title=None, description=None, attrs=None, max_distinc
     crosswalk file, with hrefs relative to ``root``. Members of a listed collection index
     appear under it, not separately. A subdirectory that already has a library is linked as
     a child instead of being scanned, so nested libraries are built from the leaves up.
-    Files that aren't readable GULFo files are listed under ``skipped``."""
+    Files that aren't readable Gulfo files are listed under ``skipped``."""
     lib = build_library(root, title=title, description=description, attrs=attrs, max_distinct=max_distinct)
     path = os.path.join(os.fspath(root), LIBRARY_NAME)
     tmp = path + ".tmp"
@@ -349,7 +349,7 @@ class Library:
 
     def __init__(self, location: str, data: dict):
         if data.get("gulfo_library") != VERSION:
-            raise LibraryError(f"{location}: not a GULFo library (version {data.get('gulfo_library')!r})")
+            raise LibraryError(f"{location}: not a Gulfo library (version {data.get('gulfo_library')!r})")
         self.location = location
         self.data = data
         self.title = data.get("title")

@@ -1,6 +1,6 @@
 [package]
 name = "gulfo"
-description = "Reader and writer for the GULFo geospatial array format"
+description = "Reader and writer for the Gulfo geospatial array format"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

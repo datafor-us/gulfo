@@ -70,7 +70,7 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 
 pub fn unpack_header(b: &[u8]) -> Result<Header> {
     if b.len() < HEADER_SIZE as usize || &b[..8] != MAGIC {
-        bail!("not a GULFo file (bad magic)");
+        bail!("not a Gulfo file (bad magic)");
     }
     let h = Header {
         major: u16_at(b, 8),

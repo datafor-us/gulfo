@@ -1,4 +1,4 @@
-"""gulfo_reference: the Python reference implementation of GULFo (Geospatial Unified Lattice
+"""gulfo_reference: the Python reference implementation of Gulfo (Geospatial Unified Lattice
 Format), a single-file format for many attribute sets on one regular or irregular grid."""
 
 from .collection import Collection, CollectionError, open_collection, write_collection_index

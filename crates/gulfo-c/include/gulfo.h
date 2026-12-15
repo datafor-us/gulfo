@@ -1,4 +1,4 @@
-/* GULFo: C interface to the GULFo geospatial array format (SPEC.md).
+/* Gulfo: C interface to the Gulfo geospatial array format (SPEC.md).
  *
  * Link with libgulfo_c (shared: -lgulfo_c; static: libgulfo_c.a -lpthread -ldl -lm).
  *

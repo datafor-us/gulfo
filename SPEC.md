@@ -1,8 +1,8 @@
-# GULFo File Format Specification
+# Gulfo File Format Specification
 
 **Version 0.1 (draft)**, 2026-12-13
 
-GULFo (Geospatial Unified Lattice Format) is a single-file format for data on a fixed grid. One file holds:
+Gulfo (Geospatial Unified Lattice Format) is a single-file format for data on a fixed grid. One file holds:
 
 - a **grid**: either regular (a raster, optionally masked) or irregular (polygons or a mesh topology), with overview levels;
 - one or more **arrays** of values on that grid, each with a **catalog** that describes its entries (simulation runs, scenarios, species, …);
@@ -67,7 +67,7 @@ Extending an axis appends values at the end and never moves existing positions, 
 
 ### 1.5 External grids and cell subsets
 
-A grid can be embedded in the data file or stored in a separate **grid file**: a GULFo file with a grid and no arrays. A data file that uses an external grid references it by the grid's **fingerprint** (§3.6) alone (§3.7). The file doesn't say where the grid is: the application does, from a library (§8.3), a directory of grid files or its own configuration. Readers MUST check that the grid they find has the referenced fingerprint, because storage order and overview definitions have to be identical, and MUST fail if they can't find one. Any GULFo file that embeds the grid can serve as its grid file.
+A grid can be embedded in the data file or stored in a separate **grid file**: a Gulfo file with a grid and no arrays. A data file that uses an external grid references it by the grid's **fingerprint** (§3.6) alone (§3.7). The file doesn't say where the grid is: the application does, from a library (§8.3), a directory of grid files or its own configuration. Readers MUST check that the grid they find has the referenced fingerprint, because storage order and overview definitions have to be identical, and MUST fail if they can't find one. Any Gulfo file that embeds the grid can serve as its grid file.
 
 Without a location in the file, a reference doesn't break when files move, are served from another host, or are sent as an HTTP response from a temporary path.
 
@@ -410,7 +410,7 @@ The `GRID` record (§7) holds the same JSON as the manifest entry.
 
 ### 3.8 Crosswalk files
 
-A crosswalk file is a GULFo file whose `grid` is a reference (§3.7) to the crosswalk's source grid, with no cell subset, and whose manifest has a `crosswalk` key. The target grid is referenced by fingerprint in `target`, and readers find it as they find any referenced grid (§1.5). Both grids MUST be in the same CRS. Readers MUST check both fingerprints, and MUST reject a crosswalk whose kind doesn't match the grid types.
+A crosswalk file is a Gulfo file whose `grid` is a reference (§3.7) to the crosswalk's source grid, with no cell subset, and whose manifest has a `crosswalk` key. The target grid is referenced by fingerprint in `target`, and readers find it as they find any referenced grid (§1.5). Both grids MUST be in the same CRS. Readers MUST check both fingerprints, and MUST reject a crosswalk whose kind doesn't match the grid types.
 
 **`overlay`** (irregular → irregular). The file has no arrays.
 
@@ -458,7 +458,7 @@ A target cell with no such pair gets the fill value (`count` gives 0).
 
 `A_s` is the source cell's `area` (§3.2) for irregular grids, `|a·e|` for regular grids, and, for the cells of a `zones` crosswalk used in reverse, `pixels × |a·e|`. With that last rule, a reverse `sum` gives each pixel an equal share of its cell's total, and a reverse `mean`, `min`, `max` or `mode` gives each pixel its cell's value. For the zones in the forward direction every pair has the same area, so `mean` is the plain mean of the cell's pixels.
 
-These are the same rules as the overview methods of irregular grids (§1.6), with pairs in place of the parent map: a crosswalk in which every source cell has one target, and the whole of its area, is a parent map. Projection is a reader operation: the format stores pairs, not projected values. A projected result is ordinary data on the target grid, and can be written to a GULFo file like any other.
+These are the same rules as the overview methods of irregular grids (§1.6), with pairs in place of the parent map: a crosswalk in which every source cell has one target, and the whole of its area, is a parent map. Projection is a reader operation: the format stores pairs, not projected values. A projected result is ordinary data on the target grid, and can be written to a Gulfo file like any other.
 
 ---
 
@@ -603,7 +603,7 @@ Readers over HTTP range requests (or object-store GETs) SHOULD:
 
 ## 7. Streaming
 
-A **stream** is a GULFo file read or written sequentially, without seeking. A writer that can't go back to update the header leaves the footer pointer zero and commits only through trailers: a server sending a file while it is still being written, for example, has sent the header before the first footer exists. Streams follow these ordering rules, which a file with a zero footer pointer MUST meet and other files SHOULD meet, so that they too can be read as streams:
+A **stream** is a Gulfo file read or written sequentially, without seeking. A writer that can't go back to update the header leaves the footer pointer zero and commits only through trailers: a server sending a file while it is still being written, for example, has sent the header before the first footer exists. Streams follow these ordering rules, which a file with a zero footer pointer MUST meet and other files SHOULD meet, so that they too can be read as streams:
 
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
 - the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `coverage` and `index`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
@@ -619,8 +619,8 @@ The reference writer meets them in every file it writes. A stream is also a rand
 These are not part of the binary format.
 
 - File extension: `.gulfo`. Media type (proposed): `application/vnd.gulfo`.
-- A **collection** is a set of GULFo files on the same grid; §8.1 gives the rules.
-- A **library** is a JSON file listing the GULFo files under a directory or URL prefix; §8.3 gives its layout.
+- A **collection** is a set of Gulfo files on the same grid; §8.1 gives the rules.
+- A **library** is a JSON file listing the Gulfo files under a directory or URL prefix; §8.3 gives its layout.
 
 ### 8.1 Collections
 
@@ -640,7 +640,7 @@ Choosing the partition (guidance, not normative):
 
 ### 8.2 Collection index
 
-A **collection index** is an optional GULFo file (suggested extension `.gulfoc`) that lets a reader find entries without opening every member. It has a GRID record and a footer like any GULFo file. Its manifest has no arrays (`"arrays": {}`). It has an extra `"collection"` key:
+A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`) that lets a reader find entries without opening every member. It has a GRID record and a footer like any Gulfo file. Its manifest has no arrays (`"arrays": {}`). It has an extra `"collection"` key:
 
 ```jsonc
 "grid": {"fingerprint": "sha256:..."},
@@ -676,7 +676,7 @@ A reader MUST NOT read a member through the recorded footer without checking the
 
 ### 8.3 Library
 
-A **library** is a JSON file named `gulfo-library.json` at a directory or URL prefix. It lists the GULFo files below the prefix, so a client can browse datasets and resolve grid references (§1.5) without a directory listing and without opening each file. Like a collection index it is a cache: the files are authoritative.
+A **library** is a JSON file named `gulfo-library.json` at a directory or URL prefix. It lists the Gulfo files below the prefix, so a client can browse datasets and resolve grid references (§1.5) without a directory listing and without opening each file. Like a collection index it is a cache: the files are authoritative.
 
 ```jsonc
 {
@@ -735,7 +735,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - `decimal` with a mask for NaN and -0.0 (`"mask": true`, §5).
 - Collections and the collection index (§8.1, §8.2).
 - Metadata placement for one-request opens, and remote reading (§2.4, §6.1).
-- Tables in GULFo's own encoding (§2.5) instead of Apache Parquet and Arrow IPC, for catalogs, axis values, `CATL` rows, grid cell tables and the collection index.
+- Tables in Gulfo's own encoding (§2.5) instead of Apache Parquet and Arrow IPC, for catalogs, axis values, `CATL` rows, grid cell tables and the collection index.
 - Slices (`SLCE`, §2.3, §4.2, §4.6): writes that fill part of a chunk no longer rewrite it; compaction merges them into chunks.
 - Paged chunk and slice indexes (§4.6): one page per entry chunk, located by a page directory per level, so a commit rewrites only the pages it changed and a read loads only the pages it needs.
 - Grid references by fingerprint only (§1.5, §3.7), instead of an `href` and a fingerprint, so references survive moves; the reader finds the grid. Cell subsets: a file whose arrays cover some cells of an irregular grid.

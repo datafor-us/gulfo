@@ -1,4 +1,4 @@
-"""Table BLOBs (SPEC §2.5): small columnar tables encoded with GULFo's own chunk codecs.
+"""Table BLOBs (SPEC §2.5): small columnar tables encoded with Gulfo's own chunk codecs.
 
 Used for catalogs, catalog rows (CATL), axis values, grid cell tables and the collection index.
 In memory, tables are pyarrow Tables; nothing on disk depends on Arrow or Parquet.
@@ -37,7 +37,7 @@ _UNITS = ("s", "ms", "us", "ns")
 
 
 def type_name(t: pa.DataType) -> str:
-    """The GULFo type of an Arrow type (after normalization)."""
+    """The Gulfo type of an Arrow type (after normalization)."""
     if pa.types.is_boolean(t):
         return "bool"
     if pa.types.is_integer(t) or pa.types.is_floating(t):
