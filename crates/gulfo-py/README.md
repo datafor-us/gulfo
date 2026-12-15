@@ -14,7 +14,7 @@ with gulfo.open("depth.gulfo") as f:
     s = f["depth"].read(run=1, year=2040, bbox=(1000, 2000, 4000, 5000))
 ```
 
-Irregular grids are built with the reference implementation (`gulfo_reference.write_grid`); `gulfo.create` embeds the grid of an existing file (`grid=<path>`) or references it (`grid_file=<path>`, optionally with `cells=` for a subset).
+Irregular grids are built with `IrregularGrid.from_geometries` (after `clean_coverage` if the polygons aren't a valid coverage) and written with `create` or `write_grid`, byte for byte as the reference implementation does; the topology encoding runs in Rust. `gulfo.create` also embeds the grid of an existing file (`grid=<path>`) or references it (`grid_file=<path>`, optionally with `cells=` for a subset).
 
 Files that reference their grid find it through `grids=`. A `gulfo.Grids` takes the reference implementation's sources (grid files, directories of them, a library `.json`, a mapping from fingerprint, a callable, or open files and grids) and keeps each grid it finds, so one `Grids` shared between `open`, `open_collection` and `compact` calls reads each grid once:
 
@@ -32,7 +32,7 @@ with gulfo.open("https://example.org/data/run.gulfo", grids="https://example.org
     ...
 ```
 
-Crosswalks project values between grids. `write_crosswalk` writes overlay (irregular → irregular) and zones (regular → irregular) crosswalk files, byte for byte as the reference implementation does; `open_crosswalk` reads them, and `Crosswalk.resample` derives one between two regular grids. `project` gives the same results, bit for bit, as the reference implementation (methods `mean`, `sum`, `min`, `max`, `count`, `mode`; forward or `reverse=True`). `Grid.geometries()` returns cell geometries as shapely objects. Writing crosswalks and reading geometries need shapely: install the `geo` extra (`gulfo[geo]`), which also brings pyproj.
+Crosswalks project values between grids. `write_crosswalk` writes overlay (irregular → irregular) and zones (regular → irregular) crosswalk files, byte for byte as the reference implementation does; `open_crosswalk` reads them, and `Crosswalk.resample` derives one between two regular grids. `project` gives the same results, bit for bit, as the reference implementation (methods `mean`, `sum`, `min`, `max`, `count`, `mode`; forward or `reverse=True`). `Grid.geometries()` returns cell geometries as shapely objects. Building irregular grids, writing crosswalks and reading geometries need shapely: install the `geo` extra (`gulfo[geo]`), which also brings pyproj.
 
 Libraries are built with `build_library` / `write_library` and read with `open_library`; a `Library` is also a grid source (`grids=lib`), and `lib.open`, `lib.open_collection` and `lib.open_crosswalk` resolve grids through it. The `gulfo` command (also `python -m gulfo`) writes a library (`gulfo library DIR [--title T] [--description D]`) and lists the files changed since (`gulfo stale LIBRARY`, exit status 1 if any).
 

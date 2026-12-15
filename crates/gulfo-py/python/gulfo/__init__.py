@@ -4,15 +4,15 @@ The API follows the Python reference implementation (``gulfo_reference``): ``ope
 return a ``File`` whose arrays read into ``Selection`` objects and take catalog rows as
 polars DataFrames. Decoding, encoding, overviews and compaction run in Rust without the GIL.
 
-Irregular grids are built with the reference implementation (``gulfo_reference.write_grid``); here a
-file can embed or reference the grid of an existing file (``create(path, grid=<file>)`` or
-``create(path, grid_file=<file>)``). Files that reference their grid find it through
-``grids=``, best given as one ``Grids`` shared between opens.
+Irregular grids are built with ``IrregularGrid.from_geometries`` and written with ``create`` or
+``write_grid``. A file can also embed or reference the grid of an existing file
+(``create(path, grid=<file>)`` or ``create(path, grid_file=<file>)``). Files that reference
+their grid find it through ``grids=``, best given as one ``Grids`` shared between opens.
 
 Crosswalks between grids are written with ``write_crosswalk`` and read with
 ``open_crosswalk``; libraries with ``write_library`` and ``open_library``. The ``gulfo``
-command (``python -m gulfo``) writes and checks libraries. Cell geometries and crosswalk
-writing need shapely (the ``geo`` extra, which also brings pyproj).
+command (``python -m gulfo``) writes and checks libraries. Building irregular grids, cell
+geometries and crosswalk writing need shapely (the ``geo`` extra, which also brings pyproj).
 """
 
 from __future__ import annotations
@@ -29,8 +29,20 @@ from . import _gulfo, _table
 from ._gulfo import CollectionError, FormatError, GridNotFound, __version__
 
 __all__ = ["Array", "Axis", "Collection", "CollectionError", "Crosswalk", "File", "FormatError", "Grid", "GridNotFound", "Grids",
-           "Library", "RegularGrid", "Selection", "__version__", "build_library", "compact", "create", "open", "open_collection",
-           "open_crosswalk", "open_file", "open_library", "write_crosswalk", "write_grid", "write_library"]
+           "IrregularGrid", "Library", "RegularGrid", "Selection", "__version__", "build_library", "clean_coverage", "compact",
+           "create", "detect_quantum", "open", "open_collection", "open_crosswalk", "open_file", "open_library", "snap",
+           "write_crosswalk", "write_grid", "write_library"]
+
+_GEO = ("IrregularGrid", "clean_coverage", "detect_quantum", "snap")
+
+
+def __getattr__(name):
+    # grid building needs shapely: import it on first use
+    if name in _GEO:
+        from . import _irregular
+
+        return getattr(_irregular, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _fill(v):
@@ -734,8 +746,8 @@ def _grid_source(g):
 
 def create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False, workers=None) -> File:
     """Create a file. ``grid`` is embedded: a ``RegularGrid`` (or any object with ``crs``,
-    ``transform``, ``shape``, ``levels`` and ``mask(0)``), or the grid of an existing file
-    (a path, ``File`` or ``Grid``). ``grid_file`` instead references the grid of an existing
+    ``transform``, ``shape``, ``levels`` and ``mask(0)``), an ``IrregularGrid``, or the grid
+    of an existing file (a path, ``File`` or ``Grid``). ``grid_file`` instead references the grid of an existing
     file by fingerprint; with ``cells`` (level-0 cell ids of an irregular grid, in storage
     order) the file covers only those cells and has no overview levels. With ``stream``, the
     file is written as a stream (SPEC §7). ``workers`` as in ``open``."""
@@ -759,8 +771,10 @@ def _create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=F
     gp = _grid_source(grid)
     if gp is not None:
         return File(_gulfo.create_on_grid(path, gp, False, None, a, stream))
+    if getattr(grid, "type", "regular") == "irregular" and hasattr(grid, "_create"):
+        return File(grid._create(path, a, stream))
     if getattr(grid, "type", "regular") != "regular" or not hasattr(grid, "transform"):
-        raise TypeError("an irregular grid is embedded from a file that holds it: create(path, grid=<grid file>)")
+        raise TypeError("grid must be a RegularGrid, an IrregularGrid, or the grid of an existing file")
     m = grid.mask(0) if callable(getattr(grid, "mask", None)) else getattr(grid, "mask", None)
     return File(_gulfo.create_regular(path, grid.crs, [float(v) for v in grid.transform], tuple(int(s) for s in grid.shape),
                                      None if m is None else np.ascontiguousarray(m, bool), getattr(grid, "levels", None), a, stream))

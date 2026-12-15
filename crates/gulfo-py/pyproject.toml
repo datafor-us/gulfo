@@ -11,7 +11,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # cell geometries, crosswalk writing, and comparing CRSs and WGS84 boxes in libraries
-geo = ["shapely>=2.0", "pyproj>=3.8"]
+geo = ["shapely>=2.1", "pyproj>=3.8"]
 
 [project.scripts]
 gulfo = "gulfo.cli:main"

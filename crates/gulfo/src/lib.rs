@@ -25,7 +25,7 @@ pub use compact::{CompactStats, Merge, compact, compact_with};
 pub use crosswalk::{Crosswalk, Kind as CrosswalkKind, Method as ProjectMethod, open_crosswalk};
 pub use error::{Error, Result};
 pub use file::{File, GridLookup, GridSource, GridTarget, Grids, NewGrid, Space};
-pub use grid::{Grid, RegularGrid};
+pub use grid::{Grid, NewCells, NewIrregular, NewLevel, RegularGrid};
 pub use library::{BboxFn, Library, LibraryOptions, build_library, write_library};
 pub use pool::default_workers;
 pub use remote::{HttpOptions, HttpSource, HttpStats, is_url};

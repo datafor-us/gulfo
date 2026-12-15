@@ -21,7 +21,10 @@ use gulfo::codecs::{Selection, pipelines_from_json};
 use gulfo::data::{DType, Data, NdArray, Scalar};
 use gulfo::overview::Method;
 use gulfo::table::{ColType, Column, Table, Values};
-use gulfo::{ArraySpec, Collection, Decimals, File, Grid, GridSource, GridTarget, Grids, Merge, NewGrid, RegularGrid};
+use gulfo::{
+    ArraySpec, Collection, Decimals, File, Grid, GridSource, GridTarget, Grids, Merge, NewCells, NewGrid, NewIrregular, NewLevel,
+    RegularGrid,
+};
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyKeyError, PyLookupError, PyRuntimeError, PyValueError};
@@ -778,6 +781,94 @@ fn open(
 }
 
 /// Create a file with a new regular grid.
+fn vec_of<T: Element + Copy>(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Vec<T>> {
+    let v = d.get_item(key)?.ok_or_else(|| PyKeyError::new_err(key.to_string()))?;
+    Ok(v.extract::<PyReadonlyArray1<'_, T>>()?.as_array().to_vec())
+}
+
+fn usizes(v: Vec<i64>, what: &str) -> PyResult<Vec<usize>> {
+    v.into_iter().map(|x| usize::try_from(x).map_err(|_| value_error(format!("negative {what}")))).collect()
+}
+
+/// Rings of a coverage from a dict of numpy arrays: coords (flat x, y pairs), coord_ring,
+/// ring_part, ring_face (int64) and present (bool).
+fn new_rings(d: &Bound<'_, PyDict>) -> PyResult<NewCells> {
+    let flat: Vec<f64> = vec_of(d, "coords")?;
+    if flat.len() % 2 != 0 {
+        return Err(value_error("coords needs x, y pairs"));
+    }
+    Ok(NewCells::Topology {
+        coords: flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect(),
+        coord_ring: usizes(vec_of(d, "coord_ring")?, "ring index")?,
+        ring_part: usizes(vec_of(d, "ring_part")?, "part index")?,
+        ring_face: usizes(vec_of(d, "ring_face")?, "face index")?,
+        present: vec_of(d, "present")?,
+    })
+}
+
+/// WKB of a coverage as it decodes from its topology encoding (`rings` as for
+/// `create_irregular`), with coordinates in units of `quantum` from `origin`.
+#[pyfunction]
+fn topology_roundtrip<'py>(py: Python<'py>, rings: Bound<'py, PyDict>, quantum: f64, origin: [f64; 2]) -> PyResult<Bound<'py, PyList>> {
+    let NewCells::Topology { coords, coord_ring, ring_part, ring_face, present } = new_rings(&rings)? else { unreachable!() };
+    let wkb = py
+        .detach(|| -> gulfo::Result<Vec<Option<Vec<u8>>>> {
+            let r = gulfo::topology::Rings { coords: &coords, coord_ring: &coord_ring, ring_part: &ring_part, ring_face: &ring_face };
+            let (arcs, faces) = gulfo::topology::encode(&r, &present, quantum, origin)?;
+            let blob = gulfo::topology::arcs_blob(&arcs)?;
+            let geoms = gulfo::topology::decode_faces(&gulfo::topology::faces_column(&faces), &blob, origin, quantum)?;
+            Ok(geoms.iter().map(|g| g.as_ref().map(gulfo::topology::to_wkb)).collect())
+        })
+        .py()?;
+    PyList::new(py, wkb.iter().map(|b| b.as_ref().map(|b| PyBytes::new(py, b))))
+}
+
+/// Create a file with a new irregular grid. `levels` holds a dict per level: numpy arrays
+/// ids, area, x, y, xmin, ymin, xmax, ymax, parent (overview levels), and either `rings`
+/// (topology; see `new_rings`) or `wkb` (a list of bytes or None).
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (path, crs, topology, order, group_rows, levels, attrs, stream))]
+fn create_irregular(
+    py: Python<'_>,
+    path: PathBuf,
+    crs: &str,
+    topology: Option<&str>,
+    order: &str,
+    group_rows: usize,
+    levels: Vec<Bound<'_, PyDict>>,
+    attrs: &str,
+    stream: bool,
+) -> PyResult<PyFile> {
+    let mut lv = Vec::with_capacity(levels.len());
+    for d in &levels {
+        let cells = if let Some(r) = d.get_item("rings")? {
+            new_rings(r.cast::<PyDict>()?)?
+        } else {
+            let w = d.get_item("wkb")?.ok_or_else(|| value_error("a level needs rings or wkb"))?;
+            NewCells::Wkb(w.extract::<Vec<Option<Vec<u8>>>>()?)
+        };
+        lv.push(NewLevel {
+            ids: vec_of(d, "ids")?,
+            area: vec_of(d, "area")?,
+            x: vec_of(d, "x")?,
+            y: vec_of(d, "y")?,
+            bounds: [vec_of(d, "xmin")?, vec_of(d, "ymin")?, vec_of(d, "xmax")?, vec_of(d, "ymax")?],
+            parent: if d.contains("parent")? { Some(vec_of(d, "parent")?) } else { None },
+            cells,
+        });
+    }
+    let g = NewIrregular {
+        crs: crs.to_string(),
+        topology: topology.map(|t| parse_json(t, "topology")).transpose()?,
+        order: parse_json(order, "order")?,
+        group_rows,
+        levels: lv,
+    };
+    let attrs = parse_json(attrs, "attrs")?;
+    Ok(new_file(py.detach(|| File::create(&path, NewGrid::Irregular(g), attrs, stream)).py()?))
+}
+
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (path, crs, transform, shape, mask, levels, attrs, stream))]
@@ -1159,6 +1250,8 @@ fn _gulfo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGrid>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
     m.add_function(wrap_pyfunction!(create_regular, m)?)?;
+    m.add_function(wrap_pyfunction!(create_irregular, m)?)?;
+    m.add_function(wrap_pyfunction!(topology_roundtrip, m)?)?;
     m.add_function(wrap_pyfunction!(create_on_grid, m)?)?;
     m.add_function(wrap_pyfunction!(compact, m)?)?;
     m.add_function(wrap_pyfunction!(open_collection, m)?)?;

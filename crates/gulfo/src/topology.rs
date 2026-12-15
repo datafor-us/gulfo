@@ -1,11 +1,14 @@
-//! Arc-node topology for polygon coverages (SPEC §3.5): decoding faces and arcs to polygons.
+//! Arc-node topology for polygon coverages (SPEC §3.5): encoding polygons to arcs and faces,
+//! and decoding them back.
 //!
 //! Arcs are polylines on an integer grid (`origin + quantum · q`); a cell's faces are
 //! polygons → rings → signed arc indexes (`~i` is arc `i` reversed).
 
+use std::collections::HashMap;
+
 use sha2::{Digest, Sha256};
 
-use crate::codecs::{Pipeline, Step, decode};
+use crate::codecs::{Pipeline, Step, decode, encode as encode_data};
 use crate::data::{DType, Data};
 use crate::error::{Result, bail};
 use crate::table::{ColType, Column, Values, hex};
@@ -97,6 +100,209 @@ pub fn to_float(q: [i64; 2], origin: [f64; 2], quantum: f64) -> [f64; 2] {
     out
 }
 
+/// The rings of a coverage, flattened: every ring's coordinates in order (closed: the first
+/// point repeated at the end), with the ring of each coordinate (non-decreasing), and for
+/// each ring its polygon (a number unique across the coverage) and its face (the cell).
+/// Exteriors are counter-clockwise and holes clockwise.
+pub struct Rings<'a> {
+    pub coords: &'a [[f64; 2]],
+    pub coord_ring: &'a [usize],
+    pub ring_part: &'a [usize],
+    pub ring_face: &'a [usize],
+}
+
+/// A cell's faces: polygons → rings → signed arc indexes; `None` for a cell without geometry.
+pub type Faces = Vec<Option<Vec<Vec<Vec<i32>>>>>;
+
+/// Encode a coverage of `present.len()` cells (those with `present` false have no geometry) as
+/// arcs and faces, with coordinates in integer units of `quantum` from `origin`. Arcs run
+/// between nodes (vertices where the faces on either side change); each is stored once, in
+/// a canonical direction. Rings that quantization collapses are dropped.
+pub fn encode(r: &Rings, present: &[bool], quantum: f64, origin: [f64; 2]) -> Result<(Vec<Vec<[i64; 2]>>, Faces)> {
+    let n_rings = r.ring_part.len();
+    if r.coord_ring.len() != r.coords.len() || r.ring_face.len() != n_rings {
+        bail!("rings: inconsistent lengths");
+    }
+    if r.coord_ring.windows(2).any(|w| w[1] < w[0]) || r.coord_ring.last().is_some_and(|&x| x >= n_rings) {
+        bail!("rings: coordinate ring indexes must be sorted and in range");
+    }
+    if r.ring_face.iter().any(|&f| f >= present.len() || !present[f]) {
+        bail!("rings: face index out of range");
+    }
+    let o = [(origin[0] / quantum).round_ties_even() as i64, (origin[1] / quantum).round_ties_even() as i64];
+    // quantize, dropping each ring's closing vertex and repeated consecutive vertices
+    let mut q: Vec<[i64; 2]> = Vec::with_capacity(r.coords.len());
+    let mut cr: Vec<usize> = Vec::with_capacity(r.coords.len());
+    let n = r.coords.len();
+    let mut prev: Option<([i64; 2], usize)> = None;
+    for i in 0..n {
+        if i + 1 == n || r.coord_ring[i + 1] != r.coord_ring[i] {
+            continue;
+        }
+        let c = r.coords[i];
+        let p = [(c[0] / quantum).round_ties_even() as i64 - o[0], (c[1] / quantum).round_ties_even() as i64 - o[1]];
+        let ring = r.coord_ring[i];
+        if prev != Some((p, ring)) {
+            q.push(p);
+            cr.push(ring);
+        }
+        prev = Some((p, ring));
+    }
+    // vertices, sorted; vid = vertex of each coordinate
+    let mut verts = q.clone();
+    verts.sort_unstable();
+    verts.dedup();
+    let vid: Vec<usize> = q.iter().map(|p| verts.binary_search(p).unwrap()).collect();
+    let mut ring_start = vec![0usize; n_rings + 1];
+    for &x in &cr {
+        ring_start[x + 1] += 1;
+    }
+    for i in 0..n_rings {
+        ring_start[i + 1] += ring_start[i];
+    }
+    // undirected edges between consecutive vertices of each ring, and the faces on their sides
+    let m = vid.len();
+    let edge = |i: usize| {
+        let ring = cr[i];
+        let j = if i + 1 == ring_start[ring + 1] { ring_start[ring] } else { i + 1 };
+        let (u, v) = (vid[i], vid[j]);
+        (u.min(v), u.max(v))
+    };
+    let mut keys: Vec<(usize, usize)> = (0..m).map(edge).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let n_e = keys.len();
+    let mut f1 = vec![-1i64; n_e];
+    let mut f2 = vec![-1i64; n_e];
+    let mut seen = vec![false; n_e];
+    for i in 0..m {
+        let e = keys.binary_search(&edge(i)).unwrap();
+        let f = r.ring_face[cr[i]] as i64;
+        if seen[e] {
+            f2[e] = f;
+        } else {
+            f1[e] = f;
+            seen[e] = true;
+        }
+    }
+    let sig: Vec<(i64, i64)> = (0..n_e).map(|e| (f1[e].min(f2[e]), f1[e].max(f2[e]))).collect();
+    // nodes: vertices of degree other than 2, or whose two edges separate different faces
+    let mut deg = vec![0usize; verts.len()];
+    let mut inc: Vec<[usize; 2]> = vec![[usize::MAX; 2]; verts.len()];
+    for (e, &(a, b)) in keys.iter().enumerate() {
+        for v in [a, b] {
+            if deg[v] < 2 {
+                inc[v][deg[v]] = e;
+            }
+            deg[v] += 1;
+        }
+    }
+    let is_node: Vec<bool> = (0..verts.len()).map(|v| deg[v] != 2 || sig[inc[v][0]] != sig[inc[v][1]]).collect();
+
+    let mut arcs: Vec<Vec<[i64; 2]>> = Vec::new();
+    let mut arc_key: HashMap<Vec<usize>, i32> = HashMap::new();
+    let mut faces: Faces = present.iter().map(|&p| p.then(Vec::new)).collect();
+    let mut poly_of: HashMap<(usize, usize), usize> = HashMap::new();
+    for ring in 0..n_rings {
+        let ids = &vid[ring_start[ring]..ring_start[ring + 1]];
+        if ids.len() < 3 {
+            continue; // collapsed by quantization
+        }
+        let nodes: Vec<usize> = (0..ids.len()).filter(|&i| is_node[ids[i]]).collect();
+        let chains: Vec<Vec<usize>> = if nodes.is_empty() {
+            // an isolated ring: one closed arc starting at its smallest vertex
+            let k = (0..ids.len()).min_by_key(|&i| (ids[i], i)).unwrap();
+            let mut c: Vec<usize> = ids[k..].iter().chain(&ids[..k]).copied().collect();
+            c.push(c[0]);
+            vec![c]
+        } else {
+            let k = nodes[0];
+            let mut c: Vec<usize> = ids[k..].iter().chain(&ids[..k]).copied().collect();
+            c.push(c[0]);
+            let mut cut: Vec<usize> = nodes.iter().map(|&x| x - k).collect();
+            cut.push(ids.len());
+            cut.windows(2).map(|w| c[w[0]..=w[1]].to_vec()).collect()
+        };
+        let mut refs = Vec::with_capacity(chains.len());
+        for t in chains {
+            let rt: Vec<usize> = t.iter().rev().copied().collect();
+            // a closed arc's start is fixed; pick its direction by its second vertex
+            let fwd = if t[0] == t[t.len() - 1] { t[1] <= t[t.len() - 2] } else { t <= rt };
+            let key = if fwd { t } else { rt };
+            let i = match arc_key.get(&key) {
+                Some(&i) => i,
+                None => {
+                    let i = i32::try_from(arcs.len()).map_err(|_| crate::error::format_err("too many arcs"))?;
+                    arcs.push(key.iter().map(|&v| verts[v]).collect());
+                    arc_key.insert(key, i);
+                    i
+                }
+            };
+            refs.push(if fwd { i } else { !i });
+        }
+        let face = r.ring_face[ring];
+        let polys = faces[face].as_mut().unwrap();
+        let p = *poly_of.entry((face, r.ring_part[ring])).or_insert_with(|| {
+            polys.push(Vec::new());
+            polys.len() - 1
+        });
+        polys[p].push(refs);
+    }
+    Ok((arcs, faces))
+}
+
+/// An arcs BLOB (SPEC §3.5): `u64 n_arcs, u64 n_vertices, u64 len(L)`, then L, the vertex
+/// count of each arc (int64, pcodec), then every arc's vertices as a (2, n) int64 array of
+/// the x row then the y row, delta-coded along the row (pcodec).
+pub fn arcs_blob(arcs: &[Vec<[i64; 2]>]) -> Result<Vec<u8>> {
+    let lens: Vec<i64> = arcs.iter().map(|a| a.len() as i64).collect();
+    let n: usize = arcs.iter().map(Vec::len).sum();
+    let mut xy = Vec::with_capacity(2 * n);
+    for k in 0..2 {
+        xy.extend(arcs.iter().flatten().map(|c| c[k]));
+    }
+    let l = if lens.is_empty() { vec![] } else { encode_data(&Data::Int64(lens), &[arcs.len()], &lengths_pipeline())?.unwrap() };
+    let c = if n == 0 { vec![] } else { encode_data(&Data::Int64(xy), &[2, n], &coords_pipeline())?.unwrap() };
+    let mut out = Vec::with_capacity(24 + l.len() + c.len());
+    for v in [arcs.len(), n, l.len()] {
+        out.extend((v as u64).to_le_bytes());
+    }
+    out.extend(l);
+    out.extend(c);
+    Ok(out)
+}
+
+/// A `faces` column (list<list<list<int32>>>) of a cells table.
+pub fn faces_column(faces: &Faces) -> Column {
+    let mut l1 = Vec::with_capacity(faces.len());
+    let (mut l2, mut l3, mut refs) = (Vec::new(), Vec::new(), Vec::new());
+    for f in faces {
+        let polys = f.as_deref().unwrap_or_default();
+        l1.push(polys.len() as i32);
+        for p in polys {
+            l2.push(p.len() as i32);
+            for ring in p {
+                l3.push(ring.len() as i32);
+                refs.extend_from_slice(ring);
+            }
+        }
+    }
+    let list = |t: ColType| ColType::List(Box::new(t));
+    let ty = list(list(list(ColType::Prim(DType::Int32))));
+    let values = Values::List {
+        lens: l1,
+        child: Box::new(Values::List {
+            lens: l2,
+            child: Box::new(Values::List { lens: l3, child: Box::new(Values::Prim(Data::Int32(refs))) }),
+        }),
+    };
+    let mut c = Column::new("faces", ty, values);
+    if faces.iter().any(Option::is_none) {
+        c.validity = Some(faces.iter().map(Option::is_some).collect());
+    }
+    c
+}
+
 /// Little-endian WKB of a cell's geometry: a Polygon for one part, otherwise a
 /// MultiPolygon (as the reference implementation decodes it).
 pub fn to_wkb(mp: &MultiPolygon) -> Vec<u8> {
@@ -181,6 +387,35 @@ pub fn decode_faces(faces: &Column, arcs_blob: &[u8], origin: [f64; 2], quantum:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two unit squares side by side, a cell without geometry, and a lone square far away.
+    #[test]
+    fn encode_roundtrip() {
+        let sq = |x: f64, y: f64| vec![[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0], [x, y]];
+        let coords: Vec<[f64; 2]> = [sq(0.0, 0.0), sq(1.0, 0.0), sq(5.0, 5.0)].concat();
+        let coord_ring: Vec<usize> = (0..15).map(|i| i / 5).collect();
+        let rings = Rings { coords: &coords, coord_ring: &coord_ring, ring_part: &[0, 1, 2], ring_face: &[0, 1, 3] };
+        let present = [true, true, false, true];
+        let (arcs, faces) = encode(&rings, &present, 0.5, [0.0, 0.0]).unwrap();
+        // shared edge, the two outer chains, the lone square's closed ring
+        assert_eq!(arcs.len(), 4);
+        assert!(faces[2].is_none());
+        let shared: Vec<i32> = faces[0].as_ref().unwrap()[0][0].iter().map(|&r| if r < 0 { !r } else { r }).collect();
+        assert!(faces[1].as_ref().unwrap()[0][0].iter().any(|&r| shared.contains(&(if r < 0 { !r } else { r }))));
+        let blob = arcs_blob(&arcs).unwrap();
+        let back = decode_faces(&faces_column(&faces), &blob, [0.0, 0.0], 0.5).unwrap();
+        assert!(back[2].is_none());
+        for (k, x, y) in [(0, 0.0, 0.0), (1, 1.0, 0.0), (3, 5.0, 5.0)] {
+            let ring = &back[k].as_ref().unwrap()[0][0];
+            assert_eq!(ring.len(), 5);
+            let mut got: Vec<[i64; 2]> = ring[..4].iter().map(|p| [p[0] as i64, p[1] as i64]).collect();
+            got.sort_unstable();
+            let mut want: Vec<[i64; 2]> = sq(x, y)[..4].iter().map(|p| [p[0] as i64, p[1] as i64]).collect();
+            want.sort_unstable();
+            assert_eq!(got, want);
+        }
+        assert!(encode(&Rings { ring_face: &[0, 1, 2], ..rings }, &present, 0.5, [0.0, 0.0]).is_err());
+    }
 
     #[test]
     fn wkb() {

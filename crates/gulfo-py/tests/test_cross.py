@@ -3,6 +3,7 @@ the same with both, and the Python API must behave the same."""
 
 import datetime as dt
 import json
+import math
 import shutil
 
 import gulfo
@@ -839,3 +840,110 @@ def test_cli_entry_points(tmp_path):
     assert r.returncode == 2 and r.stderr.startswith("gulfo: ")
     r = subprocess.run([shutil.which("gulfo") or "gulfo", "--help"], check=False, capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.startswith("usage: gulfo")
+
+
+# --- building irregular grids ----------------------------------------------------------------
+
+
+def _voronoi(n, seed=3):
+    """A coverage of ``n`` cells with arbitrary coordinates (to be cleaned)."""
+    rng = np.random.default_rng(seed)
+    box = shapely.box(0, 0, 1000, 1000)
+    cells = shapely.get_parts(shapely.voronoi_polygons(shapely.multipoints(rng.random((n, 2)) * 1000), extend_to=box))
+    return shapely.intersection(cells, box)
+
+
+def _holed_coverage():
+    """Boxes; one cell is a ring holding another (an isolated ring), one is in two parts, and
+    some have no geometry."""
+    g = _boxes(0, 0, 10, 8, 8)
+    g[9] = shapely.coverage_union_all(g[[9, 10, 11, 17, 19, 25, 26, 27]])
+    g[[10, 11, 17, 19, 25, 26, 27]] = None
+    g[0] = shapely.union(g[0], g[63])
+    g[63] = None
+    return g
+
+
+def test_clean_coverage_agrees():
+    v = _voronoi(300)
+    for kw in ({"quantum": 0.01}, {"quantum": 0.5}):
+        a, b = gulfo_reference.grid.clean_coverage(v, **kw), gulfo.clean_coverage(v, **kw)
+        assert _wkb(a) == _wkb(b)
+    assert gulfo.detect_quantum(gulfo.clean_coverage(v, quantum=0.01)) == 0.01
+    assert gulfo.detect_quantum(_boxes(0.5, 0, 1, 2, 2)) == 0.1
+    assert _wkb(gulfo.snap(v, 0.01)) == _wkb(gulfo_reference.grid.snap(v, 0.01))
+
+
+@pytest.mark.parametrize("encoding", ["topology", "polygons"])
+@pytest.mark.parametrize("group_rows", [8192, 40])
+@pytest.mark.parametrize("stream", [False, True])
+def test_build_irregular_writers_agree(tmp_path, encoding, group_rows, stream):
+    geoms = gulfo.clean_coverage(_voronoi(500), quantum=0.01)
+    geoms[[4, 77]] = None
+    ids = RNG.permutation(len(geoms)) + 10
+    grids = {}
+    for k, mod in MODS.items():
+        g = grids[k] = mod.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915", min_cells=8, geometry_encoding=encoding,
+                                                         group_rows=group_rows)
+        mod.write_grid(tmp_path / f"{k}.grid.gulfo", g).close()
+        with mod.create(tmp_path / f"{k}.gulfo", g, attrs=ATTRS, stream=stream) as f:
+            a = f.create_array("v", "float32", chunks=(1, 64), fill_value=math.nan, overview="mean")
+            a.append(_catalog([1, 2], 0), np.arange(2 * len(geoms), dtype=np.float32).reshape(2, -1))
+    assert grids["rs"].counts == grids["py"].counts and grids["rs"].levels >= 3
+    assert grids["rs"].geometry_encoding == encoding
+    _identical(tmp_path / "py.grid.gulfo", tmp_path / "rs.grid.gulfo")
+    _identical(tmp_path / "py.gulfo", tmp_path / "rs.gulfo")
+    with gulfo.open(tmp_path / "rs.grid.gulfo") as f:
+        g = grids["rs"]
+        for level in range(g.levels + 1):
+            assert _wkb(f.grid.geometries(level)) == _wkb(g.geometries(level))
+            assert (f.grid.ids(level) == g.ids(level)).all()
+    with gulfo_reference.open(tmp_path / "rs.grid.gulfo") as f:
+        for level in range(1, g.levels + 1):
+            assert (f.grid.parent(level) == g.parent(level)).all()
+
+
+@pytest.mark.parametrize("kw", [{"min_cells": 4}, {"min_cells": 4, "quantum": 1}, {"min_cells": 4, "levels": 1, "simplify": False},
+                                {"levels": 0}, {"min_cells": 4, "geometry_encoding": "polygons", "simplify": False}])
+def test_build_irregular_edge_cases(tmp_path, kw):
+    """Holes, isolated rings, multipart cells and cells without geometry."""
+    geoms = _holed_coverage()
+    for k, mod in MODS.items():
+        g = mod.IrregularGrid.from_geometries(np.arange(len(geoms)) * 3, geoms, "EPSG:26915", **kw)
+        with mod.write_grid(tmp_path / f"{k}.gulfo", g) as f:
+            assert f.grid.levels == g.levels
+    _identical(tmp_path / "py.gulfo", tmp_path / "rs.gulfo")
+
+
+def test_new_irregular_grid_is_usable(tmp_path):
+    """The file ``create`` returns reads its new grid back before it is closed."""
+    geoms = _holed_coverage()
+    g = gulfo.IrregularGrid.from_geometries(np.arange(len(geoms)) + 1, geoms, "EPSG:26915", min_cells=4)
+    assert g.geometry_encoding == "topology" and g.topology["quantum"] == 10.0 and g.spatial_shape(1) == (16,)
+    with gulfo.create(tmp_path / "f.gulfo", g) as f:
+        assert f.grid.type == "irregular" and f.grid.levels == g.levels
+        assert _wkb(f.grid.geometries(1)) == _wkb(g.geometries(1))
+        # by bounding box: the cell in the hole, the ring around it, and the two-part cell
+        assert set(f.grid.ids()[f.grid.cells_in_bbox((24, 24, 26, 26))]) == {1, 10, 19}
+        a = f.create_array("v", "int32", chunks=(1, 16), fill_value=-1, overview="max")
+        a.append(_catalog([1], 0), np.arange(len(geoms), dtype=np.int32)[None])
+        fp = f.grid.fingerprint
+    with gulfo_reference.open(tmp_path / "f.gulfo") as r:
+        assert r.grid.fingerprint == fp
+        assert (r["v"].read(0).data.ravel() == np.arange(len(geoms))).all()
+
+
+def test_build_irregular_errors():
+    geoms = _boxes(0, 0, 1, 3, 3)
+    with pytest.raises(ValueError, match="unique"):
+        gulfo.IrregularGrid.from_geometries([1] * 9, geoms, "EPSG:26915")
+    with pytest.raises(ValueError, match="valid coverage"):
+        gulfo.IrregularGrid.from_geometries(np.arange(9), shapely.buffer(geoms, 0.1), "EPSG:26915", geometry_encoding="topology")
+    with pytest.raises(ValueError, match="not on a"):
+        gulfo.IrregularGrid.from_geometries(np.arange(9), geoms, "EPSG:26915", quantum=0.3, geometry_encoding="topology")
+    with pytest.raises(ValueError, match="geometry_encoding"):
+        gulfo.IrregularGrid.from_geometries(np.arange(9), geoms, "EPSG:26915", geometry_encoding="wkb")
+    with pytest.raises(ValueError, match="no cell"):
+        gulfo.IrregularGrid.from_geometries(np.arange(2), [None, None], "EPSG:26915")
+    with pytest.raises(ValueError, match="same length"):
+        gulfo.IrregularGrid.from_geometries(np.arange(3), geoms, "EPSG:26915")

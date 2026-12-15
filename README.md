@@ -10,20 +10,19 @@ GULFo (Geospatial Unified Lattice Format) is a single-file format for many attri
 - [conformance](conformance): files a reader must decode or reject, for checking implementations
 - [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
 
-`gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes. A few things are still only in `gulfo_reference`: building irregular grids, writing collection indexes, memory budgets (`max_memory=`), HTTP request statistics, and reading streams as they arrive. The examples below use `gulfo` except for those.
+`gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes. A few things are still only in `gulfo_reference`: writing collection indexes, memory budgets (`max_memory=`), HTTP request statistics, and reading streams as they arrive. The examples below use `gulfo` except for those.
 
 ## Usage
 
 ```python
-import numpy as np, gulfo, gulfo_reference
+import numpy as np, gulfo
 
-# irregular grid as a shared grid file (Hilbert storage order + quadtree overview cells), built
-# with the reference implementation. Clean once into a valid coverage (the result is the
-# canonical grid), then store it as a topology.
-from gulfo_reference.grid import clean_coverage
-geoms = clean_coverage(shapely_geoms, quantum=1e-4)       # 0.1 mm
-grid = gulfo_reference.IrregularGrid.from_geometries(ids, geoms, "EPSG:32615")   # -> topology encoding
-gulfo_reference.write_grid("grids/zones_v001.gulfo", grid).close()
+# irregular grid as a shared grid file (Hilbert storage order + quadtree overview cells).
+# Clean once into a valid coverage (the result is the canonical grid), then store it as a
+# topology. Building grids needs shapely (gulfo[geo]).
+geoms = gulfo.clean_coverage(shapely_geoms, quantum=1e-4)       # 0.1 mm
+grid = gulfo.IrregularGrid.from_geometries(ids, geoms, "EPSG:32615")   # -> topology encoding
+gulfo.write_grid("grids/zones_v001.gulfo", grid).close()
 
 with gulfo.create("temp_daily.gulfo", grid_file="grids/zones_v001.gulfo") as f:
     # dims (entry, calendar_day, cell): the catalog identifies runs, axes are shared by all runs

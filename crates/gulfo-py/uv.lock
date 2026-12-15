@@ -48,7 +48,7 @@ requires-dist = [
     { name = "polars", specifier = ">=1.0" },
     { name = "pyarrow", specifier = ">=18" },
     { name = "pyproj", marker = "extra == 'geo'", specifier = ">=3.8" },
-    { name = "shapely", marker = "extra == 'geo'", specifier = ">=2.0" },
+    { name = "shapely", marker = "extra == 'geo'", specifier = ">=2.1" },
 ]
 provides-extras = ["geo"]
 

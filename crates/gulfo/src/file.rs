@@ -15,7 +15,7 @@ use crate::container::{
 };
 use crate::data::{DType, Data, vec_to_le};
 use crate::error::{Error, Result, bail, format_err, value_err};
-use crate::grid::{Grid, RegularGrid, i32_blob};
+use crate::grid::{Grid, NewIrregular, RegularGrid, i32_blob};
 use crate::library::Library;
 use crate::remote::{is_url, open_source};
 use crate::table::{self, ColType, Column, Table, Values};
@@ -237,6 +237,8 @@ pub(crate) fn resolve_grid(gdef: &Value, src: &Arc<dyn Source>, grids: &Grids) -
 pub enum NewGrid {
     /// A new regular grid, embedded.
     Regular(RegularGrid),
+    /// A new irregular grid, embedded.
+    Irregular(NewIrregular),
     /// A grid read from another file, embedded (its BLOBs are copied).
     Embed(Arc<Grid>),
     /// A reference to a grid read from another file, by fingerprint (SPEC §1.5).
@@ -392,7 +394,7 @@ impl File {
         };
         let mut sub = None;
         match &grid {
-            NewGrid::Regular(_) => {}
+            NewGrid::Regular(_) | NewGrid::Irregular(_) => {}
             NewGrid::Embed(g) | NewGrid::Reference(g) => check(g)?,
             NewGrid::Subset(g, ids) => {
                 check(g)?;
@@ -417,6 +419,10 @@ impl File {
             NewGrid::Regular(mut g) => {
                 let d = g.write(&w)?;
                 (Arc::new(Grid::Regular(g)), d)
+            }
+            NewGrid::Irregular(g) => {
+                let d = g.write(&w)?;
+                (Arc::new(Grid::read(&d, w.clone())?), d)
             }
             NewGrid::Embed(g) => match &*g {
                 Grid::Regular(r) => {
