@@ -5,9 +5,9 @@ Files that exercise the GULFo 0.1 format (see [SPEC.md](../SPEC.md)), with the v
 - `cases.json`: the list of cases.
 - `files/`: the GULFo files, grid files, collection indexes and journals.
 - `expected/`: what a reader must produce.
-- `generate.py`: rebuilds the corpus from seeded synthetic data with the reference writer (`uv run python conformance/generate.py`), or checks the reference reader against it (`--check`).
+- `generate.py`: rebuilds the corpus from seeded synthetic data with the reference writer (`uv run --project reference python conformance/generate.py`), or checks the reference reader against it (`--check`).
 
-The reference writer is deterministic, so a rebuild reproduces these files byte for byte; `tests/test_conformance.py` checks that. If a format or writer change makes it fail on purpose, rebuild the corpus and commit the result with the change.
+The reference writer is deterministic, so a rebuild reproduces these files byte for byte; `reference/tests/test_conformance.py` checks that. If a format or writer change makes it fail on purpose, rebuild the corpus and commit the result with the change.
 
 ## Cases
 

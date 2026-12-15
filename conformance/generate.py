@@ -1,8 +1,8 @@
 """Build or check the GULFo conformance corpus (see README.md).
 
-  uv run python conformance/generate.py            # rebuild conformance/ in place
-  uv run python conformance/generate.py --out DIR  # build elsewhere
-  uv run python conformance/generate.py --check    # check the reference implementation against the committed corpus
+  uv run --project reference python conformance/generate.py            # rebuild conformance/ in place
+  uv run --project reference python conformance/generate.py --out DIR  # build elsewhere
+  uv run --project reference python conformance/generate.py --check    # check the reference implementation against the committed corpus
 
 Everything is synthetic and seeded, and the reference writer is deterministic, so a rebuild
 reproduces the committed files byte for byte unless the format or the writer changed.

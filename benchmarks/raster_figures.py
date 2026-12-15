@@ -2,7 +2,7 @@
 index sizes (SPEC §4.6) and the Blosc comparison (SPEC §5), on a synthetic annual int32
 raster (see synthetic.py) written one year per session.
 
-    uv run python benchmarks/raster_figures.py [OUT_DIR] [--height 3072 --width 4096 --years 45]
+    uv run --project reference python benchmarks/raster_figures.py [OUT_DIR] [--height 3072 --width 4096 --years 45]
 
 The run is written once as slices. Each way of compacting it then works on a copy. For
 "single pipeline" and "first" the copy is compacted with the array's pipelines or selection

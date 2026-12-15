@@ -54,14 +54,14 @@ provides-extras = ["geo"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "gulfo-reference", editable = "../../" },
+    { name = "gulfo-reference", editable = "../../reference" },
     { name = "pytest", specifier = ">=8" },
 ]
 
 [[package]]
 name = "gulfo-reference"
 version = "0.1.0.dev0"
-source = { editable = "../../" }
+source = { editable = "../../reference" }
 dependencies = [
     { name = "numcodecs", extra = ["pcodec"] },
     { name = "numpy" },

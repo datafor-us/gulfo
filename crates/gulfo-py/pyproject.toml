@@ -21,7 +21,7 @@ gulfo = "gulfo.cli:main"
 dev = ["pytest>=8", "gulfo-reference"]
 
 [tool.uv.sources]
-gulfo-reference = { path = "../..", editable = true }
+gulfo-reference = { path = "../../reference", editable = true }
 
 [tool.uv]
 # rebuild the extension when the Rust sources change

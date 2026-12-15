@@ -11,7 +11,7 @@ dist/
 .pytest_cache/
 
 # Rust
-/rust/target/
+/target/
 
 # Data written by tests and benchmarks
 *.gulfo
@@ -29,5 +29,5 @@ dist/
 !/conformance/files/*.gulfoc
 !/conformance/files/*.gulfo-journal
 
-# Native extension built by maturin in place (rust/gulfo-py)
+# Native extension built by maturin in place (crates/gulfo-py)
 *.so

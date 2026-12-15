@@ -420,7 +420,7 @@ def http_dir(tmp_path):
     """A local server for ``tmp_path`` that honours Range requests, and its request log."""
     import importlib.util
     import pathlib
-    spec = importlib.util.spec_from_file_location("range_server", pathlib.Path(__file__).parents[3] / "tests" / "range_server.py")
+    spec = importlib.util.spec_from_file_location("range_server", pathlib.Path(__file__).parents[3] / "reference" / "tests" / "range_server.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     log = []

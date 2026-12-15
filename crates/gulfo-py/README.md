@@ -1,6 +1,6 @@
 # gulfo
 
-Python bindings to the Rust implementation of GULFo (`rust/gulfo`), imported as `gulfo`. The API follows the reference implementation (`gulfo_reference`, in `src/gulfo_reference`): `open`, `create`, `compact` and `open_collection` return objects with the same methods, selections and polars catalogs. Decoding, encoding, overviews and compaction run in Rust and release the GIL.
+Python bindings to the Rust implementation of GULFo (`crates/gulfo`), imported as `gulfo`. The API follows the reference implementation (`gulfo_reference`, in `reference/`): `open`, `create`, `compact` and `open_collection` return objects with the same methods, selections and polars catalogs. Decoding, encoding, overviews and compaction run in Rust and release the GIL.
 
 ```python
 import numpy as np
@@ -46,7 +46,7 @@ with lib.open_crosswalk(lib.crosswalks_for(fp)[0]) as x, lib.open("run.gulfo") a
 ## Development
 
 ```sh
-cd rust/gulfo-py
+cd crates/gulfo-py
 uv run pytest        # builds the extension with maturin, then runs the tests
 ```
 

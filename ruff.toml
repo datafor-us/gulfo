@@ -1,0 +1,4 @@
+# For the scripts at the top level (conformance/, benchmarks/); the Python packages under
+# reference/ and crates/gulfo-py/ have their own settings in their pyproject.toml.
+line-length = 140
+src = ["reference/src", "crates/gulfo-py/python"]

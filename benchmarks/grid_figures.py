@@ -1,7 +1,7 @@
 """Irregular-grid figures in SPEC.md §2.5 (tables), §3.2 (row groups and the spatial index), §3.3
 (cells), §3.4 (overviews) and §3.5 (topology), on a synthetic 100,000-polygon coverage (see synthetic.py).
 
-    uv run python benchmarks/grid_figures.py [OUT_DIR]
+    uv run --project reference python benchmarks/grid_figures.py [OUT_DIR]
 
 Takes a few minutes; most of it is building overviews and cleaning.
 """

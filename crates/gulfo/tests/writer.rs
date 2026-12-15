@@ -1,5 +1,5 @@
 //! Cross-language checks of the writer: the Rust writer and the Python one (run with
-//! `uv run` from the repository root) write the same files through the same operations, and
+//! `uv run` in `reference/`) write the same files through the same operations, and
 //! each language reads both. Reads must agree exactly, overviews included, as must grid
 //! fingerprints and catalogs. Compaction is checked both ways too.
 
@@ -133,8 +133,13 @@ fn py(dir: &Path, args: &[&str]) -> String {
     if !script.exists() {
         std::fs::write(&script, SCRIPT).unwrap();
     }
-    let out =
-        Command::new("uv").current_dir(repo()).args(["run", "--quiet", "python"]).arg(&script).args(args).output().expect("running uv");
+    let out = Command::new("uv")
+        .current_dir(repo())
+        .args(["run", "--quiet", "--project", "reference", "python"])
+        .arg(&script)
+        .args(args)
+        .output()
+        .expect("running uv");
     assert!(out.status.success(), "python {args:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8(out.stdout).unwrap()
 }

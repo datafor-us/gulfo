@@ -2,7 +2,7 @@
 rounding (SPEC §1.6), and the NaN and -0.0 mask of the `decimal` step (SPEC §5), on synthetic
 daily values on a 2,000-polygon grid.
 
-    uv run python benchmarks/daily_figures.py [OUT_DIR]
+    uv run --project reference python benchmarks/daily_figures.py [OUT_DIR]
 """
 
 import os

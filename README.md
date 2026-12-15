@@ -3,10 +3,11 @@
 GULFo (Geospatial Unified Lattice Format) is a single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
 
 - [SPEC.md](SPEC.md): format specification, draft 0.1
-- [rust/gulfo](rust/gulfo): the Rust implementation (reader and writer)
-- [rust/gulfo-py](rust/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
-- [rust/gulfo-c](rust/gulfo-c): its C ABI ([gulfo.h](rust/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](rust/gulfo-c/fortran/gulfo.f90))
-- [src/gulfo_reference](src/gulfo_reference): the Python prototype (`gulfo_reference`), the reference implementation the others are checked against
+- [crates/gulfo](crates/gulfo): the Rust implementation (reader and writer)
+- [crates/gulfo-py](crates/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
+- [crates/gulfo-c](crates/gulfo-c): its C ABI ([gulfo.h](crates/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](crates/gulfo-c/fortran/gulfo.f90))
+- [reference](reference): the Python prototype (`gulfo_reference`), the reference implementation the others are checked against
+- [conformance](conformance): files a reader must decode or reject, for checking implementations
 - [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
 
 `gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes. A few things are still only in `gulfo_reference`: building irregular grids, writing collection indexes, memory budgets (`max_memory=`), HTTP request statistics, and reading streams as they arrive. The examples below use `gulfo` except for those.
@@ -180,9 +181,9 @@ Remote files are read-only. Don't compact a file in place while it is being serv
 ## Tests
 
 ```sh
-uv run pytest                          # the reference implementation
-(cd rust && cargo test)                # the Rust implementation and its C ABI
-(cd rust/gulfo-py && uv run pytest)    # the gulfo module, checked against the reference implementation
+cargo test                              # the Rust implementation and its C ABI
+(cd crates/gulfo-py && uv run pytest)   # the gulfo module, checked against the reference implementation
+(cd reference && uv run pytest)         # the reference implementation
 ```
 
-`conformance/` holds a corpus of GULFo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that both implementations pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run python conformance/generate.py`.
+`conformance/` holds a corpus of GULFo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that both implementations pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run --project reference python conformance/generate.py`.

@@ -5,7 +5,7 @@ import filecmp
 import importlib.util
 import pathlib
 
-ROOT = pathlib.Path(__file__).resolve().parents[1] / "conformance"
+ROOT = pathlib.Path(__file__).resolve().parents[2] / "conformance"
 _spec = importlib.util.spec_from_file_location("gulfo_conformance", ROOT / "generate.py")
 G = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(G)
@@ -26,4 +26,4 @@ def test_corpus_rebuilds_identically(tmp_path):
     assert have == want, f"files added {sorted(have - want)} or removed {sorted(want - have)}"
     changed = sorted(str(p) for p in have if not filecmp.cmp(tmp_path / p, ROOT / p, shallow=False))
     assert not changed, ("the rebuilt corpus differs; if the format or writer change is intended, rebuild it "
-                         f"with `uv run python conformance/generate.py`: {changed}")
+                         f"with `uv run --project reference python conformance/generate.py`: {changed}")

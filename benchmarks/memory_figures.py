@@ -1,7 +1,7 @@
 """README "Memory" table: peak memory above baseline per phase, for a synthetic 2048x2048 int32
 raster with 15 years, with or without ``max_memory``. Linux only (reads /proc).
 
-    uv run python benchmarks/memory_figures.py <max_memory MB or none> <workers>
+    uv run --project reference python benchmarks/memory_figures.py <max_memory MB or none> <workers>
 
 Run once per row of the table, each in a fresh process.
 """
