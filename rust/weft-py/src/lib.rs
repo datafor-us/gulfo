@@ -910,6 +910,189 @@ fn collection_of(py: Python<'_>, paths: Vec<PathBuf>, grids: Option<PyRef<'_, Py
     Ok(PyCollection { inner: py.detach(|| Collection::from_members(&paths, g)).py()? })
 }
 
+// --- crosswalks -----------------------------------------------------------------------------
+
+/// A crosswalk between two grids: opened from a file, or derived between regular grids.
+#[pyclass(module = "weft_rs._weft", name = "Crosswalk", frozen)]
+struct PyCrosswalk {
+    inner: Arc<weft::Crosswalk>,
+}
+
+#[pymethods]
+impl PyCrosswalk {
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.inner.kind.name()
+    }
+
+    #[getter]
+    fn source(&self) -> PyGrid {
+        PyGrid { inner: self.inner.source.clone() }
+    }
+
+    #[getter]
+    fn target(&self) -> PyGrid {
+        PyGrid { inner: self.inner.target.clone() }
+    }
+
+    /// zones: source pixels per target cell (None for other kinds).
+    fn pixels<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.inner.pixels().map(|p| to_numpy(py, p.to_vec(), &[p.len()])).transpose()
+    }
+
+    /// overlay: the pairs as cell ids with area and fractions, as a dict of NumPy arrays.
+    fn table<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let x = self.inner.clone();
+        let t = py.detach(|| x.table()).py()?;
+        let n = t.area.len();
+        let d = PyDict::new(py);
+        d.set_item("source_id", to_numpy(py, t.source_id, &[n])?)?;
+        d.set_item("target_id", to_numpy(py, t.target_id, &[n])?)?;
+        d.set_item("area", to_numpy(py, t.area, &[n])?)?;
+        d.set_item("source_fraction", to_numpy(py, t.source_fraction, &[n])?)?;
+        d.set_item("target_fraction", to_numpy(py, t.target_fraction, &[n])?)?;
+        Ok(d)
+    }
+
+    /// Project `values` (a NumPy array of `dtype`) with `method`; see `weft::Crosswalk::project`.
+    #[pyo3(signature = (values, dtype, method, fill=None, reverse=false))]
+    fn project<'py>(
+        &self,
+        py: Python<'py>,
+        values: &Bound<'py, PyAny>,
+        dtype: &str,
+        method: &str,
+        fill: Option<&Bound<'py, PyAny>>,
+        reverse: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let nd = nd_from_numpy(values, DType::parse(dtype).py()?)?;
+        let m = weft::ProjectMethod::parse(method).py()?;
+        let fill = fill.map(scalar).transpose()?;
+        let x = self.inner.clone();
+        nd_to_numpy(py, py.detach(|| x.project(&nd, m, fill, reverse)).py()?)
+    }
+}
+
+/// Open a crosswalk file.
+#[pyfunction]
+#[pyo3(signature = (path, grids=None, pair_block=None))]
+fn open_crosswalk(py: Python<'_>, path: PathBuf, grids: Option<PyRef<'_, PyGrids>>, pair_block: Option<usize>) -> PyResult<PyCrosswalk> {
+    let g = resolver(grids);
+    let mut x = py.detach(|| weft::Crosswalk::open(&path, &g)).py()?;
+    x.pair_block = pair_block.unwrap_or(x.pair_block);
+    Ok(PyCrosswalk { inner: Arc::new(x) })
+}
+
+/// The resample crosswalk between the regular grids of two open files or grids.
+/// `pair_block` (both functions) overrides the pairs projected at once, for tests.
+#[pyfunction]
+#[pyo3(signature = (source, target, check_crs, pair_block=None))]
+fn resample(source: &Bound<'_, PyAny>, target: &Bound<'_, PyAny>, check_crs: bool, pair_block: Option<usize>) -> PyResult<PyCrosswalk> {
+    let g = |o| grid_of(o)?.ok_or_else(|| value_error("resample takes open Files, Collections or Grids"));
+    let mut x = weft::Crosswalk::resample(g(source)?, g(target)?, check_crs).py()?;
+    x.pair_block = pair_block.unwrap_or(x.pair_block);
+    Ok(PyCrosswalk { inner: Arc::new(x) })
+}
+
+// --- libraries ------------------------------------------------------------------------------
+
+/// A library read from a `weft-library.json` file or URL.
+#[pyclass(module = "weft_rs._weft", name = "Library", frozen)]
+struct PyLibrary {
+    inner: Arc<weft::Library>,
+}
+
+#[pymethods]
+impl PyLibrary {
+    #[getter]
+    fn location(&self) -> std::ffi::OsString {
+        self.inner.location.clone().into_os_string()
+    }
+
+    /// The library as JSON text.
+    fn data(&self) -> String {
+        self.inner.data.to_string()
+    }
+
+    fn href(&self, href: &str) -> std::ffi::OsString {
+        self.inner.href(href).into_os_string()
+    }
+
+    fn child(&self, py: Python<'_>, href: &str) -> PyResult<PyLibrary> {
+        let l = self.inner.clone();
+        Ok(PyLibrary { inner: py.detach(|| l.open_child(href)).py()? })
+    }
+
+    fn grid_href(&self, py: Python<'_>, fingerprint: &str) -> PyResult<Option<std::ffi::OsString>> {
+        let l = self.inner.clone();
+        Ok(py.detach(|| l.grid_href(fingerprint)).py()?.map(PathBuf::into_os_string))
+    }
+
+    /// Stale records as JSON text.
+    fn stale(&self, py: Python<'_>) -> String {
+        let l = self.inner.clone();
+        Value::Array(py.detach(|| l.stale())).to_string()
+    }
+}
+
+#[pyfunction]
+fn open_library(py: Python<'_>, location: PathBuf) -> PyResult<PyLibrary> {
+    Ok(PyLibrary { inner: Arc::new(py.detach(|| weft::Library::open(&location)).py()?) })
+}
+
+fn library_options(
+    title: Option<String>,
+    description: Option<String>,
+    attrs: Option<&str>,
+    max_distinct: usize,
+    bbox_wgs84: Option<Py<PyAny>>,
+) -> PyResult<weft::LibraryOptions> {
+    let attrs = match attrs.map(|a| parse_json(a, "attrs")).transpose()? {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return Err(value_error("attrs must be a dict")),
+    };
+    let bbox_wgs84: Option<weft::BboxFn> = bbox_wgs84.map(|f| -> weft::BboxFn {
+        Arc::new(move |crs: &str, b: [f64; 4]| {
+            Python::attach(|py| f.bind(py).call1((crs, b.to_vec())).ok().and_then(|r| r.extract::<Option<[f64; 4]>>().ok().flatten()))
+        })
+    });
+    Ok(weft::LibraryOptions { title, description, attrs, max_distinct, bbox_wgs84 })
+}
+
+/// The library record of `root` as JSON text. `bbox_wgs84(crs, bbox)` returns the WGS84 box
+/// of a grid record, or None.
+#[pyfunction]
+#[pyo3(signature = (root, title=None, description=None, attrs=None, max_distinct=64, bbox_wgs84=None))]
+fn build_library(
+    py: Python<'_>,
+    root: PathBuf,
+    title: Option<String>,
+    description: Option<String>,
+    attrs: Option<&str>,
+    max_distinct: usize,
+    bbox_wgs84: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let o = library_options(title, description, attrs, max_distinct, bbox_wgs84)?;
+    Ok(py.detach(|| weft::build_library(&root, &o)).py()?.to_string())
+}
+
+/// Write `root/weft-library.json`; returns its path.
+#[pyfunction]
+#[pyo3(signature = (root, title=None, description=None, attrs=None, max_distinct=64, bbox_wgs84=None))]
+fn write_library(
+    py: Python<'_>,
+    root: PathBuf,
+    title: Option<String>,
+    description: Option<String>,
+    attrs: Option<&str>,
+    max_distinct: usize,
+    bbox_wgs84: Option<Py<PyAny>>,
+) -> PyResult<std::ffi::OsString> {
+    let o = library_options(title, description, attrs, max_distinct, bbox_wgs84)?;
+    Ok(py.detach(|| weft::write_library(&root, &o)).py()?.into_os_string())
+}
+
 #[pymodule]
 fn _weft(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
@@ -927,5 +1110,12 @@ fn _weft(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compact, m)?)?;
     m.add_function(wrap_pyfunction!(open_collection, m)?)?;
     m.add_function(wrap_pyfunction!(collection_of, m)?)?;
+    m.add_class::<PyCrosswalk>()?;
+    m.add_class::<PyLibrary>()?;
+    m.add_function(wrap_pyfunction!(open_crosswalk, m)?)?;
+    m.add_function(wrap_pyfunction!(resample, m)?)?;
+    m.add_function(wrap_pyfunction!(open_library, m)?)?;
+    m.add_function(wrap_pyfunction!(build_library, m)?)?;
+    m.add_function(wrap_pyfunction!(write_library, m)?)?;
     Ok(())
 }

@@ -32,6 +32,14 @@ with weft_rs.open("https://example.org/data/run.weft", grids="https://example.or
     ...
 ```
 
+Crosswalks project values between grids: `open_crosswalk` reads stored overlay and zones crosswalks, and `Crosswalk.resample` derives one between two regular grids. `project` gives the same results, bit for bit, as the reference implementation (methods `mean`, `sum`, `min`, `max`, `count`, `mode`; forward or `reverse=True`). Libraries are built with `build_library` / `write_library` and read with `open_library`; a `Library` is also a grid source (`grids=lib`), and `lib.open`, `lib.open_collection` and `lib.open_crosswalk` resolve grids through it. Writing crosswalks and the `weft` command line stay in the reference implementation.
+
+```python
+lib = weft_rs.open_library("data/")
+with lib.open_crosswalk(lib.crosswalks_for(fp)[0]) as x, lib.open("run.weft") as f:
+    by_zone = x.project(f["depth"].read(run=1), "mean")
+```
+
 ## Development
 
 ```sh

@@ -483,6 +483,11 @@ impl File {
         &mut self.attrs
     }
 
+    /// The manifest's crosswalk definition (SPEC §3.8), for a crosswalk file.
+    pub fn crosswalk(&self) -> Option<&Value> {
+        self.crosswalk.as_ref()
+    }
+
     /// The grid entry of the manifest (embedded definition or reference).
     pub fn grid_def(&self) -> &Value {
         &self.grid_def

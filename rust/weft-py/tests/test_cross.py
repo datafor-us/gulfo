@@ -509,3 +509,208 @@ def test_http_without_ranges(tmp_path):
             _compare(fa, fb)
     finally:
         srv.shutdown()
+
+
+# --- crosswalks --------------------------------------------------------------------------------
+
+
+def _boxes(x0, y0, size, nx, ny):
+    return np.array([shapely.box(x0 + i * size, y0 + j * size, x0 + (i + 1) * size, y0 + (j + 1) * size)
+                     for j in range(ny) for i in range(nx)], dtype=object)
+
+
+def _grid_of(tmp_path, name, grid):
+    p = tmp_path / f"{name}.weft"
+    weft.write_grid(p, grid).close()
+    return p
+
+
+def _irregular_of(tmp_path, name, geoms):
+    return _grid_of(tmp_path, name, weft.IrregularGrid.from_geometries(np.arange(len(geoms)) + 100, geoms, "EPSG:26915", min_cells=4))
+
+
+def _projections(xa, xb, values, fill=None, reverse=False):
+    """Every method gives the same bits in both implementations."""
+    for method in weft.crosswalk.METHODS:
+        _same(xa.project(values, method, fill=fill, reverse=reverse), xb.project(values, method, fill=fill, reverse=reverse))
+
+
+@pytest.mark.parametrize("block", [None, 7])
+def test_crosswalk_overlay(tmp_path, monkeypatch, block):
+    if block:
+        monkeypatch.setattr(weft.crosswalk, "PAIR_BLOCK", block)
+    src = _boxes(0, 0, 100, 10, 8)
+    src[[3, 17]] = None  # cells without geometry have no pairs
+    sp, tp = _irregular_of(tmp_path, "src", src), _irregular_of(tmp_path, "tgt", _boxes(-40, 30, 330, 3, 3))
+    xp = weft.write_crosswalk(tmp_path / "xw.weft", sp, tp)
+    with weft.open_crosswalk(xp, grids=[sp, tp]) as xa:
+        xb = weft_rs.Crosswalk(weft_rs._weft.open_crosswalk(str(xp), weft_rs.Grids(sp, tp)._native, block))
+        assert xb.kind == "overlay" and xb.pixels is None
+        assert xb.source.fingerprint == xa.source.fingerprint and xb.target.fingerprint == xa.target.fingerprint
+        ta, tb = xa.table(), xb.table()
+        assert tb.columns == ta.column_names
+        for c in ta.column_names:
+            _same(ta.column(c).to_numpy(), tb[c].to_numpy())
+        n_src, n_tgt = xa.source.counts[0], xa.target.counts[0]
+        values = RNG.integers(0, 5, (2, 3, n_src)).astype(float)
+        values[0, 1, :20] = np.nan
+        values[1, 0, 5:9] = -9
+        _projections(xa, xb, values, fill=-9.0)
+        _projections(xa, xb, values[0, 0])
+        _projections(xa, xb, RNG.random((2, n_tgt)) * 7, reverse=True)
+        _projections(xa, xb, RNG.integers(0, 4, (2, n_tgt)).astype("int32"), reverse=True)
+        ints = RNG.integers(0, 4, n_src).astype("int16")
+        _projections(xa, xb, ints)
+        _projections(xa, xb, ints, fill=-1)
+        with pytest.raises(ValueError):
+            xb.project(np.ones(5))
+        with pytest.raises(ValueError):
+            xb.project(np.ones(n_src), "median")
+    with pytest.raises(weft_rs.GridNotFound):
+        weft_rs.open_crosswalk(xp, grids=[sp])
+    with pytest.raises(weft_rs.FormatError):
+        weft_rs.open_crosswalk(sp)
+
+
+def test_crosswalk_zones(tmp_path):
+    mask = np.ones((30, 40), bool)
+    mask[:3, :5] = False
+    sp = _grid_of(tmp_path, "r", weft.RegularGrid("EPSG:26915", [10, 0, 0, 0, -10, 300], (30, 40), mask=mask, levels=1))
+    geoms = np.array([shapely.box(-20, 95, 105, 260), shapely.box(105, 95, 250, 260),
+                      shapely.Polygon([(150, 20), (390, 20), (390, 200)]), shapely.box(0, 0, 60, 60), None], dtype=object)
+    tp = _irregular_of(tmp_path, "zones", geoms)
+    xp = weft.write_crosswalk(tmp_path / "z.weft", sp, tp, chunks=(8, 16))  # several blocks of chunk rows
+    with weft.open_crosswalk(xp, grids=[sp, tp]) as xa, weft_rs.open_crosswalk(xp, grids=[sp, tp]) as xb:
+        assert xb.kind == "zones"
+        _same(xa.pixels, xb.pixels)
+        values = RNG.integers(0, 6, (3, 30, 40)).astype("float32")
+        values[1, 10:20] = np.nan
+        _projections(xa, xb, values)
+        _projections(xa, xb, np.nan_to_num(values).astype("uint8"), fill=3)
+        _projections(xa, xb, RNG.integers(1, 9, (2, len(geoms))).astype(float), reverse=True)
+        _projections(xa, xb, RNG.random(len(geoms)), reverse=True)
+        with pytest.raises(ValueError):
+            xb.table()
+        # a selection of all level-0 cells
+        with weft_rs.open(sp) as f:
+            f2 = weft_rs.create(tmp_path / "v.weft", grid_file=f)
+            with f2:
+                f2.create_array("v", "float32", chunks=(1, 30, 40), fill_value=-1.0).append({"k": [1]}, values[:1])
+        with weft_rs.open(tmp_path / "v.weft", grids=[sp]) as f, weft.open(tmp_path / "v.weft", grids=[sp]) as g:
+            _same(xa.project(g["v"].read(), "max"), xb.project(f["v"].read(), "max"))
+            with pytest.raises(ValueError):
+                xb.project(f["v"].read(window=(1, 5, 0, 40)))
+
+
+@pytest.mark.parametrize("target", [([40, 0, 0, 0, -40, 240], (6, 3)), ([25, 0, 5, 0, -25, 233], (9, 5))])
+@pytest.mark.parametrize("block", [None, 7])
+def test_crosswalk_resample(tmp_path, monkeypatch, target, block):
+    if block:
+        monkeypatch.setattr(weft.crosswalk, "PAIR_BLOCK", block)
+    mask = np.ones((24, 12), bool)
+    mask[5:9, 2:7] = False
+    sp = _grid_of(tmp_path, "s", weft.RegularGrid("EPSG:26915", [10, 0, 0, 0, -10, 240], (24, 12), mask=mask, levels=1))
+    tmask = np.ones(target[1], bool)
+    tmask[0, 0] = False
+    tp = _grid_of(tmp_path, "t", weft.RegularGrid("EPSG:26915", *target, mask=tmask, levels=0))
+    with weft.open(sp) as sa, weft.open(tp) as ta, weft_rs.open(sp) as sb, weft_rs.open(tp) as tb:
+        xa = weft.Crosswalk.resample(sa.grid, ta.grid)
+        xb = weft_rs.Crosswalk(weft_rs._weft.resample(sb._native, tb._native, True, block))
+        assert weft_rs.Crosswalk.resample(sb.grid, tb).kind == "resample"
+        values = RNG.random((2, 24, 12)) * 4
+        values[0, 0, :] = -1
+        _projections(xa, xb, values, fill=-1)
+        _projections(xa, xb, RNG.integers(0, 4, (2, *target[1])).astype("int64"), reverse=True)
+        other = weft_rs.RegularGrid("EPSG:4326", [1, 0, 0, 0, -1, 0], (2, 2))
+        with weft_rs.create(tmp_path / "w.weft", other) as w, pytest.raises(ValueError):
+            weft_rs.Crosswalk.resample(sb, w)
+
+
+# --- libraries ---------------------------------------------------------------------------------
+
+
+def _drop_updated(v):
+    if isinstance(v, dict):
+        return {k: _drop_updated(x) for k, x in v.items() if k != "updated"}
+    if isinstance(v, list):
+        return [_drop_updated(x) for x in v]
+    return v
+
+
+def _library_dir(d, grid_file):
+    """A directory with each kind of thing a library lists."""
+    shutil.copy(grid_file, d / "g.grid.weft")
+    _build_regular(weft, d / "regular.weft")
+    for how in ("embed", "reference", "subset"):
+        _build_irregular(weft, d / f"{how}.weft", d / "g.grid.weft", how)
+    (d / "coll").mkdir()
+    for i in range(2):
+        _build_irregular(weft, d / "coll" / f"m{i}.weft", d / "g.grid.weft", "reference")
+    weft.write_collection_index(d / "coll" / "v.weftc", sorted((d / "coll").glob("m*.weft")), grids=d / "g.grid.weft")
+    tgt = _boxes(0, 0, 2500, 2, 2)
+    weft.write_grid(d / "zones.weft", weft.IrregularGrid.from_geometries(np.arange(4), tgt, "EPSG:26915")).close()
+    weft.write_crosswalk(d / "xw.weft", d / "g.grid.weft", d / "zones.weft", attrs={"title": "to zones"})
+    (d / "junk.weft").write_bytes(b"not a weft file")
+    (d / "kid").mkdir()
+    weft.write_grid(d / "kid" / "r.weft", weft.RegularGrid("EPSG:26915", [5, 0, 0, 0, -5, 100], (20, 20))).close()
+    weft.write_library(d / "kid", title="Kid")
+
+
+def test_library_build(tmp_path, grid_file):
+    _library_dir(tmp_path, grid_file)
+    kw = {"title": "Lib", "description": "Everything", "attrs": {"owner": "x"}}
+    a, b = weft.build_library(tmp_path, **kw), weft_rs.build_library(tmp_path, **kw)
+    ea, eb = a.pop("skipped"), b.pop("skipped")
+    assert [s["href"] for s in ea] == [s["href"] for s in eb] == ["junk.weft"]
+    assert _drop_updated(a) == _drop_updated(b)
+    assert {d["href"] for d in b["datasets"]} == {"regular.weft", "embed.weft", "reference.weft", "subset.weft", "coll/v.weftc"}
+    assert all(g["bbox_wgs84"] for g in b["grids"])
+    a1, b1 = weft.build_library(tmp_path, max_distinct=1), weft_rs.build_library(tmp_path, max_distinct=1)
+    a1.pop("skipped"), b1.pop("skipped")
+    assert _drop_updated(a1) == _drop_updated(b1)
+
+
+def test_library_read(tmp_path, grid_file):
+    _library_dir(tmp_path, grid_file)
+    path = weft_rs.write_library(tmp_path, title="Lib")
+    assert path == str(tmp_path / "weft-library.json")
+    text = (tmp_path / "weft-library.json").read_text()
+    assert text.startswith('{\n "weft_library": 1,\n "updated": "') and text.endswith("}\n")
+    la, lb = weft.open_library(tmp_path), weft_rs.open_library(tmp_path)
+    assert lb.location == la.location and lb.title == "Lib"
+    assert lb.datasets == la.datasets and lb.grids == la.grids and lb.crosswalks == la.crosswalks and lb.children == la.children
+    fp = lb.dataset("reference.weft")["grid"]
+    assert lb.crosswalks_for(fp) == la.crosswalks_for(fp) and len(lb.crosswalks_for(fp)) == 1
+    kid_fp = lb.children[0]["grids"][0]
+    assert lb.grid_href(kid_fp) == la.grid_href(kid_fp) == str(tmp_path / "kid" / "r.weft")
+    assert lb.grid_href("sha256:none") is None
+    assert [x.title for x in lb.walk()] == [x.title for x in la.walk()] == ["Lib", "Kid"]
+    with lb.open("reference.weft") as f:
+        assert f.grid.fingerprint == fp
+    with lb.open_collection("coll/v.weftc") as c:
+        assert c["v"].read().data.shape[0] == 4
+    with lb.open_crosswalk(lb.crosswalks[0]) as x:
+        assert x.kind == "overlay"
+    with weft_rs.open(tmp_path / "reference.weft", grids=lb) as f:
+        assert f.grid.fingerprint == fp
+    assert lb.stale() == la.stale() == []
+    with weft.open(tmp_path / "regular.weft", "a") as f:
+        f["cls"].append({"run": [9]})
+    (tmp_path / "embed.weft").unlink()
+    assert [r["href"] for r in lb.stale()] == [r["href"] for r in la.stale()] == ["embed.weft", "regular.weft", "regular.weft"]
+    with pytest.raises(weft_rs.FormatError):
+        (tmp_path / "x.json").write_text('{"title": "no"}')
+        weft_rs.open_library(tmp_path / "x.json")
+
+
+def test_library_http(http_dir, grid_file):
+    d, url, _ = http_dir
+    _library_dir(d, grid_file)
+    weft_rs.write_library(d, title="Lib")
+    lb, la = weft_rs.open_library(url + "/"), weft.open_library(url + "/")
+    assert lb.location == la.location == url + "/weft-library.json"
+    assert [x.title for x in lb.walk()] == ["Lib", "Kid"]
+    assert lb.grid_href(lb.children[0]["grids"][0]) == url + "/kid/r.weft"
+    with lb.open("subset.weft") as f, weft.open(d / "subset.weft", grids=grid_file) as g:
+        _same(g["v"].read().data, f["v"].read().data)
+    assert lb.stale() == la.stale() == []

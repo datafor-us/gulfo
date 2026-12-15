@@ -176,3 +176,13 @@ def http_dir(tmp_path):
     srv, url = mod.serve(str(tmp_path), log=log)
     yield tmp_path, url, log
     srv.shutdown()
+
+
+def test_grid_with_cells_without_geometry(tmp_path):
+    """Cells without geometry have NaN bounds; the grid's bbox leaves them out."""
+    geoms = np.array([None] + [shapely.box(500000 + i * 500, 3296000, 500000 + (i + 1) * 500, 3296500) for i in range(4)],
+                     dtype=object)
+    weft.write_grid(tmp_path / "g.weft", weft.IrregularGrid.from_geometries(np.arange(5), geoms, CRS, min_cells=2)).close()
+    weft.write_library(tmp_path)
+    (rec,) = weft.open_library(tmp_path).grids
+    assert rec["bbox"] == [500000, 3296000, 502000, 3296500] and rec["bbox_wgs84"] is not None

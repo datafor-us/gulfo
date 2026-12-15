@@ -88,12 +88,18 @@ def _bbox(grid) -> list[float]:
         xs = [c + a * j + b * i for i, j in ((0, 0), (0, w), (h, 0), (h, w))]
         ys = [f + d * j + e * i for i, j in ((0, 0), (0, w), (h, 0), (h, w))]
         return [min(xs), min(ys), max(xs), max(ys)]
-    return [float(np.min(grid.column("xmin"))), float(np.min(grid.column("ymin"))),
-            float(np.max(grid.column("xmax"))), float(np.max(grid.column("ymax")))]
+    # cells without geometry have NaN bounds; a grid with no geometry at all has no box
+    lo = [grid.column(k) for k in ("xmin", "ymin")]
+    hi = [grid.column(k) for k in ("xmax", "ymax")]
+    if not len(lo[0]) or np.isnan(lo[0]).all():
+        return None
+    return [float(np.nanmin(lo[0])), float(np.nanmin(lo[1])), float(np.nanmax(hi[0])), float(np.nanmax(hi[1]))]
 
 
 def _bbox_wgs84(crs, bbox):
     from pyproj import CRS, Transformer
+    if bbox is None:
+        return None
     try:
         t = Transformer.from_crs(CRS.from_user_input(crs), CRS.from_epsg(4326), always_xy=True)
         out = t.transform_bounds(*bbox, densify_pts=21)

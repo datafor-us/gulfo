@@ -23,8 +23,9 @@ import polars as pl
 from . import _table, _weft
 from ._weft import CollectionError, FormatError, GridNotFound, __version__
 
-__all__ = ["Array", "Axis", "Collection", "CollectionError", "File", "FormatError", "Grid", "GridNotFound", "Grids",
-           "RegularGrid", "Selection", "__version__", "compact", "create", "open", "open_collection", "open_file", "write_grid"]
+__all__ = ["Array", "Axis", "Collection", "CollectionError", "Crosswalk", "File", "FormatError", "Grid", "GridNotFound", "Grids",
+           "Library", "RegularGrid", "Selection", "__version__", "build_library", "compact", "create", "open", "open_collection",
+           "open_crosswalk", "open_file", "open_library", "write_grid", "write_library"]
 
 
 def _fill(v):
@@ -186,7 +187,7 @@ class Grids:
     - a path of a file that embeds a grid (skipped if its fingerprint differs);
     - a directory: its ``*.weft`` files are scanned for embedded grids (grid-only files
       first), once per ``Grids`` object;
-    - a library ``.json``, whose grid records (and children's) are searched;
+    - a library ``.json`` or ``Library``, whose grid records (and children's) are searched;
     - a mapping from fingerprint to a path, ``File``, ``Collection`` or ``Grid``;
     - a callable taking a fingerprint and returning one of those, or None.
 
@@ -233,7 +234,9 @@ class Grids:
 
 def _native_target(t):
     """What the native module takes for a grid: the open native object of a ``File``,
-    ``Collection`` or ``Grid``, else a path."""
+    ``Collection`` or ``Grid``, else a path (a ``Library``: its location)."""
+    if isinstance(t, Library):
+        return os.fspath(t.location)
     if isinstance(t, (File, Collection, Grid)):
         if not getattr(t._native, "closed", False):
             return t._native
@@ -840,3 +843,220 @@ def open_collection(path_or_members, *, grids=None) -> Collection:
     if isinstance(path_or_members, (str, os.PathLike)):
         return Collection(_weft.open_collection(os.fspath(path_or_members), _resolver(grids)), os.fspath(path_or_members))
     return Collection(_weft.collection_of([os.fspath(p) for p in path_or_members], _resolver(grids)))
+
+
+# --------------------------------------------------------------------------------------
+# crosswalks
+# --------------------------------------------------------------------------------------
+
+METHODS = ("mean", "sum", "min", "max", "count", "mode")
+
+
+def _grid_of(native) -> Grid:
+    return Grid(native, json.loads(native.grid_info()), None)
+
+
+class Crosswalk:
+    """Pairs of overlapping cells of a ``source`` and a ``target`` grid (SPEC §1.7, §3.8):
+    ``overlay`` (irregular → irregular) and ``zones`` (regular → irregular) are opened from
+    crosswalk files with ``open_crosswalk``; ``resample`` (regular → regular) is derived with
+    ``Crosswalk.resample``. Each serves both directions. Crosswalk files are written with the
+    reference implementation (``weft.write_crosswalk``)."""
+
+    def __init__(self, native):
+        self._native = native
+        self.kind = native.kind
+        self.source = _grid_of(native.source)
+        self.target = _grid_of(native.target)
+
+    @classmethod
+    def resample(cls, source, target) -> Crosswalk:
+        """The crosswalk between two regular grids (of open ``File`` or ``Collection``
+        objects, or ``Grid`` objects) in the same CRS: pixel pairs whose rectangles overlap."""
+        s, t = _native_target(source), _native_target(target)
+        if isinstance(s, str) or isinstance(t, str):
+            raise TypeError("resample takes open Files, Collections or Grids")
+        cs, ct = json.loads(s.grid_info())["crs"], json.loads(t.grid_info())["crs"]
+        same = cs == ct
+        if not same:
+            try:
+                from pyproj import CRS
+            except ImportError:
+                raise ValueError(f"grids have different CRS strings ({cs}, {ct}); install pyproj to compare them") from None
+            same = CRS.from_user_input(cs) == CRS.from_user_input(ct)
+        if not same:
+            raise ValueError(f"grids are in different CRSs ({cs}, {ct})")
+        return cls(_weft.resample(s, t, False))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        pass
+
+    def __repr__(self):
+        return f"Crosswalk({self.kind}, {self.source!r} -> {self.target!r})"
+
+    @property
+    def pixels(self) -> np.ndarray | None:
+        """zones: the number of source pixels in each target cell."""
+        return self._native.pixels()
+
+    def table(self) -> pl.DataFrame:
+        """overlay: the pairs as cell ids with their intersection area and the fraction of the
+        source cell (``source_fraction``) and of the target cell (``target_fraction``) it is."""
+        return pl.DataFrame(self._native.table())
+
+    def project(self, values, method="mean", *, fill=None, reverse=False) -> np.ndarray:
+        """Project ``values`` from the source grid to the target grid (SPEC §3.9), or from the
+        target to the source with ``reverse``. ``values`` has the source's level-0 spatial dims
+        last, after any leading dims, or is a ``Selection`` of all cells at level 0. ``fill``
+        marks missing data (default: the Selection's fill value; NaN is always missing).
+
+        Methods: ``mean`` (weighted by overlap area), ``sum`` (each value allocated by the
+        fraction of its cell that overlaps the target), ``min``, ``max``, ``count`` and
+        ``mode`` (the value with the largest overlap area). ``mean`` and ``sum`` return
+        float64 with NaN where nothing valid overlaps; ``count`` returns int64; ``min``,
+        ``max`` and ``mode`` keep the dtype and use ``fill`` (float64 and NaN for integers
+        without a fill value)."""
+        if method not in METHODS:
+            raise ValueError(f"unknown method {method!r}; use one of {METHODS}")
+        if isinstance(values, Selection):
+            if values.level != 0 or (values.window is not None and tuple(values.window[0::2]) != (0, 0)):
+                raise ValueError("project a selection of all level-0 cells")
+            fill = values.fill_value if fill is None else fill
+            values = values.data
+        values = np.ascontiguousarray(values)
+        return self._native.project(values, str(values.dtype), method, fill, reverse)
+
+
+def open_crosswalk(path, *, grids=None) -> Crosswalk:
+    """Open a crosswalk file. ``grids`` (as in ``open``) finds the target grid, and the
+    source grid when the file references it."""
+    return Crosswalk(_weft.open_crosswalk(os.fspath(path), _resolver(grids)))
+
+
+# --------------------------------------------------------------------------------------
+# libraries
+# --------------------------------------------------------------------------------------
+
+
+def _bbox_wgs84(crs, bbox):
+    """The WGS84 box of ``bbox`` in ``crs`` with pyproj, or None."""
+    try:
+        from pyproj import CRS, Transformer
+        t = Transformer.from_crs(CRS.from_user_input(crs), CRS.from_epsg(4326), always_xy=True)
+        out = t.transform_bounds(*bbox, densify_pts=21)
+    except Exception:  # noqa: BLE001 (no pyproj, or an unknown or local CRS: no WGS84 box)
+        return None
+    if not all(math.isfinite(v) for v in out):
+        return None
+    return [round(v, 7) for v in out]
+
+
+def build_library(root, *, title=None, description=None, attrs=None, max_distinct=64) -> dict:
+    """The library record for ``root`` (see ``write_library``), without writing it."""
+    return json.loads(_weft.build_library(os.fspath(root), title, description, None if attrs is None else json.dumps(attrs),
+                                          max_distinct, _bbox_wgs84))
+
+
+def write_library(root, *, title=None, description=None, attrs=None, max_distinct=64) -> str:
+    """Scan ``root`` and write ``root/weft-library.json`` (SPEC §8.3). Returns its path.
+
+    Every ``.weft`` and ``.weftc`` file below ``root`` is listed as a dataset, grid file or
+    crosswalk file, with hrefs relative to ``root``. Members of a listed collection index
+    appear under it, not separately. A subdirectory that already has a library is linked as
+    a child instead of being scanned. Files that aren't readable weft files are listed under
+    ``skipped``. Grid records get a WGS84 box when pyproj is installed."""
+    return os.fspath(_weft.write_library(os.fspath(root), title, description, None if attrs is None else json.dumps(attrs),
+                                         max_distinct, _bbox_wgs84))
+
+
+class Library:
+    """A library read from a ``weft-library.json`` file or URL. ``datasets``, ``grids``,
+    ``crosswalks`` and ``children`` are its records, as in the file; ``href`` makes a
+    record's href absolute. A ``Library`` is also a grid source (``grids=library``)."""
+
+    def __init__(self, native):
+        self._native = native
+        self.location = os.fspath(native.location)
+        self.data = json.loads(native.data())
+        self.title = self.data.get("title")
+        self.description = self.data.get("description")
+        self.datasets = self.data.get("datasets", [])
+        self.grids = self.data.get("grids", [])
+        self.crosswalks = self.data.get("crosswalks", [])
+        self.children = self.data.get("children", [])
+        self._kids: dict[str, Library] = {}
+        self._resolver = None
+
+    def __repr__(self):
+        return (f"Library({self.location!r}: {len(self.datasets)} datasets, {len(self.grids)} grids, "
+                f"{len(self.crosswalks)} crosswalks, {len(self.children)} children)")
+
+    @staticmethod
+    def _h(rec_or_href) -> str:
+        return rec_or_href["href"] if isinstance(rec_or_href, dict) else rec_or_href
+
+    def href(self, rec_or_href) -> str:
+        return os.fspath(self._native.href(self._h(rec_or_href)))
+
+    def child(self, rec_or_href) -> Library:
+        h = self._h(rec_or_href)
+        if h not in self._kids:
+            self._kids[h] = Library(self._native.child(h))
+        return self._kids[h]
+
+    def walk(self):
+        """This library and every descendant, depth first (fetching children as needed)."""
+        yield self
+        for c in self.children:
+            yield from self.child(c).walk()
+
+    def dataset(self, href) -> dict:
+        for d in self.datasets:
+            if d["href"] == href:
+                return d
+        raise KeyError(href)
+
+    def grid_href(self, fingerprint) -> str | None:
+        """Absolute href of a file holding the grid with ``fingerprint``: this library's grid
+        records first, then the children that list it."""
+        h = self._native.grid_href(str(fingerprint))
+        return None if h is None else os.fspath(h)
+
+    def crosswalks_for(self, fingerprint) -> list[dict]:
+        """Crosswalk records with ``fingerprint`` as source or target; each serves both directions."""
+        return [x for x in self.crosswalks if fingerprint in (x["source"], x["target"])]
+
+    def _grids(self) -> Grids:
+        if self._resolver is None:
+            self._resolver = Grids(self)
+        return self._resolver
+
+    def open(self, rec_or_href, mode="r", **kw) -> File:
+        """Open a dataset, grid or crosswalk file of this library, finding grids through it."""
+        kw.setdefault("grids", self._grids())
+        return open(self.href(rec_or_href), mode, **kw)
+
+    def open_collection(self, rec_or_href, **kw) -> Collection:
+        kw.setdefault("grids", self._grids())
+        return open_collection(self.href(rec_or_href), **kw)
+
+    def open_crosswalk(self, rec_or_href, **kw) -> Crosswalk:
+        kw.setdefault("grids", self._grids())
+        return open_crosswalk(self.href(rec_or_href), **kw)
+
+    def stale(self) -> list[dict]:
+        """Records (datasets, grids, crosswalks) whose file is gone or has another committed
+        footer than recorded: appended to or compacted since the library was written."""
+        return json.loads(self._native.stale())
+
+
+def open_library(location) -> Library:
+    """Read a library: a ``weft-library.json`` path or URL, or a directory or URL prefix
+    (ending in ``/``) that holds one."""
+    return Library(_weft.open_library(os.fspath(location)))
