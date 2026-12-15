@@ -2,6 +2,7 @@
 the same with both, and the Python API must behave the same."""
 
 import datetime as dt
+import shutil
 
 import numpy as np
 import polars as pl
@@ -301,6 +302,66 @@ def test_collection(tmp_path, grid_file):
         _same(x.data, y.data)
         assert x.catalog.equals(y.catalog)
         _same(ca["v"].read(entries=[3, 0], level=1).data, cb["v"].read(entries=[3, 0], level=1).data)
+
+
+def test_grids(tmp_path, grid_file):
+    """``Grids`` takes the reference implementation's sources, reads each grid once, and is
+    shared by opens, collections and compaction."""
+    d = tmp_path / "grids"
+    d.mkdir()
+    shutil.copy(grid_file, d / "g.weft")
+    for how in ("reference", "subset"):
+        _build_irregular(weft_rs, tmp_path / f"{how}.weft", grid_file, how)
+    fp = weft.open(grid_file).grid.fingerprint
+    with weft.open(tmp_path / "reference.weft", grids=grid_file) as f:
+        want = f["v"].read().data
+    with pytest.raises(weft_rs.GridNotFound):
+        weft_rs.open(tmp_path / "reference.weft")
+    with weft_rs.open(grid_file) as gf:
+        calls = []
+        for src in [grid_file, str(d), {fp: grid_file}, {fp: gf.grid}, gf, gf.grid, lambda k: calls.append(k) or grid_file,
+                    weft_rs.Grids(tmp_path, d), [tmp_path / "subset.weft", d]]:
+            with weft_rs.open(tmp_path / "reference.weft", grids=src) as f:
+                assert f.grid.fingerprint == fp
+                _same(f["v"].read().data, want)
+        assert calls == [fp]
+
+    calls = []
+    grids = weft_rs.Grids(lambda k: calls.append(k) or grid_file)
+    for name in ["reference", "subset", "reference"]:
+        with weft_rs.open(tmp_path / f"{name}.weft", grids=grids) as f:
+            f["v"].read()
+    with weft_rs.open_collection([tmp_path / "reference.weft"], grids=grids) as c:
+        _same(c["v"].read().data, want)
+    weft_rs.compact(tmp_path / "reference.weft", tmp_path / "c.weft", grids=grids)
+    assert calls == [fp] and grids.cached == [fp]
+    g = grids.resolve(fp)
+    assert g.fingerprint == fp and np.array_equal(g.ids(), weft.open(grid_file).grid.ids())
+    weft_rs.create(tmp_path / "new.weft", grid_file=g).close()  # a resolved grid can be referenced
+    with weft_rs.open(tmp_path / "new.weft", grids=grids) as f:
+        assert f.grid.fingerprint == fp
+
+    added = weft_rs.Grids()
+    with weft_rs.open(tmp_path / "subset.weft", grids=grids) as f:
+        added.add(f)  # a file on a subset adds its full grid
+    with weft_rs.open(tmp_path / "reference.weft", grids=added) as f:
+        _same(f["v"].read().data, want)
+
+    # another grid: skipped when given by path, an error when named for the fingerprint
+    weft_rs.write_grid(tmp_path / "other.weft", _regular_grid(weft_rs)).close()
+    with pytest.raises(weft_rs.GridNotFound):
+        weft_rs.open(tmp_path / "reference.weft", grids=tmp_path / "other.weft")
+    for src in [{fp: tmp_path / "other.weft"}, lambda k: tmp_path / "other.weft", {fp: weft_rs.open(tmp_path / "other.weft").grid}]:
+        with pytest.raises(weft_rs.FormatError):
+            weft_rs.open(tmp_path / "reference.weft", grids=src)
+
+    def fails(k):
+        raise KeyError(k)
+
+    with pytest.raises(KeyError):  # a lookup's own exception comes through
+        weft_rs.open(tmp_path / "reference.weft", grids=fails)
+    with pytest.raises(TypeError):
+        weft_rs.Grids(42)
 
 
 def test_create_on_referenced_grid(tmp_path, grid_file):

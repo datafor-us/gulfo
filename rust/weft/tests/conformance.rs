@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -11,7 +12,7 @@ use weft::container::{FileSource, Ref, read_manifest, read_record, zstd_decompre
 use weft::data::{DType, Data, NdArray};
 use weft::grid::compute_fingerprint;
 use weft::table::{self, Column, Table, Values};
-use weft::{Collection, Error, File, Grid, GridSource, Grids};
+use weft::{Collection, Error, File, Grid, GridSource, GridTarget, Grids};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance")
@@ -234,12 +235,12 @@ fn json_diff(a: &Value, b: &Value, at: &str) -> Option<String> {
 }
 
 fn grids_of(case: &Value) -> Vec<GridSource> {
-    let map: HashMap<String, PathBuf> = case
+    let map: HashMap<String, GridTarget> = case
         .get("grids")
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .map(|(fp, rel)| (fp.clone(), root().join(rel.as_str().unwrap())))
+        .map(|(fp, rel)| (fp.clone(), GridTarget::Path(root().join(rel.as_str().unwrap()))))
         .collect();
     if map.is_empty() { vec![] } else { vec![GridSource::Map(map)] }
 }
@@ -342,7 +343,7 @@ fn check_file(case: &Value, fails: &mut Vec<String>) {
 fn check_collection(case: &Value, fails: &mut Vec<String>) {
     let name = case["name"].as_str().unwrap();
     let want: Value = serde_json::from_str(&std::fs::read_to_string(root().join(case["expect"].as_str().unwrap())).unwrap()).unwrap();
-    let c = match Collection::open(root().join(case["path"].as_str().unwrap()), grids_of(case)) {
+    let c = match Collection::open(root().join(case["path"].as_str().unwrap()), Arc::new(Grids::new(grids_of(case)))) {
         Ok(c) => c,
         Err(e) => return fails.push(format!("{name}: open: {e}")),
     };
@@ -384,7 +385,7 @@ fn check_collection(case: &Value, fails: &mut Vec<String>) {
 
 fn check_collection_stale(case: &Value, fails: &mut Vec<String>) {
     let name = case["name"].as_str().unwrap();
-    let c = match Collection::open(root().join(case["path"].as_str().unwrap()), grids_of(case)) {
+    let c = match Collection::open(root().join(case["path"].as_str().unwrap()), Arc::new(Grids::new(grids_of(case)))) {
         Ok(c) => c,
         Err(e) => return fails.push(format!("{name}: open: {e}")),
     };

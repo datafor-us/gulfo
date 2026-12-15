@@ -14,13 +14,12 @@
 //! - Definitions that are JSON in the file (attributes, array metadata, grid information)
 //!   cross as JSON text.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyKeyError, PyLookupError, PyOSError, PyValueError};
+use pyo3::exceptions::{PyException, PyKeyError, PyLookupError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::{Value, json};
@@ -28,7 +27,7 @@ use weft::codecs::{Selection, pipelines_from_json};
 use weft::data::{DType, Data, NdArray, Scalar};
 use weft::overview::Method;
 use weft::table::{ColType, Column, Table, Values};
-use weft::{ArraySpec, Collection, Decimals, File, Grid, GridSource, Grids, Merge, NewGrid, RegularGrid};
+use weft::{ArraySpec, Collection, Decimals, File, Grid, GridSource, GridTarget, Grids, Merge, NewGrid, RegularGrid};
 
 create_exception!(_weft, FormatError, PyException, "The file breaks the weft format.");
 create_exception!(_weft, GridNotFound, PyLookupError, "No grid source has the grid a file references.");
@@ -43,6 +42,11 @@ fn err(e: weft::Error) -> PyErr {
         weft::Error::Value(m) => PyValueError::new_err(m),
         weft::Error::Io(e) => PyOSError::new_err(e.to_string()),
         weft::Error::Json(e) => PyValueError::new_err(e.to_string()),
+        // raised by a Python grid lookup: re-raise it as it was
+        weft::Error::External(e) => match e.downcast::<PyErr>() {
+            Ok(e) => *e,
+            Err(e) => PyRuntimeError::new_err(e.to_string()),
+        },
     }
 }
 
@@ -229,21 +233,112 @@ fn table_from_py(columns: &Bound<'_, PyList>, rows: usize) -> PyResult<Table> {
 
 // --- grids ----------------------------------------------------------------------------------
 
-/// Grid sources: paths (a grid file, a directory of them or a library) or mappings from
-/// fingerprint to path.
-fn grids(sources: Option<&Bound<'_, PyList>>) -> PyResult<Vec<GridSource>> {
-    let Some(sources) = sources else { return Ok(Vec::new()) };
-    sources
-        .iter()
-        .map(|s| {
-            if let Ok(m) = s.cast::<PyDict>() {
-                let map: HashMap<String, PathBuf> = m.extract()?;
-                Ok(GridSource::Map(map))
-            } else {
-                Ok(GridSource::path(s.extract::<PathBuf>()?))
-            }
-        })
-        .collect()
+/// The grid of an open file or collection, or a grid already resolved; None for anything
+/// else.
+fn grid_of(o: &Bound<'_, PyAny>) -> PyResult<Option<Arc<Grid>>> {
+    if let Ok(f) = o.cast::<PyFile>() {
+        return Ok(Some(f.borrow().lock()?.as_ref().unwrap().grid.clone()));
+    }
+    if let Ok(c) = o.cast::<PyCollection>() {
+        return Ok(Some(c.borrow().inner.grid.clone()));
+    }
+    if let Ok(g) = o.cast::<PyGrid>() {
+        return Ok(Some(g.borrow().inner.clone()));
+    }
+    Ok(None)
+}
+
+/// Where a mapping or lookup says a grid is: an open grid, or the path of a file embedding it.
+fn grid_target(o: &Bound<'_, PyAny>) -> PyResult<GridTarget> {
+    Ok(match grid_of(o)? {
+        Some(g) => GridTarget::Grid(g),
+        None => GridTarget::Path(o.extract()?),
+    })
+}
+
+/// A grid source: an open grid, a mapping from fingerprint to target, a callable taking a
+/// fingerprint and returning a target or None, or a path (a grid file, a directory of them
+/// or a library).
+fn grid_source(o: &Bound<'_, PyAny>) -> PyResult<GridSource> {
+    if let Some(g) = grid_of(o)? {
+        return Ok(GridSource::Grid(g));
+    }
+    if let Ok(m) = o.cast::<PyDict>() {
+        let map = m.iter().map(|(k, v)| Ok((k.extract::<String>()?, grid_target(&v)?))).collect::<PyResult<_>>()?;
+        return Ok(GridSource::Map(map));
+    }
+    if o.is_callable() {
+        let f: Py<PyAny> = o.clone().unbind();
+        let ext = |e: PyErr| weft::Error::External(Box::new(e));
+        return Ok(GridSource::Lookup(Arc::new(move |fp: &str| {
+            Python::attach(|py| {
+                let t = f.bind(py).call1((fp,)).map_err(ext)?;
+                if t.is_none() { Ok(None) } else { grid_target(&t).map(Some).map_err(ext) }
+            })
+        })));
+    }
+    Ok(GridSource::path(o.extract::<PathBuf>()?))
+}
+
+/// The resolver for an optional `Grids` argument: the one given (shared, with what it has
+/// found so far) or an empty one.
+fn resolver(grids: Option<PyRef<'_, PyGrids>>) -> Arc<Grids> {
+    grids.map(|g| g.inner.clone()).unwrap_or_default()
+}
+
+/// Grid sources, tried in turn, that remember the grids they find: share one between opens
+/// to scan directories, read libraries and read each grid only once.
+#[pyclass(module = "weft_rs._weft", name = "Grids", frozen)]
+struct PyGrids {
+    inner: Arc<Grids>,
+}
+
+#[pymethods]
+impl PyGrids {
+    #[new]
+    fn new(sources: &Bound<'_, PyList>) -> PyResult<PyGrids> {
+        let sources = sources.iter().map(|s| grid_source(&s)).collect::<PyResult<_>>()?;
+        Ok(PyGrids { inner: Arc::new(Grids::new(sources)) })
+    }
+
+    /// The grid with `fingerprint`.
+    fn resolve(&self, py: Python<'_>, fingerprint: &str) -> PyResult<PyGrid> {
+        let g = self.inner.clone();
+        Ok(PyGrid { inner: py.detach(|| g.resolve(fingerprint)).py()? })
+    }
+
+    /// Remember the grid of an open file or collection (the full grid, for a cell subset).
+    fn add(&self, grid: &Bound<'_, PyAny>) -> PyResult<()> {
+        let g = grid_of(grid)?.ok_or_else(|| value_error("add takes an open File, Collection or Grid"))?;
+        self.inner.add(&g);
+        Ok(())
+    }
+
+    /// Fingerprints of the grids found or added so far.
+    fn cached(&self) -> Vec<String> {
+        self.inner.cached()
+    }
+}
+
+/// A grid resolved by fingerprint, not tied to an open file.
+#[pyclass(module = "weft_rs._weft", name = "Grid", frozen)]
+struct PyGrid {
+    inner: Arc<Grid>,
+}
+
+#[pymethods]
+impl PyGrid {
+    fn grid_info(&self) -> String {
+        grid_info(&self.inner).to_string()
+    }
+
+    fn grid_mask<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        grid_mask(py, &self.inner, level)
+    }
+
+    fn grid_cells<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Bound<'py, PyList>> {
+        grid_cells_py(py, &self.inner, level)
+    }
 }
 
 fn grid_info(g: &Grid) -> Value {
@@ -587,11 +682,11 @@ fn open(
     py: Python<'_>,
     path: PathBuf,
     mode: &str,
-    grids: Option<&Bound<'_, PyList>>,
+    grids: Option<PyRef<'_, PyGrids>>,
     compact_threshold: Option<f64>,
     merge_full: bool,
 ) -> PyResult<PyFile> {
-    let g = Grids::new(self::grids(grids)?);
+    let g = resolver(grids);
     let mut f = py.detach(|| match mode {
         "r" => File::open(&path, &g).py(),
         "a" => File::open_append(&path, &g).py(),
@@ -649,14 +744,8 @@ fn create_on_grid(
     let cells = cells.map(|c| c.as_array().to_vec());
     let attrs = parse_json(attrs, "attrs")?;
     // the grid of an open file or collection (already resolved, even if the file references
-    // it), or that of the file at a path
-    let open = if let Ok(f) = source.cast::<PyFile>() {
-        Some(f.borrow().lock()?.as_ref().unwrap().grid.clone())
-    } else if let Ok(c) = source.cast::<PyCollection>() {
-        Some(c.borrow().inner.grid.clone())
-    } else {
-        None
-    };
+    // it) or a resolved grid, or that of the file at a path
+    let open = grid_of(source)?;
     let grid_path: Option<PathBuf> = if open.is_none() { Some(source.extract()?) } else { None };
     let f = py.detach(|| {
         let grid = match open {
@@ -683,7 +772,7 @@ fn compact(
     dst: Option<PathBuf>,
     slack: f64,
     merge: &str,
-    grids: Option<&Bound<'_, PyList>>,
+    grids: Option<PyRef<'_, PyGrids>>,
     workers: Option<usize>,
 ) -> PyResult<(u64, u64, u64)> {
     let merge = match merge {
@@ -692,7 +781,7 @@ fn compact(
         "none" => Merge::None,
         m => return Err(value_error(format!("merge must be True, False or 'full', not {m:?}"))),
     };
-    let g = Grids::new(self::grids(grids)?);
+    let g = resolver(grids);
     let workers = workers.unwrap_or_else(weft::default_workers);
     let st = py.detach(|| weft::compact_with(&src, dst.as_deref(), slack, merge, &g, workers)).py()?;
     Ok((st.size_before, st.size_after, st.rewritten))
@@ -776,16 +865,16 @@ impl PyCollection {
 /// Open a collection index (`.weftc`).
 #[pyfunction]
 #[pyo3(signature = (path, grids=None))]
-fn open_collection(py: Python<'_>, path: PathBuf, grids: Option<&Bound<'_, PyList>>) -> PyResult<PyCollection> {
-    let g = self::grids(grids)?;
+fn open_collection(py: Python<'_>, path: PathBuf, grids: Option<PyRef<'_, PyGrids>>) -> PyResult<PyCollection> {
+    let g = resolver(grids);
     Ok(PyCollection { inner: py.detach(|| Collection::open(&path, g)).py()? })
 }
 
 /// A collection over member files, without an index.
 #[pyfunction]
 #[pyo3(signature = (paths, grids=None))]
-fn collection_of(py: Python<'_>, paths: Vec<PathBuf>, grids: Option<&Bound<'_, PyList>>) -> PyResult<PyCollection> {
-    let g = self::grids(grids)?;
+fn collection_of(py: Python<'_>, paths: Vec<PathBuf>, grids: Option<PyRef<'_, PyGrids>>) -> PyResult<PyCollection> {
+    let g = resolver(grids);
     Ok(PyCollection { inner: py.detach(|| Collection::from_members(&paths, g)).py()? })
 }
 
@@ -798,6 +887,8 @@ fn _weft(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CollectionError", py.get_type::<CollectionError>())?;
     m.add_class::<PyFile>()?;
     m.add_class::<PyCollection>()?;
+    m.add_class::<PyGrids>()?;
+    m.add_class::<PyGrid>()?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
     m.add_function(wrap_pyfunction!(create_regular, m)?)?;
     m.add_function(wrap_pyfunction!(create_on_grid, m)?)?;

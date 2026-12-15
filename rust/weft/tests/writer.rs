@@ -273,3 +273,38 @@ fn irregular() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn grids_are_resolved_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use weft::{Error, GridSource, GridTarget};
+
+    let dir = scratch("grids");
+    for how in ["reference", "subset"] {
+        write_irregular(&dir.join(format!("{how}.weft")), how);
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let n = calls.clone();
+    let grids = Grids::new(vec![GridSource::Lookup(Arc::new(move |_| {
+        n.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(GridTarget::Path(topo())))
+    }))]);
+    for name in ["reference", "subset", "reference"] {
+        File::open(dir.join(format!("{name}.weft")), &grids).unwrap();
+    }
+    let fp = File::open(topo(), &Grids::none()).unwrap().grid.fingerprint().unwrap().to_string();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(grids.cached(), vec![fp.clone()]);
+
+    // a target with another fingerprint is an error; a lookup's own error comes through
+    let other = dir.join("reference.weft");
+    let regular = topo().with_file_name("regular.weft");
+    let wrong = Grids::new(vec![GridSource::Map([(fp.clone(), GridTarget::Path(regular.clone()))].into())]);
+    assert!(matches!(File::open(&other, &wrong), Err(Error::Format(_))));
+    let wrong = Grids::new(vec![GridSource::Path(regular)]);
+    assert!(matches!(File::open(&other, &wrong), Err(Error::GridNotFound(_))));
+    let failing = Grids::new(vec![GridSource::Lookup(Arc::new(|_| Err(Error::External("offline".into()))))]);
+    assert!(matches!(File::open(&other, &failing), Err(Error::External(e)) if e.to_string() == "offline"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

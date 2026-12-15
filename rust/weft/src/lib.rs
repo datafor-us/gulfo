@@ -21,7 +21,7 @@ pub use array::{Array, ArraySpec, Decimals};
 pub use collection::Collection;
 pub use compact::{CompactStats, Merge, compact, compact_with};
 pub use error::{Error, Result};
-pub use file::{File, GridSource, Grids, NewGrid, Space};
+pub use file::{File, GridLookup, GridSource, GridTarget, Grids, NewGrid, Space};
 pub use grid::{Grid, RegularGrid};
 pub use library::Library;
 pub use pool::default_workers;

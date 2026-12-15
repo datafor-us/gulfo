@@ -11,7 +11,7 @@ use crate::array::Axis;
 use crate::container::{FileSource, read_manifest, read_record};
 use crate::data::{DType, Data, NdArray, Scalar};
 use crate::error::{Error, Result, format_err, value_err};
-use crate::file::{File, GridSource, Grids, open_grid};
+use crate::file::{File, Grids, open_grid};
 use crate::grid::Grid;
 use crate::table::{self, ColType, Column, Table, Values};
 
@@ -50,7 +50,7 @@ pub struct Collection {
     pub arrays: Vec<CollectionArray>,
     members: Vec<Member>,
     from_index: bool,
-    sources: Vec<GridSource>,
+    grids: Arc<Grids>,
 }
 
 /// Whether `short`'s values equal the first values of `long`.
@@ -68,13 +68,14 @@ fn signature(a: &crate::array::Array, cat: &Table) -> Value {
 }
 
 impl Collection {
-    /// Open a collection index file, or a plain weft file as a collection of one.
-    pub fn open(path: impl AsRef<Path>, sources: Vec<GridSource>) -> Result<Collection> {
+    /// Open a collection index file, or a plain weft file as a collection of one. The grid
+    /// and member files' grids are resolved through `grids`, which keeps the collection's grid.
+    pub fn open(path: impl AsRef<Path>, grids: Arc<Grids>) -> Result<Collection> {
         let path = path.as_ref();
         let src = FileSource::open(path)?;
         let (man, _) = read_manifest(&src)?;
         let Some(ci) = man.get(INDEX_KEY) else {
-            return Collection::from_members(&[path.to_path_buf()], sources);
+            return Collection::from_members(&[path.to_path_buf()], grids);
         };
         let base = std::path::absolute(path)?.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut members = Vec::new();
@@ -140,7 +141,7 @@ impl Collection {
         }
         let fp =
             man["grid"].get("fingerprint").and_then(Value::as_str).ok_or_else(|| format_err("collection index has no grid fingerprint"))?;
-        let grid = match Grids::new(sources.clone()).resolve(fp) {
+        let grid = match grids.resolve(fp) {
             Ok(g) => g,
             Err(Error::GridNotFound(msg)) => {
                 // a member that embeds the grid serves as the grid file
@@ -151,15 +152,15 @@ impl Collection {
             }
             Err(e) => return Err(e),
         };
-        Ok(Collection { grid, arrays, members, from_index: true, sources })
+        grids.add(&grid);
+        Ok(Collection { grid, arrays, members, from_index: true, grids })
     }
 
     /// Open a collection from member files, checking the SPEC §8 rules.
-    pub fn from_members(paths: &[PathBuf], sources: Vec<GridSource>) -> Result<Collection> {
+    pub fn from_members(paths: &[PathBuf], grids: Arc<Grids>) -> Result<Collection> {
         if paths.is_empty() {
             return Err(value_err("a collection needs at least one member"));
         }
-        let grids = Grids::new(sources.clone());
         let mut grid: Option<Arc<Grid>> = None;
         let mut arrays: Vec<CollectionArray> = Vec::new();
         let mut parts: BTreeMap<String, Vec<(usize, Table)>> = BTreeMap::new();
@@ -237,7 +238,9 @@ impl Collection {
         }
         let members =
             paths.iter().map(|p| Member { path: p.clone(), footer: None, entries: BTreeMap::new(), file: Mutex::new(None) }).collect();
-        Ok(Collection { grid: grid.unwrap(), arrays, members, from_index: false, sources })
+        let grid = grid.unwrap();
+        grids.add(&grid);
+        Ok(Collection { grid, arrays, members, from_index: false, grids })
     }
 
     pub fn array(&self, name: &str) -> Option<&CollectionArray> {
@@ -255,9 +258,7 @@ impl Collection {
         if let Some(f) = slot.as_ref() {
             return Ok(f.clone());
         }
-        let mut sources = vec![GridSource::Grid(self.grid.clone())];
-        sources.extend(self.sources.iter().cloned());
-        let f = File::open(&m.path, &Grids::new(sources))?;
+        let f = File::open(&m.path, &self.grids)?;
         if matches!(*f.grid, Grid::Subset(_)) {
             return Err(coll_err(format!("{}: a file on a cell subset cannot be a collection member", m.path.display())));
         }

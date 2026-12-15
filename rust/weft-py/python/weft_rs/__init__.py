@@ -6,7 +6,8 @@ polars DataFrames. Decoding, encoding, overviews and compaction run in Rust with
 
 Irregular grids are built with the reference implementation (``weft.write_grid``); here a
 file can embed or reference the grid of an existing file (``create(path, grid=<file>)`` or
-``create(path, grid_file=<file>)``).
+``create(path, grid_file=<file>)``). Files that reference their grid find it through
+``grids=``, best given as one ``Grids`` shared between opens.
 """
 
 from __future__ import annotations
@@ -22,8 +23,8 @@ import polars as pl
 from . import _table, _weft
 from ._weft import CollectionError, FormatError, GridNotFound, __version__
 
-__all__ = ["Array", "Axis", "Collection", "CollectionError", "File", "FormatError", "Grid", "GridNotFound", "RegularGrid",
-           "Selection", "__version__", "compact", "create", "open", "open_collection", "open_file", "write_grid"]
+__all__ = ["Array", "Axis", "Collection", "CollectionError", "File", "FormatError", "Grid", "GridNotFound", "Grids",
+           "RegularGrid", "Selection", "__version__", "compact", "create", "open", "open_collection", "open_file", "write_grid"]
 
 
 def _fill(v):
@@ -34,24 +35,6 @@ def _fill(v):
 
 def _is_nan(v):
     return isinstance(v, float) and math.isnan(v)
-
-
-def _grid_sources(grids) -> list | None:
-    """Grid sources for the native module: paths (a grid file, a directory of them or a
-    library ``.json``) and mappings from fingerprint to path."""
-    if grids is None:
-        return None
-    if isinstance(grids, (str, os.PathLike, dict)):
-        grids = [grids]
-    out = []
-    for g in grids:
-        if isinstance(g, dict):
-            out.append({k: os.fspath(v) for k, v in g.items()})
-        elif isinstance(g, (File, Grid)):
-            out.append(os.fspath(g.path))
-        else:
-            out.append(os.fspath(g))
-    return out
 
 
 # --------------------------------------------------------------------------------------
@@ -179,6 +162,85 @@ class Grid:
         xmin, ymin, xmax, ymax = bbox
         b = [self.column(c, level) for c in ("xmin", "ymin", "xmax", "ymax")]
         return np.flatnonzero((b[0] <= xmax) & (b[2] >= xmin) & (b[1] <= ymax) & (b[3] >= ymin))
+
+
+class Grids:
+    """Where to find the grids that files reference by fingerprint (SPEC §1.5, §3.7). Each
+    source is tried in order:
+
+    - an open ``File`` or ``Collection``, or a ``Grid`` (its grid; a cell subset's full grid);
+    - a path of a file that embeds a grid (skipped if its fingerprint differs);
+    - a directory: its ``*.weft`` files are scanned for embedded grids (grid-only files
+      first), once per ``Grids`` object;
+    - a library ``.json``, whose grid records (and children's) are searched;
+    - a mapping from fingerprint to a path, ``File``, ``Collection`` or ``Grid``;
+    - a callable taking a fingerprint and returning one of those, or None.
+
+    A grid found through a directory, library, mapping or callable that has another
+    fingerprint is an error. A ``Grids`` keeps every grid it finds, so passing the same one
+    to many ``open``, ``open_collection`` and ``compact`` calls reads each grid once (and
+    keeps it in memory while the ``Grids`` lives). Those functions take a ``Grids`` or
+    anything its constructor takes (one source or a list of them)."""
+
+    def __init__(self, *sources):
+        self.sources = list(sources)
+        self._native = _weft.Grids([_native_source(s) for s in self.sources])
+
+    @classmethod
+    def of(cls, grids) -> Grids:
+        if isinstance(grids, Grids):
+            return grids
+        if grids is None:
+            return cls()
+        return cls(*grids) if isinstance(grids, (list, tuple)) else cls(grids)
+
+    def resolve(self, fingerprint) -> Grid:
+        """The grid with ``fingerprint``; raises ``GridNotFound``. It can be given to
+        ``create(..., grid=)`` or ``grid_file=``."""
+        n = self._native.resolve(str(fingerprint))
+        return Grid(n, json.loads(n.grid_info()), None)
+
+    def add(self, grid):
+        """Remember the grid of an open ``File`` or ``Collection``, or a ``Grid``, for files
+        that reference its fingerprint."""
+        n = _native_target(grid)
+        if isinstance(n, str):
+            raise TypeError("add takes an open File, Collection or Grid")
+        self._native.add(n)
+
+    @property
+    def cached(self) -> list[str]:
+        """Fingerprints of the grids found or added so far."""
+        return self._native.cached()
+
+    def __repr__(self):
+        return f"Grids({', '.join(map(repr, self.sources))})"
+
+
+def _native_target(t):
+    """What the native module takes for a grid: the open native object of a ``File``,
+    ``Collection`` or ``Grid``, else a path."""
+    if isinstance(t, (File, Collection, Grid)):
+        if not getattr(t._native, "closed", False):
+            return t._native
+        if t.path is None:
+            raise ValueError("the file is closed")
+        return os.fspath(t.path)
+    if isinstance(t, (str, os.PathLike)):
+        return os.fspath(t)
+    raise TypeError(f"not a grid source: {t!r}")
+
+
+def _native_source(s):
+    if isinstance(s, dict):
+        return {str(k): _native_target(v) for k, v in s.items()}
+    if callable(s) and not isinstance(s, (File, Collection, Grid)):
+        return lambda fp: None if (t := s(fp)) is None else _native_target(t)
+    return _native_target(s)
+
+
+def _resolver(grids):
+    return None if grids is None else Grids.of(grids)._native
 
 
 def _spatial_selection(g: Grid, level, cells, bbox, window):
@@ -616,26 +678,22 @@ def _workers(f: File, workers) -> File:
 
 def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False, workers=None) -> File:
     """Open a file for reading ("r") or appending ("a"). A file that references its grid by
-    fingerprint needs ``grids``: a grid file, a directory of them, a library ``.json``, a
-    mapping from fingerprint to path, or a list of those. An append session compacts in
+    fingerprint needs ``grids``: a ``Grids``, or what its constructor takes (a grid file, a
+    directory of them, a library ``.json``, a mapping, a callable, or a list of those). An append session compacts in
     place on close (merging full chunks only) with ``compact_threshold`` (when the file
     exceeds that multiple of its live bytes) or ``merge_full`` (when a chunk it wrote slices
     into is now full). ``workers`` is the number of threads that decode and encode chunks
     (default: the number of cores, at most 8); files are the same whatever the number."""
-    return _workers(File(_weft.open(os.fspath(path), mode, _grid_sources(grids), compact_threshold, merge_full)), workers)
+    return _workers(File(_weft.open(os.fspath(path), mode, _resolver(grids), compact_threshold, merge_full)), workers)
 
 
 open_file = open
 
 
 def _grid_source(g):
-    """The open native file or collection of a ``File`` or ``Grid``, whose grid is resolved
-    already (also when the file references it), else a path."""
-    if isinstance(g, (File, Grid)):
-        return g._native if not getattr(g._native, "closed", False) else os.fspath(g.path)
-    if isinstance(g, (str, os.PathLike)):
-        return os.fspath(g)
-    return None
+    """The open native object of a ``File``, ``Collection`` or ``Grid``, whose grid is
+    resolved already (also when the file references it), else a path; None for anything else."""
+    return _native_target(g) if isinstance(g, (File, Collection, Grid, str, os.PathLike)) else None
 
 
 def create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False, workers=None) -> File:
@@ -659,7 +717,7 @@ def _create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=F
     if grid_file is not None:
         gp = _grid_source(grid_file)
         if gp is None:
-            raise TypeError("grid_file must be a path, File or Grid")
+            raise TypeError("grid_file must be a path, File, Collection or Grid")
         ids = None if cells is None else np.ascontiguousarray(np.atleast_1d(np.asarray(cells)), np.int64)
         return File(_weft.create_on_grid(path, gp, True, ids, a, stream))
     gp = _grid_source(grid)
@@ -686,7 +744,7 @@ def compact(src, dst=None, *, slack=0.01, merge=True, grids=None, workers=None) 
     if m is None:
         raise ValueError(f"merge must be True, False or 'full', not {merge!r}")
     before, after, rewritten = _weft.compact(os.fspath(src), None if dst is None else os.fspath(dst), float(slack), m,
-                                             _grid_sources(grids), None if workers is None else int(workers))
+                                             _resolver(grids), None if workers is None else int(workers))
     return {"size_before": before, "size_after": after, "rewritten": rewritten}
 
 
@@ -754,7 +812,9 @@ class Collection:
 
 
 def open_collection(path_or_members, *, grids=None) -> Collection:
-    """A collection from its index (a ``.weftc`` path) or from a list of member files."""
+    """A collection from its index (a ``.weftc`` path) or from a list of member files. Its
+    grid, and the grids its members reference, are resolved through ``grids`` (as in ``open``);
+    a ``Grids`` given here keeps the collection's grid."""
     if isinstance(path_or_members, (str, os.PathLike)):
-        return Collection(_weft.open_collection(os.fspath(path_or_members), _grid_sources(grids)), os.fspath(path_or_members))
-    return Collection(_weft.collection_of([os.fspath(p) for p in path_or_members], _grid_sources(grids)))
+        return Collection(_weft.open_collection(os.fspath(path_or_members), _resolver(grids)), os.fspath(path_or_members))
+    return Collection(_weft.collection_of([os.fspath(p) for p in path_or_members], _resolver(grids)))

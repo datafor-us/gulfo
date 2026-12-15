@@ -17,17 +17,31 @@ use crate::error::{Error, Result, bail, format_err, value_err};
 use crate::grid::{Grid, RegularGrid, i32_blob};
 use crate::library::Library;
 
+/// Where a map or lookup source says a grid is.
+#[derive(Clone)]
+pub enum GridTarget {
+    /// A file that embeds the grid.
+    Path(PathBuf),
+    /// A grid already read.
+    Grid(Arc<Grid>),
+}
+
+/// A function from fingerprint to where that grid is, or None.
+pub type GridLookup = Arc<dyn Fn(&str) -> Result<Option<GridTarget>> + Send + Sync>;
+
 /// Where to look for a grid referenced by fingerprint.
 #[derive(Clone)]
 pub enum GridSource {
-    /// A grid already read.
+    /// A grid already read; skipped if its fingerprint differs.
     Grid(Arc<Grid>),
     /// A file that embeds a grid; skipped if its fingerprint differs.
     Path(PathBuf),
     /// A directory whose `*.weft` files are scanned for embedded grids.
     Dir(PathBuf),
-    /// Fingerprint → file; a file with another fingerprint is an error.
-    Map(HashMap<String, PathBuf>),
+    /// Fingerprint → grid; a target with another fingerprint is an error.
+    Map(HashMap<String, GridTarget>),
+    /// Called with the fingerprint; a target with another fingerprint is an error.
+    Lookup(GridLookup),
     /// A weft library (`weft-library.json`) whose grid records, and children's, are searched.
     Library(PathBuf),
 }
@@ -46,10 +60,13 @@ impl GridSource {
     }
 }
 
-/// An ordered list of grid sources, tried in turn.
+/// An ordered list of grid sources, tried in turn, that can be shared by many opens (wrap
+/// it in an `Arc`): directories are scanned and libraries read once, and each grid is read
+/// once and kept by fingerprint.
 #[derive(Default)]
 pub struct Grids {
     pub sources: Vec<GridSource>,
+    found: Mutex<HashMap<String, Arc<Grid>>>,
     dirs: Mutex<HashMap<PathBuf, HashMap<String, PathBuf>>>,
     libs: Mutex<HashMap<PathBuf, Arc<Library>>>,
 }
@@ -63,11 +80,15 @@ impl Grids {
         Grids::default()
     }
 
-    /// The grid with `fingerprint`.
+    /// The grid with `fingerprint`: one resolved (or added) before, else the first source
+    /// that has it.
     pub fn resolve(&self, fp: &str) -> Result<Arc<Grid>> {
+        if let Some(g) = self.found.lock().unwrap().get(fp) {
+            return Ok(g.clone());
+        }
         for s in &self.sources {
             if let Some(g) = self.try_source(s, fp)? {
-                return Ok(g);
+                return Ok(self.found.lock().unwrap().entry(fp.to_string()).or_insert(g).clone());
             }
         }
         Err(Error::GridNotFound(format!(
@@ -75,14 +96,27 @@ impl Grids {
         )))
     }
 
+    /// Keep `grid` (for a subset, its full grid) for later resolves of its fingerprint.
+    pub fn add(&self, grid: &Arc<Grid>) {
+        let g = full_grid(grid);
+        if let Some(fp) = g.fingerprint() {
+            self.found.lock().unwrap().entry(fp.to_string()).or_insert_with(|| g.clone());
+        }
+    }
+
+    /// Fingerprints of the grids resolved or added so far.
+    pub fn cached(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.found.lock().unwrap().keys().cloned().collect();
+        v.sort();
+        v
+    }
+
     fn try_source(&self, s: &GridSource, fp: &str) -> Result<Option<Arc<Grid>>> {
         match s {
-            GridSource::Grid(g) => Ok((g.fingerprint() == Some(fp)).then(|| g.clone())),
+            GridSource::Grid(g) => Ok((full_grid(g).fingerprint() == Some(fp)).then(|| full_grid(g).clone())),
             GridSource::Path(p) => open_grid(p, fp, false),
-            GridSource::Map(m) => match m.get(fp) {
-                Some(p) => open_grid(p, fp, true),
-                None => Ok(None),
-            },
+            GridSource::Map(m) => m.get(fp).map(|t| open_target(t, fp)).transpose(),
+            GridSource::Lookup(f) => f(fp)?.map(|t| open_target(&t, fp)).transpose(),
             GridSource::Dir(d) => {
                 let target = {
                     let mut dirs = self.dirs.lock().unwrap();
@@ -114,6 +148,25 @@ impl Grids {
                 }
             }
         }
+    }
+}
+
+/// The grid at a map or lookup target, which must have fingerprint `fp`.
+fn open_target(t: &GridTarget, fp: &str) -> Result<Arc<Grid>> {
+    match t {
+        GridTarget::Path(p) => Ok(open_grid(p, fp, true)?.expect("strict")),
+        GridTarget::Grid(g) => match full_grid(g) {
+            g if g.fingerprint() == Some(fp) => Ok(g.clone()),
+            g => bail!("grid for {fp} has fingerprint {}", g.fingerprint().unwrap_or("(none)")),
+        },
+    }
+}
+
+/// The grid itself, or the full grid of a cell subset.
+fn full_grid(g: &Arc<Grid>) -> &Arc<Grid> {
+    match &**g {
+        Grid::Subset(s) => &s.grid,
+        _ => g,
     }
 }
 

@@ -16,6 +16,15 @@ with weft_rs.open("depth.weft") as f:
 
 Irregular grids are built with the reference implementation (`weft.write_grid`); `weft_rs.create` embeds the grid of an existing file (`grid=<path>`) or references it (`grid_file=<path>`, optionally with `cells=` for a subset).
 
+Files that reference their grid find it through `grids=`. A `weft_rs.Grids` takes the reference implementation's sources (grid files, directories of them, a library `.json`, a mapping from fingerprint, a callable, or open files and grids) and keeps each grid it finds, so one `Grids` shared between `open`, `open_collection` and `compact` calls reads each grid once:
+
+```python
+grids = weft_rs.Grids("grids/")
+for path in paths:
+    with weft_rs.open(path, grids=grids) as f:
+        ...
+```
+
 ## Development
 
 ```sh
