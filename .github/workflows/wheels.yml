@@ -52,7 +52,7 @@ jobs:
           name: wheel-${{ matrix.name }}
           path: crates/gulfo-py/dist/*.whl
       - if: matrix.smoke
-        uses: astral-sh/setup-uv@v10
+        uses: astral-sh/setup-uv@v10.4.2
       - name: Smoke test
         if: matrix.smoke
         shell: bash
