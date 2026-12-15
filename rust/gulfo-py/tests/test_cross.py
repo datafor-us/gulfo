@@ -626,6 +626,91 @@ def test_crosswalk_resample(tmp_path, monkeypatch, target, block):
             gulfo.Crosswalk.resample(sb, w)
 
 
+def _coverage_with_multipart():
+    """A topology grid's cells: boxes, one of them in two parts, one without geometry."""
+    g = _boxes(0, 0, 100, 6, 5)
+    g[7] = shapely.union(g[7], g[29])
+    g[29] = None
+    return g
+
+
+def _wkb(geoms):
+    return [None if g is None else shapely.to_wkb(g) for g in geoms]
+
+
+@pytest.mark.parametrize("encoding", ["topology", "polygons"])
+def test_geometries(tmp_path, encoding):
+    p = _grid_of(tmp_path, "g", gulfo_reference.IrregularGrid.from_geometries(
+        np.arange(30), _coverage_with_multipart(), "EPSG:26915", min_cells=4, geometry_encoding=encoding))
+    with gulfo_reference.open(p) as a, gulfo.open(p) as b:
+        assert b.grid.levels == a.grid.levels > 0
+        for level in range(a.grid.levels + 1):
+            assert _wkb(b.grid.geometries(level)) == _wkb(a.grid.geometries(level))
+        assert sum(g is None for g in b.grid.geometries(0)) == 1
+        assert {shapely.get_type_id(g) for g in b.grid.geometries(0) if g is not None} == {3, 6}
+        with gulfo.create(tmp_path / "s.gulfo", grid_file=b, cells=b.grid.ids()[::4]) as s:
+            assert _wkb(s.grid.geometries()) == _wkb(a.grid.geometries()[a.grid.index_of(b.grid.ids()[::4])])
+            with pytest.raises(ValueError):
+                s.grid.geometries(1)
+    with gulfo.open(_grid_of(tmp_path, "r", gulfo_reference.RegularGrid("EPSG:26915", [1, 0, 0, 0, -1, 0], (2, 2)))) as r, pytest.raises(ValueError):
+        r.grid.geometries()
+
+
+def test_write_crosswalk_overlay(tmp_path, grid_file):
+    sp = _irregular_of(tmp_path, "src", _coverage_with_multipart())
+    tp = _irregular_of(tmp_path, "tgt", _boxes(-40, 30, 230, 3, 3))
+    shutil.copy(grid_file, tmp_path / "poly.gulfo")  # polygons encoding, cells without geometry
+    for name, s, t in [("a", sp, tp), ("b", tp, sp), ("c", tmp_path / "poly.gulfo", tp)]:
+        pa_, pb = tmp_path / f"{name}-py.gulfo", tmp_path / f"{name}-rs.gulfo"
+        gulfo_reference.write_crosswalk(pa_, s, t, attrs={"title": name})
+        with gulfo.open(s) as f:  # a path, a File and a Grid all work
+            assert gulfo.write_crosswalk(pb, f if name == "a" else s, t if name != "b" else gulfo.open(t).grid,
+                                         attrs={"title": name}) == str(pb)
+        _identical(pa_, pb)
+        with gulfo.open_crosswalk(pb, grids=[s, t]) as x:
+            assert x.kind == "overlay" and len(x.table()) > 0
+
+
+def test_write_crosswalk_zones(tmp_path):
+    mask = np.ones((30, 40), bool)
+    mask[:3, :5] = False
+    sp = _grid_of(tmp_path, "r", gulfo_reference.RegularGrid("EPSG:26915", [10, 0, 0, 0, -10, 300], (30, 40), mask=mask, levels=1))
+    geoms = np.array([shapely.box(-20, 95, 105, 260), shapely.box(105, 95, 250, 260),
+                      shapely.Polygon([(150, 20), (390, 20), (390, 200)]), shapely.box(0, 0, 60, 60), None], dtype=object)
+    tp = _irregular_of(tmp_path, "zones", geoms)
+    for chunks in [(8, 16), (512, 512)]:
+        pa_, pb = tmp_path / "z-py.gulfo", tmp_path / "z-rs.gulfo"
+        gulfo_reference.write_crosswalk(pa_, sp, tp, chunks=chunks)
+        gulfo.write_crosswalk(pb, sp, tp, chunks=chunks)
+        _identical(pa_, pb)
+
+
+def test_write_crosswalk_errors(tmp_path, grid_file):
+    r = _grid_of(tmp_path, "r", gulfo_reference.RegularGrid("EPSG:26915", [10, 0, 0, 0, -10, 300], (30, 40)))
+    r4326 = _grid_of(tmp_path, "r4326", gulfo_reference.RegularGrid("EPSG:4326", [1, 0, 0, 0, -1, 0], (3, 4)))
+    rot = _grid_of(tmp_path, "rot", gulfo_reference.RegularGrid("EPSG:26915", [10, 1, 0, 0, -10, 300], (30, 40)))
+    out = tmp_path / "x.gulfo"
+    with pytest.raises(TypeError, match="resample"):
+        gulfo.write_crosswalk(out, grid_file, r)
+    with pytest.raises(ValueError, match="different CRSs"):
+        gulfo.write_crosswalk(out, r4326, grid_file)
+    with pytest.raises(NotImplementedError):
+        gulfo.write_crosswalk(out, rot, grid_file)
+    with gulfo.create(tmp_path / "s.gulfo", grid_file=grid_file, cells=gulfo.open(grid_file).grid.ids()[:5]) as s, \
+            pytest.raises(ValueError, match="whole grids"):
+        gulfo.write_crosswalk(out, s, grid_file)
+    with gulfo.create(tmp_path / "n.gulfo", gulfo.RegularGrid("EPSG:26915", [1, 0, 0, 0, -1, 0], (2, 2))) as f:
+        with pytest.raises(ValueError, match="irregular"):
+            f._native.set_overlay_crosswalk("sha256:x", np.zeros(1, np.int32), np.zeros(1, np.int32), np.ones(1))
+        with pytest.raises(ValueError, match="no array"):
+            f._native.set_zones_crosswalk("sha256:x", "zone", np.zeros(1, np.int64))
+    with gulfo.create(tmp_path / "m.gulfo", grid_file=grid_file) as f:
+        with pytest.raises(ValueError, match="length"):
+            f._native.set_overlay_crosswalk("sha256:x", np.zeros(2, np.int32), np.zeros(1, np.int32), np.ones(1))
+        with pytest.raises(ValueError, match="range"):
+            f._native.set_overlay_crosswalk("sha256:x", np.full(1, 10**6, np.int32), np.zeros(1, np.int32), np.ones(1))
+
+
 # --- libraries ---------------------------------------------------------------------------------
 
 
@@ -714,3 +799,43 @@ def test_library_http(http_dir, grid_file):
     with lb.open("subset.gulfo") as f, gulfo_reference.open(d / "subset.gulfo", grids=grid_file) as g:
         _same(g["v"].read().data, f["v"].read().data)
     assert lb.stale() == la.stale() == []
+
+
+# --- the command ---------------------------------------------------------------------------------
+
+
+def test_cli(tmp_path, grid_file, capsys):
+    from gulfo import cli
+    from gulfo_reference import cli as ref_cli
+
+    _library_dir(tmp_path, grid_file)
+
+    def run(main, *argv):
+        code = main(list(argv))
+        out, err = capsys.readouterr()
+        return code, out, err.replace("gulfo-reference:", "gulfo:")
+
+    a = run(ref_cli.main, "library", str(tmp_path), "--title", "Lib")
+    b = run(cli.main, "library", str(tmp_path), "--title", "Lib")
+    assert a == b
+    assert b[0] == 0 and b[1].startswith(f"{tmp_path / 'gulfo-library.json'}: 5 datasets, ") and "skipped junk.gulfo" in b[2]
+    assert run(cli.main, "stale", str(tmp_path)) == run(ref_cli.main, "stale", str(tmp_path)) == (0, "", "")
+    (tmp_path / "embed.gulfo").unlink()
+    assert run(cli.main, "stale", str(tmp_path)) == run(ref_cli.main, "stale", str(tmp_path)) == (1, "embed.gulfo\n", "")
+    code, out, err = run(cli.main, "stale", str(tmp_path / "none"))
+    assert code == 2 and out == "" and err.startswith("gulfo: ")
+    (tmp_path / "bad.json").write_text("{}")
+    code, _, err = run(cli.main, "stale", str(tmp_path / "bad.json"))
+    assert code == 2 and err.startswith("gulfo: ")
+    with pytest.raises(SystemExit):
+        cli.main([])
+
+
+def test_cli_entry_points(tmp_path):
+    import subprocess
+    import sys
+
+    r = subprocess.run([sys.executable, "-m", "gulfo", "stale", str(tmp_path / "none")], check=False, capture_output=True, text=True)
+    assert r.returncode == 2 and r.stderr.startswith("gulfo: ")
+    r = subprocess.run([shutil.which("gulfo") or "gulfo", "--help"], check=False, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.startswith("usage: gulfo")

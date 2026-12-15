@@ -340,6 +340,10 @@ impl PyGrid {
     fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
         grid_cells_py(py, &self.inner, level, columns)
     }
+
+    fn grid_geometries<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Bound<'py, PyList>> {
+        grid_geometries_py(py, &self.inner, level)
+    }
 }
 
 fn grid_info(g: &Grid) -> Value {
@@ -389,6 +393,26 @@ fn grid_cells_py<'py>(py: Python<'py>, g: &Grid, level: usize, columns: Option<V
     let names: Option<Vec<&str>> = columns.as_ref().map(|c| c.iter().map(String::as_str).collect());
     let t = py.detach(|| grid_cells(g, level, names.as_deref())).py()?;
     table_to_py(py, &t)
+}
+
+/// Each cell's geometry as WKB (None: no geometry).
+fn grid_geometries(g: &Grid, level: usize) -> gulfo::Result<Vec<Option<Vec<u8>>>> {
+    match g {
+        Grid::Irregular(ig) => ig.geometries_wkb(level),
+        Grid::Subset(sg) => {
+            if level > 0 {
+                return Err(gulfo::Error::Value("a subset grid has no overview levels".into()));
+            }
+            let mut all = grid_geometries(&sg.grid, 0)?;
+            Ok(sg.indexes.iter().map(|&i| all[i].take()).collect())
+        }
+        Grid::Regular(_) => Err(gulfo::Error::Value("a regular grid has no cell geometries".into())),
+    }
+}
+
+fn grid_geometries_py<'py>(py: Python<'py>, g: &Grid, level: usize) -> PyResult<Bound<'py, PyList>> {
+    let v = py.detach(|| grid_geometries(g, level)).py()?;
+    PyList::new(py, v.iter().map(|b| b.as_ref().map(|b| PyBytes::new(py, b))))
 }
 
 fn scalar(v: &Bound<'_, PyAny>) -> PyResult<Scalar> {
@@ -516,6 +540,31 @@ impl PyFile {
     fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
         let g = self.lock()?.as_ref().unwrap().grid.clone();
         grid_cells_py(py, &g, level, columns)
+    }
+
+    /// Each cell's geometry as WKB (None: no geometry), for an irregular grid (or subset).
+    fn grid_geometries<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Bound<'py, PyList>> {
+        let g = self.lock()?.as_ref().unwrap().grid.clone();
+        grid_geometries_py(py, &g, level)
+    }
+
+    /// Make a new file an overlay crosswalk file (SPEC §3.8).
+    fn set_overlay_crosswalk(
+        &self,
+        py: Python<'_>,
+        target: String,
+        source_cells: PyReadonlyArray1<'_, i32>,
+        target_cells: PyReadonlyArray1<'_, i32>,
+        area: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<()> {
+        let (s, t, a) = (source_cells.as_array().to_vec(), target_cells.as_array().to_vec(), area.as_array().to_vec());
+        self.with(py, |f| f.set_overlay_crosswalk(&target, &s, &t, &a).py())
+    }
+
+    /// Make a new file a zones crosswalk file (SPEC §3.8).
+    fn set_zones_crosswalk(&self, py: Python<'_>, target: String, array: String, pixels: PyReadonlyArray1<'_, i64>) -> PyResult<()> {
+        let p = pixels.as_array().to_vec();
+        self.with(py, |f| f.set_zones_crosswalk(&target, &array, &p).py())
     }
 
     /// File attributes as JSON.
@@ -847,6 +896,10 @@ impl PyCollection {
     #[pyo3(signature = (level, columns=None))]
     fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
         grid_cells_py(py, &self.inner.grid, level, columns)
+    }
+
+    fn grid_geometries<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Bound<'py, PyList>> {
+        grid_geometries_py(py, &self.inner.grid, level)
     }
 
     fn array_names(&self) -> Vec<String> {

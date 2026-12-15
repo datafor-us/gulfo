@@ -32,9 +32,12 @@ with gulfo.open("https://example.org/data/run.gulfo", grids="https://example.org
     ...
 ```
 
-Crosswalks project values between grids: `open_crosswalk` reads stored overlay and zones crosswalks, and `Crosswalk.resample` derives one between two regular grids. `project` gives the same results, bit for bit, as the reference implementation (methods `mean`, `sum`, `min`, `max`, `count`, `mode`; forward or `reverse=True`). Libraries are built with `build_library` / `write_library` and read with `open_library`; a `Library` is also a grid source (`grids=lib`), and `lib.open`, `lib.open_collection` and `lib.open_crosswalk` resolve grids through it. Writing crosswalks and the `GULFo` command line stay in the reference implementation.
+Crosswalks project values between grids. `write_crosswalk` writes overlay (irregular → irregular) and zones (regular → irregular) crosswalk files, byte for byte as the reference implementation does; `open_crosswalk` reads them, and `Crosswalk.resample` derives one between two regular grids. `project` gives the same results, bit for bit, as the reference implementation (methods `mean`, `sum`, `min`, `max`, `count`, `mode`; forward or `reverse=True`). `Grid.geometries()` returns cell geometries as shapely objects. Writing crosswalks and reading geometries need shapely: install the `geo` extra (`gulfo[geo]`), which also brings pyproj.
+
+Libraries are built with `build_library` / `write_library` and read with `open_library`; a `Library` is also a grid source (`grids=lib`), and `lib.open`, `lib.open_collection` and `lib.open_crosswalk` resolve grids through it. The `gulfo` command (also `python -m gulfo`) writes a library (`gulfo library DIR [--title T] [--description D]`) and lists the files changed since (`gulfo stale LIBRARY`, exit status 1 if any).
 
 ```python
+gulfo.write_crosswalk("xw.gulfo", "dem.gulfo", "zones.gulfo")
 lib = gulfo.open_library("data/")
 with lib.open_crosswalk(lib.crosswalks_for(fp)[0]) as x, lib.open("run.gulfo") as f:
     by_zone = x.project(f["depth"].read(run=1), "mean")
@@ -47,4 +50,4 @@ cd rust/gulfo-py
 uv run pytest        # builds the extension with maturin, then runs the tests
 ```
 
-`tests/test_conformance.py` runs the conformance corpus; `tests/test_cross.py` checks files written by either implementation read the same through both.
+`tests/test_conformance.py` runs the conformance corpus; `tests/test_cross.py` checks files written by either implementation read the same through both, that both write the same bytes (data files, crosswalk files), and that the `gulfo` command behaves as `gulfo-reference` does.

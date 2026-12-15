@@ -3,22 +3,28 @@
 GULFo (Geospatial Unified Lattice Format) is a single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
 
 - [SPEC.md](SPEC.md): format specification, draft 0.1
-- [src/gulfo_reference](src/gulfo_reference): Python prototype (reference reader/writer)
+- [rust/gulfo](rust/gulfo): the Rust implementation (reader and writer)
+- [rust/gulfo-py](rust/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
+- [rust/gulfo-c](rust/gulfo-c): its C ABI ([gulfo.h](rust/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](rust/gulfo-c/fortran/gulfo.f90))
+- [src/gulfo_reference](src/gulfo_reference): the Python prototype (`gulfo_reference`), the reference implementation the others are checked against
 - [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
+
+`gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes. A few things are still only in `gulfo_reference`: building irregular grids, writing collection indexes, memory budgets (`max_memory=`), HTTP request statistics, and reading streams as they arrive. The examples below use `gulfo` except for those.
 
 ## Usage
 
 ```python
-import numpy as np, gulfo_reference
+import numpy as np, gulfo, gulfo_reference
 
-# irregular grid as a shared grid file (Hilbert storage order + quadtree overview cells).
-# Clean once into a valid coverage (the result is the canonical grid), then store it as a topology.
+# irregular grid as a shared grid file (Hilbert storage order + quadtree overview cells), built
+# with the reference implementation. Clean once into a valid coverage (the result is the
+# canonical grid), then store it as a topology.
 from gulfo_reference.grid import clean_coverage
 geoms = clean_coverage(shapely_geoms, quantum=1e-4)       # 0.1 mm
 grid = gulfo_reference.IrregularGrid.from_geometries(ids, geoms, "EPSG:32615")   # -> topology encoding
 gulfo_reference.write_grid("grids/zones_v001.gulfo", grid).close()
 
-with gulfo_reference.create("temp_daily.gulfo", grid_file="grids/zones_v001.gulfo") as f:
+with gulfo.create("temp_daily.gulfo", grid_file="grids/zones_v001.gulfo") as f:
     # dims (entry, calendar_day, cell): the catalog identifies runs, axes are shared by all runs
     a = f.create_array("temp", "float32", axes={"calendar_day": days},
                        chunks=(1, 366, 256), overview="mean")
@@ -26,15 +32,15 @@ with gulfo_reference.create("temp_daily.gulfo", grid_file="grids/zones_v001.gulf
 
 # the data file references the grid by fingerprint only; the reader says where grids are
 # (a grid file, a directory of them, a {fingerprint: path or URL} mapping, a grid object, ...)
-grids = gulfo_reference.Grids("grids/")
+grids = gulfo.Grids("grids/")
 
-with gulfo_reference.open("temp_daily.gulfo", "a", grids=grids) as f:  # later: more runs, or later years
+with gulfo.open("temp_daily.gulfo", "a", grids=grids) as f:  # later: more runs, or later years
     f["temp"].append(more_catalog)                           # rows only; data comes later
     f["temp"].write(one_year, entry=4, calendar_day=366)     # region write at axis positions
     f["temp"].coverage()                    # catalog + runs of days with data, per entry
-gulfo_reference.compact("temp_daily.gulfo", grids=grids)  # once the run is complete: rewrites only the tail
+gulfo.compact("temp_daily.gulfo", grids=grids)  # once the run is complete: rewrites only the tail
 
-with gulfo_reference.open("temp_daily.gulfo", grids=grids) as f:
+with gulfo.open("temp_daily.gulfo", grids=grids) as f:
     a = f["temp"]
     m = a.read(run_id=500, calendar_day=np.datetime64("2020-07-01"))   # map
     s = a.read(cells=[350])                                                     # ensemble series
@@ -49,24 +55,24 @@ An array can have any number of axes, including none. Here a categorical axis an
 
 ```python
 a = f.create_array("damage", "float64",
-                   axes={"asset_type": gulfo_reference.Axis([1, 2, 3, 4, 5], sorted=False), "calendar_year": years},
+                   axes={"asset_type": gulfo.Axis([1, 2, 3, 4, 5], sorted=False), "calendar_year": years},
                    chunks=(1, 5, 6, 8192), overview="sum")      # dims (entry, asset_type, calendar_year, cell)
 a.read(scenario_id=7, asset_type=[1, 3], calendar_year=2050)   # catalog columns and axes select alike
 a.extend_axis("asset_type", [6])                               # append values; existing chunks stay valid
 ```
 
-A file can also hold arrays over some cells of a grid only, such as the answer to a query for a few hundred cells: `gulfo_reference.create(path, grid_file=grid, cells=ids)` with the cell ids in the grid's storage order (sort them by `grid.index_of(ids)`). It references the whole grid's fingerprint, lists its cells, and has no overview levels; `f.grid` is then a `gulfo_reference.SubsetGrid`.
+A file can also hold arrays over some cells of a grid only, such as the answer to a query for a few hundred cells: `gulfo.create(path, grid_file=grid, cells=ids)` with the cell ids in the grid's storage order (sort them by `grid.index_of(ids)`). It references the whole grid's fingerprint, lists its cells, and has no overview levels; `f.grid.type` is then `"subset"`.
 
-For regular grids, use `gulfo_reference.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. `gulfo_reference.create(path, grid, stream=True)` writes a file that can be sent while it is written (an HTTP response, say): it only ever appends, and each `flush()` is a commit point that a cut-off copy still opens at. Streams are read with `gulfo_reference.stream.iter_stream(fileobj)`.
+For regular grids, use `gulfo.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. `gulfo.create(path, grid, stream=True)` writes a file that can be sent while it is written (an HTTP response, say): it only ever appends, and each `flush()` is a commit point that a cut-off copy still opens at. Streams are read with `gulfo_reference.stream.iter_stream(fileobj)`.
 
 ### Compaction
 
-Chunks, slices, overview tiles and compaction merges are encoded, and chunks read are decoded, on a thread pool (`workers=` on `gulfo_reference.create`, `gulfo_reference.open` and `gulfo_reference.compact`; default up to 8). The records are written in the same order as with one thread, so the file is byte-identical.
+Chunks, slices, overview tiles and compaction merges are encoded, and chunks read are decoded, on a thread pool (`workers=` on `create`, `open` and `compact`; default up to 8). The records are written in the same order as with one thread, so the file is byte-identical.
 
-Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `gulfo_reference.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`), that spread most of the merging over the run: the final compaction took 2 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
+Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `gulfo.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`, which, like the other benchmarks, still measures the reference implementation), that spread most of the merging over the run: the final compaction took 2 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
 
-- `gulfo_reference.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
-- `gulfo_reference.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.
+- `gulfo.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
+- `gulfo.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.
 
 Compaction rewrites the tail from the first chunk that changed, so its cost depends on whether runs share chunks. With a synthetic 4-run dataset (ten years of daily float32 values on 2,000 polygons, chunks `(entry, 366, 256)`; `benchmarks/daily_figures.py`), written one year per session and compacted after each run:
 
@@ -83,7 +89,7 @@ Compact before publishing a file. Until then, each partly written chunk is a set
 
 ### Memory
 
-`max_memory=` (bytes, on `gulfo_reference.create`, `gulfo_reference.open`, `gulfo_reference.compact` and `gulfo_reference.open_collection`) trades speed for a lower peak. It caps the chunks being worked on at once: decoded, encoded, merged, or aggregated into an overview. It also caps the bytes fetched per read batch and, for URLs, the cache and request size (unless set in `reader_options`). The cost of each chunk is estimated from the chunk shape. One chunk at a time is the floor, so a budget smaller than about 8 chunks runs serially. Smaller chunks lower that floor.
+`max_memory=` (bytes, on `create`, `open`, `compact` and `open_collection`; only in `gulfo_reference` so far) trades speed for a lower peak. It caps the chunks being worked on at once: decoded, encoded, merged, or aggregated into an overview. It also caps the bytes fetched per read batch and, for URLs, the cache and request size (unless set in `reader_options`). The cost of each chunk is estimated from the chunk shape. One chunk at a time is the floor, so a budget smaller than about 8 chunks runs serially. Smaller chunks lower that floor.
 
 The budget doesn't cover arrays you hold yourself. Write large regions in windows (`write(..., window_origin=...)`), and read large selections in parts or into an array you provide, such as a memory map:
 
@@ -111,13 +117,13 @@ The budget doesn't cover the catalog or the index pages read so far either. They
 When a single file would grow too large, or several writers produce data independently, write one file per run (or per scenario) on a shared grid file and read them as one:
 
 ```python
-c = gulfo_reference.open_collection("depth/depth_*.gulfo", grids="grids/")   # or a list of paths, or an index file / URL
+c = gulfo.open_collection(sorted(glob.glob("depth/depth_*.gulfo")), grids="grids/")   # or an index file / URL
 a = c["depth"]                                      # same select/read API as a single file
 a.read(run_id=501, window=(0, 512, 0, 512))         # reads only the member file holding run 501
 a.read(window=(4500, 4501, 9500, 9501))             # point series across every member, one array
-a.members()                                         # entry -> member path and member entry
+c.members()                                         # member file paths
 gulfo_reference.write_collection_index("depth/depth.gulfoc", sorted(glob.glob("depth/depth_*.gulfo")), grids="grids/")
-c = gulfo_reference.open_collection("depth/depth.gulfoc", grids="grids/")   # combined catalog + axes, opens in one read
+c = gulfo.open_collection("depth/depth.gulfoc", grids="grids/")   # combined catalog + axes, opens in one read
 ```
 
 Splitting lets runs be written concurrently and compacted on their own. It isn't needed to keep opens or commits fast: the chunk index is paged by entry chunk, so a commit rewrites only the pages it changed and a read loads only the pages it needs (SPEC.md §4.6).
@@ -129,22 +135,36 @@ Members must share the grid, dtype, fill value, catalog schema and axes. A sorte
 A library is a `gulfo-library.json` listing the GULFo files under a directory: datasets with their arrays, catalog values, axes and coverage; grids with bounding boxes; and crosswalks. It is written from the files' footers alone, and serving the directory over HTTP makes it a browsable catalog (SPEC.md §8.3):
 
 ```python
-gulfo_reference.write_library("outputs/", title="Model outputs")   # or: gulfo-reference library outputs/ --title "Model outputs"
-lib = gulfo_reference.open_library("https://example.org/outputs/")  # a path, a directory, or a URL prefix
+gulfo.write_library("outputs/", title="Model outputs")   # or: gulfo library outputs/ --title "Model outputs"
+lib = gulfo.open_library("https://example.org/outputs/")  # a path, a directory, or a URL prefix
 [d["href"] for d in lib.datasets]
 f = lib.open("stage/annual.gulfo")                        # grids are found through the library
-f = gulfo_reference.open(url, grids=lib)                            # or pass a library (or its path / URL) as grids=
-lib.stale()                                              # records whose file changed since (`gulfo-reference stale`)
+f = gulfo.open(url, grids=lib)                            # or pass a library (or its path / URL) as grids=
+lib.stale()                                              # records whose file changed since (`gulfo stale outputs/`)
 ```
 
 A subdirectory with its own `gulfo-library.json` is linked as a child rather than scanned, so build nested libraries from the leaves up.
 
-### Remote reading
+### Crosswalks
 
-`gulfo_reference.open` and `gulfo_reference.open_collection` accept `http(s)://` URLs and read them with HTTP range requests:
+A crosswalk says which cells of one grid overlap which cells of another, and by how much, so values can be projected from one grid onto the other (SPEC.md §1.7, §3.8, §3.9). Irregular → irregular crosswalks (`overlay`: overlapping cell pairs and their intersection areas) and regular → irregular ones (`zones`: the cell holding each pixel's centre) are stored in crosswalk files; regular → regular ones (`resample`) follow from the two grids and aren't stored. Each serves both directions:
 
 ```python
-f = gulfo_reference.open("https://example.org/depth/depth_000.gulfo",
+gulfo.write_crosswalk("xw/dem_to_zones.gulfo", "grids/dem_grid.gulfo", "grids/zones_v001.gulfo")   # needs shapely
+with gulfo.open_crosswalk("xw/dem_to_zones.gulfo", grids="grids/") as x, gulfo.open("depth.gulfo", grids="grids/") as f:
+    by_zone = x.project(f["depth"].read(run=1), "mean")        # also sum, min, max, count, mode
+    back = x.project(by_zone, "mean", reverse=True)              # zones -> pixels
+x = gulfo.Crosswalk.resample(fine, coarse)                        # two open files on regular grids
+```
+
+Cell geometries (`f.grid.geometries()`) and writing crosswalks need shapely; install `gulfo[geo]`, which also brings pyproj for comparing CRSs and for the WGS84 boxes in libraries.
+
+### Remote reading
+
+`gulfo.open` and `gulfo.open_collection` accept `http(s)://` URLs and read them with HTTP range requests:
+
+```python
+f = gulfo.open("https://example.org/depth/depth_000.gulfo",
               grids={fingerprint: "https://example.org/grids/dem_grid.gulfo"},
               reader_options={"tail": 1 << 20, "gap": 1 << 16, "workers": 8,
                               "max_request": 8 << 20, "cache": 128 << 20})
@@ -153,14 +173,16 @@ f = gulfo_reference.open("https://example.org/depth/depth_000.gulfo",
 - The first request fetches the last `tail` bytes. Writers and compaction place all the metadata needed to open a file just before the footer, so this one request usually holds everything.
 - Chunk reads whose ranges are less than `gap` apart are merged into requests of up to `max_request` bytes, and up to `workers` requests run in parallel. The cap spreads a large read (a whole map at full resolution) over the connections instead of sending it as one long response.
 - Chunk ranges read are kept in an LRU cache of up to `cache` bytes. A chunk spans several positions of the named axes, so stepping along them (the next year of the same window) usually needs no requests.
-- `f.io_stats()` reports requests and bytes.
+- `f.io_stats()` reports requests and bytes (in `gulfo_reference` only, so far).
 
 Remote files are read-only. Don't compact a file in place while it is being served (§6.1 in SPEC.md); compact it to a new name and swap.
 
 ## Tests
 
 ```sh
-uv run pytest
+uv run pytest                          # the reference implementation
+(cd rust && cargo test)                # the Rust implementation and its C ABI
+(cd rust/gulfo-py && uv run pytest)    # the gulfo module, checked against the reference implementation
 ```
 
-`conformance/` holds a corpus of GULFo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that GULFo passes it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run python conformance/generate.py`.
+`conformance/` holds a corpus of GULFo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that both implementations pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run python conformance/generate.py`.

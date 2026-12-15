@@ -7,16 +7,18 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 
 use crate::array::{Array, ArraySpec};
+use crate::codecs::zstd_compress;
 use crate::compact::{Merge, compact_with};
 use crate::container::{
     FileSource, HEADER_SIZE, Header, Ref, Source, TRAILER_SIZE, VERSION, Writer, dumps, journal_path, read_manifest, read_record,
     replay_journal, unpack_header,
 };
-use crate::data::vec_to_le;
+use crate::data::{DType, Data, vec_to_le};
 use crate::error::{Error, Result, bail, format_err, value_err};
 use crate::grid::{Grid, RegularGrid, i32_blob};
 use crate::library::Library;
 use crate::remote::{is_url, open_source};
+use crate::table::{self, ColType, Column, Table, Values};
 
 /// Where a map or lookup source says a grid is.
 #[derive(Clone)]
@@ -496,6 +498,47 @@ impl File {
     /// The file's byte source.
     pub fn source(&self) -> &Arc<dyn Source> {
         &self.src
+    }
+
+    /// Make a new file a crosswalk file of kind `overlay` (SPEC §3.8): pairs of overlapping
+    /// cells of this file's irregular grid (`source`) and the grid with fingerprint `target`,
+    /// and their intersection areas, ordered by source then target cell.
+    pub fn set_overlay_crosswalk(&mut self, target: &str, source_cells: &[i32], target_cells: &[i32], area: &[f64]) -> Result<()> {
+        let w = self.writer()?;
+        let n = source_cells.len();
+        if target_cells.len() != n || area.len() != n {
+            return Err(value_err("source, target and area differ in length"));
+        }
+        let Grid::Irregular(g) = self.grid.as_ref() else { return Err(value_err("an overlay crosswalk's source grid is irregular")) };
+        if source_cells.iter().chain(target_cells).any(|&c| c < 0) || source_cells.iter().any(|&c| c as usize >= g.counts[0]) {
+            return Err(value_err("crosswalk cell index out of range"));
+        }
+        let cols = vec![
+            Column::new("source", ColType::Prim(DType::Int32), Values::Prim(Data::Int32(source_cells.to_vec()))),
+            Column::new("target", ColType::Prim(DType::Int32), Values::Prim(Data::Int32(target_cells.to_vec()))),
+            Column::new("area", ColType::Prim(DType::Float64), Values::Prim(Data::Float64(area.to_vec()))),
+        ];
+        let pairs = w.write_record(b"BLOB", &table::encode(&Table { rows: n, columns: cols }, None)?)?;
+        self.crosswalk = Some(json!({"kind": "overlay", "target": target, "count": n, "pairs": pairs.to_json()}));
+        Ok(())
+    }
+
+    /// Make a new file a crosswalk file of kind `zones` (SPEC §3.8): `array` is this file's
+    /// int32 array of the target cell holding each pixel of its regular grid (-1: none), and
+    /// `pixels` the number of pixels in each cell of the grid with fingerprint `target`.
+    pub fn set_zones_crosswalk(&mut self, target: &str, array: &str, pixels: &[i64]) -> Result<()> {
+        let w = self.writer()?;
+        if !matches!(self.grid.as_ref(), Grid::Regular(_)) {
+            return Err(value_err("a zones crosswalk's source grid is regular"));
+        }
+        match self.array(array) {
+            None => return Err(value_err(format!("no array {array:?}"))),
+            Some(a) if a.dtype != DType::Int32 => return Err(value_err(format!("array {array:?} is not int32"))),
+            _ => {}
+        }
+        let r = w.write_record(b"BLOB", &zstd_compress(&vec_to_le(pixels), 9))?;
+        self.crosswalk = Some(json!({"kind": "zones", "target": target, "array": array, "pixels": r.to_json()}));
+        Ok(())
     }
 
     /// The fixed header as it is now.

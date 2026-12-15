@@ -97,6 +97,35 @@ pub fn to_float(q: [i64; 2], origin: [f64; 2], quantum: f64) -> [f64; 2] {
     out
 }
 
+/// Little-endian WKB of a cell's geometry: a Polygon for one part, otherwise a
+/// MultiPolygon (as the reference implementation decodes it).
+pub fn to_wkb(mp: &MultiPolygon) -> Vec<u8> {
+    fn polygon(out: &mut Vec<u8>, p: &Polygon) {
+        out.push(1);
+        out.extend(3u32.to_le_bytes());
+        out.extend((p.len() as u32).to_le_bytes());
+        for ring in p {
+            out.extend((ring.len() as u32).to_le_bytes());
+            for [x, y] in ring {
+                out.extend(x.to_le_bytes());
+                out.extend(y.to_le_bytes());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if mp.len() == 1 {
+        polygon(&mut out, &mp[0]);
+    } else {
+        out.push(1);
+        out.extend(6u32.to_le_bytes());
+        out.extend((mp.len() as u32).to_le_bytes());
+        for p in mp {
+            polygon(&mut out, p);
+        }
+    }
+    out
+}
+
 /// Geometry of every cell from a `faces` column (list<list<list<int32>>>) and an arcs BLOB;
 /// `None` for null faces.
 pub fn decode_faces(faces: &Column, arcs_blob: &[u8], origin: [f64; 2], quantum: f64) -> Result<Vec<Option<MultiPolygon>>> {
@@ -152,6 +181,18 @@ pub fn decode_faces(faces: &Column, arcs_blob: &[u8], origin: [f64; 2], quantum:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wkb() {
+        let sq: Polygon = vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]];
+        let one = to_wkb(&vec![sq.clone()]);
+        assert_eq!(one.len(), 1 + 4 + 4 + 4 + 4 * 16);
+        assert_eq!(&one[..13], &[1, 3, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0]);
+        assert_eq!(&one[13 + 16..13 + 24], &1.0f64.to_le_bytes());
+        let two = to_wkb(&vec![sq.clone(), sq]);
+        assert_eq!(&two[..9], &[1, 6, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(&two[9..], [one.as_slice(), one.as_slice()].concat());
+    }
 
     #[test]
     fn decimal_quanta() {

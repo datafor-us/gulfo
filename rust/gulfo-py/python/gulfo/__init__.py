@@ -8,6 +8,11 @@ Irregular grids are built with the reference implementation (``gulfo_reference.w
 file can embed or reference the grid of an existing file (``create(path, grid=<file>)`` or
 ``create(path, grid_file=<file>)``). Files that reference their grid find it through
 ``grids=``, best given as one ``Grids`` shared between opens.
+
+Crosswalks between grids are written with ``write_crosswalk`` and read with
+``open_crosswalk``; libraries with ``write_library`` and ``open_library``. The ``gulfo``
+command (``python -m gulfo``) writes and checks libraries. Cell geometries and crosswalk
+writing need shapely (the ``geo`` extra, which also brings pyproj).
 """
 
 from __future__ import annotations
@@ -25,7 +30,7 @@ from ._gulfo import CollectionError, FormatError, GridNotFound, __version__
 
 __all__ = ["Array", "Axis", "Collection", "CollectionError", "Crosswalk", "File", "FormatError", "Grid", "GridNotFound", "Grids",
            "Library", "RegularGrid", "Selection", "__version__", "build_library", "compact", "create", "open", "open_collection",
-           "open_crosswalk", "open_file", "open_library", "write_grid", "write_library"]
+           "open_crosswalk", "open_file", "open_library", "write_crosswalk", "write_grid", "write_library"]
 
 
 def _fill(v):
@@ -177,6 +182,12 @@ class Grid:
         xmin, ymin, xmax, ymax = bbox
         b = list(self._columns(["xmin", "ymin", "xmax", "ymax"], level).values())
         return np.flatnonzero((b[0] <= xmax) & (b[2] >= xmin) & (b[1] <= ymax) & (b[3] >= ymin))
+
+    def geometries(self, level=0) -> np.ndarray:
+        """Each cell's geometry as a shapely Polygon or MultiPolygon (None: no geometry).
+        Needs shapely."""
+        import shapely
+        return shapely.from_wkb(np.array(self._native.grid_geometries(level), dtype=object))
 
 
 class Grids:
@@ -856,12 +867,24 @@ def _grid_of(native) -> Grid:
     return Grid(native, json.loads(native.grid_info()), None)
 
 
+def _check_same_crs(a, b):
+    """Raise ValueError unless CRS strings ``a`` and ``b`` are equal or, by pyproj, the same CRS."""
+    if a == b:
+        return
+    try:
+        from pyproj import CRS
+    except ImportError:
+        raise ValueError(f"grids have different CRS strings ({a}, {b}); install pyproj to compare them") from None
+    if CRS.from_user_input(a) != CRS.from_user_input(b):
+        raise ValueError(f"grids are in different CRSs ({a}, {b})")
+
+
 class Crosswalk:
     """Pairs of overlapping cells of a ``source`` and a ``target`` grid (SPEC §1.7, §3.8):
     ``overlay`` (irregular → irregular) and ``zones`` (regular → irregular) are opened from
     crosswalk files with ``open_crosswalk``; ``resample`` (regular → regular) is derived with
-    ``Crosswalk.resample``. Each serves both directions. Crosswalk files are written with the
-    reference implementation (``gulfo_reference.write_crosswalk``)."""
+    ``Crosswalk.resample``. Each serves both directions. Crosswalk files are written with
+    ``write_crosswalk``."""
 
     def __init__(self, native):
         self._native = native
@@ -876,16 +899,7 @@ class Crosswalk:
         s, t = _native_target(source), _native_target(target)
         if isinstance(s, str) or isinstance(t, str):
             raise TypeError("resample takes open Files, Collections or Grids")
-        cs, ct = json.loads(s.grid_info())["crs"], json.loads(t.grid_info())["crs"]
-        same = cs == ct
-        if not same:
-            try:
-                from pyproj import CRS
-            except ImportError:
-                raise ValueError(f"grids have different CRS strings ({cs}, {ct}); install pyproj to compare them") from None
-            same = CRS.from_user_input(cs) == CRS.from_user_input(ct)
-        if not same:
-            raise ValueError(f"grids are in different CRSs ({cs}, {ct})")
+        _check_same_crs(json.loads(s.grid_info())["crs"], json.loads(t.grid_info())["crs"])
         return cls(_gulfo.resample(s, t, False))
 
     def __enter__(self):
@@ -937,6 +951,107 @@ def open_crosswalk(path, *, grids=None) -> Crosswalk:
     """Open a crosswalk file. ``grids`` (as in ``open``) finds the target grid, and the
     source grid when the file references it."""
     return Crosswalk(_gulfo.open_crosswalk(os.fspath(path), _resolver(grids)))
+
+
+def _input_grid(x, grids):
+    """(grid, file to close or None) for a ``Grid``, an open ``File`` or ``Collection``, or the
+    path of a file that embeds or references one."""
+    if isinstance(x, Grid):
+        return x, None
+    if isinstance(x, (File, Collection)):
+        return x.grid, None
+    f = open(x, grids=grids)
+    return f.grid, f
+
+
+def _overlay_pairs(source: Grid, target: Grid):
+    import shapely
+    sg, tg = source.geometries(0), target.geometries(0)
+    tree = shapely.STRtree(sg)  # cells without geometry aren't indexed
+    ti, si = tree.query(tg, predicate="intersects")
+    area = np.zeros(len(si))
+    step = 1 << 16
+    for i in range(0, len(si), step):
+        area[i : i + step] = shapely.area(shapely.intersection(sg[si[i : i + step]], tg[ti[i : i + step]]))
+    keep = area > 0  # boundary-only touches have no area
+    s, t, area = si[keep], ti[keep], area[keep]
+    order = np.lexsort((t, s))
+    return s[order].astype(np.int32), t[order].astype(np.int32), area[order].astype(np.float64)
+
+
+def _zones(f: File, source: Grid, target: Grid, chunks) -> np.ndarray:
+    """Write the zone array of a regular → irregular crosswalk into ``f``; return pixels per cell."""
+    import shapely
+    a, _, c, _, e, ff = source.transform
+    h, w = source.shape
+    ch, cw = chunks
+    arr = f.create_array("zone", "int32", chunks=(1, ch, cw), fill_value=-1)
+    arr.append({"target": [target.fingerprint]})
+    geoms = target.geometries(0)
+    xs = c + a * (np.arange(w) + 0.5)
+    box = list(target._columns(["xmin", "ymin", "xmax", "ymax"]).values())
+    pixels = np.zeros(target.count, np.int64)
+    mask = source.mask(0)
+    for r0 in range(0, h, ch):
+        r1 = min(h, r0 + ch)
+        ys = ff + e * (np.arange(r0, r1) + 0.5)
+        band = np.full((r1 - r0, w), -1, np.int32)
+        cand = target.cells_in_bbox((xs.min(), ys.min(), xs.max(), ys.max()))
+        for t in np.sort(cand)[::-1]:  # lowest storage index last, so it wins ties on shared boundaries
+            if geoms[t] is None:
+                continue
+            cols = np.flatnonzero((xs >= box[0][t]) & (xs <= box[2][t]))
+            rws = np.flatnonzero((ys >= box[1][t]) & (ys <= box[3][t]))
+            if not len(cols) or not len(rws):
+                continue
+            hit = shapely.intersects_xy(geoms[t], xs[cols][None, :], ys[rws][:, None])
+            rr, cc = np.nonzero(hit)
+            band[rws[rr], cols[cc]] = t
+        if mask is not None:
+            band[~mask[r0:r1]] = -1
+        pixels += np.bincount(band[band >= 0], minlength=len(pixels))
+        arr.write(band[None], entry=0, window_origin=(r0, 0))
+    return pixels
+
+
+def write_crosswalk(path, source, target, *, chunks=(512, 512), attrs=None, grids=None) -> str:
+    """Compute the crosswalk from ``source`` to ``target`` and write it as a crosswalk file
+    (SPEC §3.8). Each is a ``Grid``, an open ``File`` or ``Collection``, or the path of a file
+    that embeds or references a grid (found through ``grids``, as in ``open``).
+
+    - irregular → irregular: an ``overlay`` (pairs of cells and their intersection area);
+    - regular → irregular: ``zones`` (the target cell containing each pixel's centre), in
+      chunks of ``chunks`` (rows, cols); match the data it will be used with.
+
+    The file references the source grid. Each file serves both directions. Regular →
+    regular crosswalks aren't stored (``Crosswalk.resample``). Needs shapely (and pyproj
+    when the CRS strings differ)."""
+    (src, sf), (tgt, tf) = _input_grid(source, grids), _input_grid(target, grids)
+    try:
+        for g in (src, tgt):
+            if g.type == "subset" or not g.fingerprint:
+                raise ValueError("crosswalks are between whole grids as written to files")
+        _check_same_crs(src.crs, tgt.crs)
+        if tgt.type == "regular":
+            raise TypeError("resample crosswalks aren't stored (use Crosswalk.resample); for irregular → regular, "
+                            "write the regular → irregular crosswalk and project with reverse=True")
+        if src.type == "regular":
+            t = src.transform
+            if t[1] or t[3]:
+                raise NotImplementedError("crosswalks need north-up (unrotated) regular grids")
+        path = os.fspath(path)
+        with _create(path, grid_file=src, attrs=attrs) as f:
+            if src.type == "irregular":
+                s, t, area = _overlay_pairs(src, tgt)
+                f._native.set_overlay_crosswalk(tgt.fingerprint, s, t, area)
+            else:
+                pixels = _zones(f, src, tgt, chunks)
+                f._native.set_zones_crosswalk(tgt.fingerprint, "zone", pixels)
+    finally:
+        for x in (sf, tf):
+            if x is not None:
+                x.close()
+    return path
 
 
 # --------------------------------------------------------------------------------------

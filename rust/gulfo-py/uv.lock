@@ -30,6 +30,12 @@ dependencies = [
     { name = "pyarrow" },
 ]
 
+[package.optional-dependencies]
+geo = [
+    { name = "pyproj" },
+    { name = "shapely" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "gulfo-reference" },
@@ -41,7 +47,10 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.0" },
     { name = "polars", specifier = ">=1.0" },
     { name = "pyarrow", specifier = ">=18" },
+    { name = "pyproj", marker = "extra == 'geo'", specifier = ">=3.8" },
+    { name = "shapely", marker = "extra == 'geo'", specifier = ">=2.0" },
 ]
+provides-extras = ["geo"]
 
 [package.metadata.requires-dev]
 dev = [

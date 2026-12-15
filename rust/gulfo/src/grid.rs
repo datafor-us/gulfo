@@ -11,7 +11,7 @@ use crate::codecs::unpack_bits;
 use crate::container::{Ref, Source, read_record, zstd_decompress};
 use crate::error::{Result, bail, format_err, value_err};
 use crate::jcs;
-use crate::table::{self, Table, hex};
+use crate::table::{self, Table, Values, hex};
 use crate::topology::{self, MultiPolygon};
 
 fn sha(b: &[u8]) -> String {
@@ -332,6 +332,19 @@ impl IrregularGrid {
         let faces = cells.column("faces").ok_or_else(|| format_err("cells table has no faces column"))?;
         let arcs = read_record(&*self.src, ref_of(self.entry(level)?, "arcs")?)?;
         topology::decode_faces(faces, &arcs, origin, quantum)
+    }
+
+    /// Geometry of every cell as little-endian WKB (`None` for cells without geometry). A
+    /// topology grid's cells are a Polygon when they have one part, otherwise a MultiPolygon.
+    pub fn geometries_wkb(&self, level: usize) -> Result<Vec<Option<Vec<u8>>>> {
+        if self.geometry_encoding == "topology" {
+            return Ok(self.topology_geometries(level)?.iter().map(|g| g.as_ref().map(topology::to_wkb)).collect());
+        }
+        let t = self.cell_columns(level, Some(&["geometry"]))?;
+        let c = t.column("geometry").ok_or_else(|| format_err("cells table has no geometry column"))?;
+        let Values::Bytes { lens, data } = &c.values else { bail!("geometry column has type {}", c.ty.name()) };
+        let offs = Values::offsets(lens);
+        Ok((0..lens.len()).map(|i| c.is_valid(i).then(|| data[offs[i]..offs[i + 1]].to_vec())).collect())
     }
 
     /// Recompute the fingerprint from the definition and its BLOBs.
