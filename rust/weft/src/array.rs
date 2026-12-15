@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
-use crate::codecs::{self, Pipeline, Selection, decode, encode_best, pipelines_from_json};
+use crate::codecs::{self, Pipeline, Selection, decode, decode_box, encode_best, pipelines_from_json};
 use crate::container::{
     Ref, Source, Writer, chunk_payload, parse_chunk_payload, parse_slice_payload, read_record, slice_payload, zstd_decompress,
 };
@@ -427,6 +427,15 @@ struct Block {
     data: NdArray,
 }
 
+/// A block, masked and encoded: (pipeline, bytes), or None for a whole chunk of fill.
+struct Encoded {
+    coords: Vec<usize>,
+    start: Option<Vec<usize>>,
+    shape: Vec<usize>,
+    fill: bool,
+    enc: Option<(usize, Vec<u8>)>,
+}
+
 type IrregularTiles = HashMap<usize, (Vec<Vec<usize>>, Vec<i32>, Vec<f64>)>;
 
 /// An array of a file: dims (entry, *named axes, *spatial).
@@ -452,6 +461,9 @@ pub struct Array {
     /// The array's manifest entry as read or last committed.
     pub meta: Value,
     pub grid: Arc<Grid>,
+    /// Threads that decode and encode this array's chunks (1: none); `File::set_workers`
+    /// sets it for every array of a file.
+    pub workers: usize,
     src: Arc<dyn Source>,
     writer: Option<Arc<Writer>>,
     catalog_ref: Option<Ref>,
@@ -537,6 +549,7 @@ impl Array {
             src,
             writer: None,
             lv: Mutex::new(lv),
+            workers: crate::pool::default_workers(),
             catalog: None,
             cov: None,
             schema_written: true,
@@ -616,6 +629,7 @@ impl Array {
             catalog_ref: None,
             coverage_ref: None,
             lv: Mutex::new((0..=levels).map(|_| Level::default()).collect()),
+            workers: crate::pool::default_workers(),
             catalog: Some(Table::default()),
             cov: Some(Vec::new()),
             schema_written: false,
@@ -874,6 +888,55 @@ impl Array {
         Ok(out)
     }
 
+    /// `region` ((start, stop) per axis) of chunk `coords`: its CHNK record (or fill) with the
+    /// parts of its SLCE records inside the region applied. Filters are undone only where the
+    /// region needs them (see `codecs::decode_box`).
+    pub(crate) fn assemble_box(
+        &self,
+        coords: &[usize],
+        level: usize,
+        base: Option<Ref>,
+        slices: &[SliceRef],
+        region: &[(usize, usize)],
+    ) -> Result<NdArray> {
+        let shape: Vec<usize> = region.iter().map(|r| r.1 - r.0).collect();
+        let cshape = self.chunk_shape(coords, level);
+        let mut out = match base {
+            Some(r) => {
+                let payload = read_record(&*self.src, r)?;
+                let (key, pidx, data) = parse_chunk_payload(&payload)?;
+                self.check_key(&key, coords, level, "chunk")?;
+                decode_box(data, self.pipeline(pidx)?, self.dtype, &cshape, region)?
+            }
+            None => NdArray::full(self.dtype, &shape, self.fill_value),
+        };
+        for s in slices {
+            let payload = read_record(&*self.src, s.record)?;
+            let sp = parse_slice_payload(&payload)?;
+            self.check_key(&sp.key, coords, level, "slice")?;
+            if sp.box_start.len() != region.len() || sp.box_shape.len() != region.len() {
+                bail!("slice box has {} dimensions, expected {}", sp.box_start.len(), region.len());
+            }
+            if (0..region.len()).any(|a| sp.box_start[a] + sp.box_shape[a] > cshape[a]) {
+                bail!("slice box {:?} at {:?} outside chunk shape {cshape:?}", sp.box_shape, sp.box_start);
+            }
+            // the overlap of the slice and the region, relative to the slice
+            let sub: Vec<(usize, usize)> = (0..region.len())
+                .map(|a| {
+                    let (s0, n) = (sp.box_start[a], sp.box_shape[a]);
+                    (region[a].0.max(s0).saturating_sub(s0), region[a].1.min(s0 + n).saturating_sub(s0))
+                })
+                .collect();
+            if sub.iter().any(|r| r.0 >= r.1) {
+                continue;
+            }
+            let b = decode_box(sp.data, self.pipeline(sp.pipeline)?, self.dtype, &sp.box_shape, &sub)?;
+            let at: Vec<usize> = (0..region.len()).map(|a| sp.box_start[a] + sub[a].0 - region[a].0).collect();
+            out.paste(&b, &at)?;
+        }
+        Ok(out)
+    }
+
     /// Read a whole level.
     pub fn read(&self, level: usize) -> Result<NdArray> {
         let idx: Vec<Vec<usize>> = self.shape(level).iter().map(|&n| (0..n).collect()).collect();
@@ -901,8 +964,8 @@ impl Array {
         if idx.iter().any(Vec::is_empty) {
             return Ok(());
         }
-        // per dimension: (chunk, positions in out, positions in the chunk)
-        type Groups = Vec<(usize, Vec<usize>, Vec<usize>)>;
+        // per dimension: (chunk, positions in out, positions in the chunk's box, the box)
+        type Groups = Vec<(usize, Vec<usize>, Vec<usize>, (usize, usize))>;
         let mut per_axis: Vec<Groups> = Vec::new();
         for (ax, (pos, to)) in idx.iter().zip(dest).enumerate() {
             let mut m: BTreeMap<usize, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
@@ -915,32 +978,49 @@ impl Array {
                 e.0.push(to.as_ref().map_or(j, |t| t[j]));
                 e.1.push(p - c * self.chunks[ax]);
             }
-            per_axis.push(m.into_iter().map(|(c, (o, l))| (c, o, l)).collect());
+            per_axis.push(
+                m.into_iter()
+                    .map(|(c, (o, l))| {
+                        let (lo, hi) = (*l.iter().min().unwrap(), l.iter().max().unwrap() + 1);
+                        (c, o, l.into_iter().map(|x| x - lo).collect(), (lo, hi))
+                    })
+                    .collect(),
+            );
         }
         let nd = per_axis.len();
-        let mut odo = vec![0usize; nd];
-        loop {
-            let coords: Vec<usize> = (0..nd).map(|a| per_axis[a][odo[a]].0).collect();
-            let (base, slices) = self.chunk_records(&coords, level)?;
-            if base.is_some() || !slices.is_empty() {
-                let chunk = self.assemble(&coords, level, base, &slices)?;
-                let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][odo[a]].2.clone()).collect();
-                let outpos: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][odo[a]].1.clone()).collect();
-                chunk.scatter_into(&local, out, &outpos)?;
-            }
-            let mut a = nd;
+        // the box around the positions asked for in each chunk is decoded on the workers and
+        // copied into `out` in order
+        let decode = |(coords, base, slices, at): (Vec<usize>, Option<Ref>, Vec<SliceRef>, Vec<usize>)| {
+            let region: Vec<(usize, usize)> = (0..nd).map(|a| per_axis[a][at[a]].3).collect();
+            Ok((self.assemble_box(&coords, level, base, &slices, &region)?, at))
+        };
+        let place = |(part, at): (NdArray, Vec<usize>)| {
+            let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].2.clone()).collect();
+            let outpos: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].1.clone()).collect();
+            part.scatter_into(&local, out, &outpos)
+        };
+        crate::pool::ordered(self.workers, decode, place, |push| {
+            let mut odo = vec![0usize; nd];
             loop {
-                if a == 0 {
-                    return Ok(());
+                let coords: Vec<usize> = (0..nd).map(|a| per_axis[a][odo[a]].0).collect();
+                let (base, slices) = self.chunk_records(&coords, level)?;
+                if base.is_some() || !slices.is_empty() {
+                    push((coords, base, slices, odo.clone()))?;
                 }
-                a -= 1;
-                odo[a] += 1;
-                if odo[a] < per_axis[a].len() {
-                    break;
+                let mut a = nd;
+                loop {
+                    if a == 0 {
+                        return Ok(());
+                    }
+                    a -= 1;
+                    odo[a] += 1;
+                    if odo[a] < per_axis[a].len() {
+                        break;
+                    }
+                    odo[a] = 0;
                 }
-                odo[a] = 0;
             }
-        }
+        })
     }
 
     // --- writing ----------------------------------------------------------------------
@@ -1194,24 +1274,33 @@ impl Array {
         }
     }
 
-    /// Mask, encode and store one block: whole chunks as CHNK records (encoded with every
-    /// pipeline), parts of chunks as SLCE records (the first pipeline that applies). Returns
-    /// whether a slice was written.
-    fn store_block(&self, level: usize, b: Block) -> Result<bool> {
+    /// Mask and encode one block: a whole chunk with every pipeline (nothing if it is all
+    /// fill), part of a chunk with the first pipeline that applies. Runs on the workers.
+    fn encode_block(&self, level: usize, b: Block) -> Result<Encoded> {
         let Block { coords, start: box_start, data: mut block } = b;
         let bounds = self.chunk_bounds(&coords, level);
         let origin: Vec<usize> = bounds.iter().enumerate().map(|(i, (a, _))| a + box_start.as_ref().map_or(0, |s| s[i])).collect();
         self.apply_mask(&mut block, &origin, level);
         let fill = self.is_all_fill(&block);
-        let w = self.writer()?;
         let pipelines = self.pipelines.as_deref().ok_or_else(|| format_err("no pipelines chosen"))?;
+        let enc = match &box_start {
+            None if fill => None,
+            None => Some(encode_best(&block.data, &block.shape, pipelines, self.codec_selection)?),
+            Some(_) => Some(encode_best(&block.data, &block.shape, pipelines, Selection::First)?),
+        };
+        Ok(Encoded { coords, start: box_start, shape: block.shape, fill, enc })
+    }
+
+    /// Store an encoded block: whole chunks as CHNK records, parts of chunks as SLCE records.
+    /// Runs on the calling thread, in chunk order. Returns whether a slice was written.
+    fn store_encoded(&self, level: usize, b: Encoded) -> Result<bool> {
+        let Encoded { coords, start, shape, fill, enc } = b;
+        let w = self.writer()?;
         let c32 = |v: &[usize]| v.iter().map(|&x| x as u32).collect::<Vec<u32>>();
-        let Some(bs) = box_start else {
-            let r = if fill {
-                Ref::new(0, 0)
-            } else {
-                let (i, enc) = encode_best(&block.data, &block.shape, pipelines, self.codec_selection)?;
-                w.write_record(b"CHNK", &chunk_payload(self.id, level as u8, &c32(&coords), i as u8, &enc))?
+        let Some(bs) = start else {
+            let r = match enc {
+                None => Ref::new(0, 0),
+                Some((i, enc)) => w.write_record(b"CHNK", &chunk_payload(self.id, level as u8, &c32(&coords), i as u8, &enc))?,
             };
             self.with_page(level, coords[0], false, |p| p.set_chunk(&coords, r))?;
             return Ok(false);
@@ -1219,22 +1308,34 @@ impl Array {
         if fill && self.with_page(level, coords[0], false, |p| p.chunk_len(&coords[1..]) == 0 && !p.has(&coords))? {
             return Ok(false); // nothing stored there yet, and nothing to store
         }
-        let (i, enc) = encode_best(&block.data, &block.shape, pipelines, Selection::First)?;
-        let payload = slice_payload(self.id, level as u8, &c32(&coords), &c32(&bs), &c32(&block.shape), i as u8, &enc);
+        let (i, enc) = enc.unwrap();
+        let payload = slice_payload(self.id, level as u8, &c32(&coords), &c32(&bs), &c32(&shape), i as u8, &enc);
         let r = w.write_record(b"SLCE", &payload)?;
-        self.with_page(level, coords[0], false, |p| p.add_slice(&coords, &bs, &block.shape, r))?;
+        self.with_page(level, coords[0], false, |p| p.add_slice(&coords, &bs, &shape, r))?;
         Ok(true)
     }
 
-    fn write_region(&mut self, data: &NdArray, start: &[usize], level: usize) -> Result<()> {
+    /// Encode the blocks of a region on the workers and store them in chunk order; returns
+    /// the chunks given slices.
+    fn store_region(&self, data: &NdArray, start: &[usize], level: usize) -> Result<Vec<Vec<usize>>> {
         let mut sliced = Vec::new();
-        self.blocks(data, start, level, |a, b| {
-            let coords = b.coords.clone();
-            if a.store_block(level, b)? {
-                sliced.push(coords);
-            }
-            Ok(())
-        })?;
+        crate::pool::ordered(
+            self.workers,
+            |b| self.encode_block(level, b),
+            |e: Encoded| {
+                let coords = e.coords.clone();
+                if self.store_encoded(level, e)? {
+                    sliced.push(coords);
+                }
+                Ok(())
+            },
+            |push| self.blocks(data, start, level, |_, b| push(b)),
+        )?;
+        Ok(sliced)
+    }
+
+    fn write_region(&mut self, data: &NdArray, start: &[usize], level: usize) -> Result<()> {
+        let sliced = self.store_region(data, start, level)?;
         self.sliced.extend(sliced.into_iter().map(|c| (level, c)));
         Ok(())
     }
@@ -1318,8 +1419,10 @@ impl Array {
             let rngs: Vec<Vec<usize>> = hull.iter().map(|&(lo, hi)| (lo..hi).collect()).collect();
             let starts: Vec<usize> = hull.iter().map(|h| h.0).collect();
             for level in 1..=self.levels {
+                let tiles = self.overview_tiles(level, &mut irr)?;
                 let mut sliced = Vec::new();
-                for (origin, below, size) in self.overview_tiles(level, &mut irr)? {
+                // tiles are aggregated and encoded on the workers and stored in order
+                let tile = |(origin, below, size): (Vec<usize>, Vec<Vec<usize>>, Vec<usize>)| -> Result<Vec<Encoded>> {
                     let mut tstart = starts.clone();
                     tstart.extend(&origin);
                     let agg = if below.iter().any(Vec::is_empty) {
@@ -1347,14 +1450,23 @@ impl Array {
                             }
                         }
                     };
+                    let mut out = Vec::new();
                     self.blocks(&agg, &tstart, level, |a, b| {
-                        let coords = b.coords.clone();
-                        if a.store_block(level, b)? {
-                            sliced.push(coords);
-                        }
+                        out.push(a.encode_block(level, b)?);
                         Ok(())
                     })?;
-                }
+                    Ok(out)
+                };
+                let store = |encoded: Vec<Encoded>| {
+                    for e in encoded {
+                        let coords = e.coords.clone();
+                        if self.store_encoded(level, e)? {
+                            sliced.push(coords);
+                        }
+                    }
+                    Ok(())
+                };
+                crate::pool::ordered(self.workers, tile, store, |push| tiles.into_iter().try_for_each(push))?;
                 self.sliced.extend(sliced.into_iter().map(|c| (level, c)));
             }
         }

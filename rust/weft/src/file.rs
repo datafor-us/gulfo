@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 
 use crate::array::{Array, ArraySpec};
-use crate::compact::{Merge, compact};
+use crate::compact::{Merge, compact_with};
 use crate::container::{
     FileSource, HEADER_SIZE, Header, Ref, Source, TRAILER_SIZE, VERSION, Writer, dumps, journal_path, read_manifest, read_record,
     replay_journal, unpack_header,
@@ -252,6 +252,7 @@ pub struct File {
     /// Compact in place on `close` (merging full chunks only) when a chunk this session
     /// wrote slices into is now full.
     pub merge_full: bool,
+    workers: usize,
     grid_def: Value,
     attrs: Value,
     crosswalk: Option<Value>,
@@ -288,6 +289,7 @@ impl File {
             arrays,
             compact_threshold: None,
             merge_full: false,
+            workers: crate::pool::default_workers(),
             grid_def: gdef,
             src,
             writer: None,
@@ -380,6 +382,7 @@ impl File {
             arrays: Vec::new(),
             compact_threshold: None,
             merge_full: false,
+            workers: crate::pool::default_workers(),
             grid_def,
             attrs: if attrs.is_null() { json!({}) } else { attrs },
             crosswalk: None,
@@ -431,6 +434,20 @@ impl File {
         self.writer.clone().ok_or_else(|| crate::Error::Io(std::io::Error::other("file is not open for writing")))
     }
 
+    /// Threads that decode and encode chunks (default `default_workers()`).
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// Set the threads that decode and encode chunks, for every array (1: none). Files
+    /// are the same whatever the number.
+    pub fn set_workers(&mut self, n: usize) {
+        self.workers = n.max(1);
+        for a in &mut self.arrays {
+            a.workers = self.workers;
+        }
+    }
+
     /// Define a new array with dims (entry, *axes, *spatial).
     pub fn create_array(&mut self, name: &str, spec: ArraySpec) -> Result<&mut Array> {
         let w = self.writer()?;
@@ -438,7 +455,8 @@ impl File {
             return Err(value_err(format!("array {name:?} exists")));
         }
         let id = u16::try_from(self.arrays.len()).map_err(|_| value_err("too many arrays"))?;
-        let a = Array::create(name, id, spec, self.grid.clone(), w)?;
+        let mut a = Array::create(name, id, spec, self.grid.clone(), w)?;
+        a.workers = self.workers;
         self.arrays.push(a);
         Ok(self.arrays.last_mut().unwrap())
     }
@@ -511,10 +529,10 @@ impl File {
             Grid::Subset(s) => s.grid.clone(),
             _ => self.grid.clone(),
         };
-        let path = self.path.clone();
+        let (path, workers) = (self.path.clone(), self.workers);
         drop(self);
         if go {
-            compact(&path, None, 0.01, Merge::Full, &Grids::new(vec![GridSource::Grid(full)]))?;
+            compact_with(&path, None, 0.01, Merge::Full, &Grids::new(vec![GridSource::Grid(full)]), workers)?;
         }
         Ok(())
     }

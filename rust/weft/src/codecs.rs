@@ -4,7 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::container::zstd_decompress;
-use crate::data::{DType, Data};
+use crate::data::{DType, Data, Element, NdArray, strides};
 use crate::error::{Result, bail, format_err};
 
 /// One pipeline step.
@@ -151,6 +151,92 @@ pub fn pipelines_from_json(v: Option<&Value>) -> Result<Vec<Pipeline>> {
 
 /// Decode an array of `shape` and `dtype` encoded with `p`.
 pub fn decode(b: &[u8], p: &Pipeline, dtype: DType, shape: &[usize]) -> Result<Data> {
+    let (mut a, sides, dtypes) = decode_serialized(b, p, dtype, shape, None)?;
+    for (i, s) in p.filters.iter().enumerate().rev() {
+        a = match s {
+            Step::Delta { axis } => {
+                check_axis(*axis, shape)?;
+                undo_running(a, shape, *axis, Running::Add)?
+            }
+            Step::Xor { axis } => {
+                check_axis(*axis, shape)?;
+                xor_to_float(undo_running(a, shape, *axis, Running::Xor)?, dtypes[i])?
+            }
+            Step::Decimal { exponent, .. } => {
+                let Data::Int64(v) = a else { bail!("decimal expects int64") };
+                decimal_decode(&v, *exponent, dtypes[i], sides[i])?
+            }
+            _ => unreachable!(),
+        };
+    }
+    Ok(a)
+}
+
+/// Decode the region `region` ((start, stop) per axis) of an array of `shape`. The serializer
+/// still decodes everything, but running filters (delta, xor) are undone only where the
+/// region needs them: along their axis, the positions up to the region's end; for a single
+/// position that is a reduction instead of a running total. Other filters are undone on the
+/// whole array.
+pub fn decode_box(b: &[u8], p: &Pipeline, dtype: DType, shape: &[usize], region: &[(usize, usize)]) -> Result<NdArray> {
+    if region.len() != shape.len() || region.iter().zip(shape).any(|(r, &n)| r.0 >= r.1 || r.1 > n) {
+        bail!("region {region:?} outside shape {shape:?}");
+    }
+    let bshape: Vec<usize> = region.iter().map(|r| r.1 - r.0).collect();
+    let whole = bshape == shape;
+    if whole || !p.filters.iter().all(|s| matches!(s, Step::Delta { .. } | Step::Xor { .. })) {
+        let a = NdArray::new(shape.to_vec(), decode(b, p, dtype, shape)?)?;
+        return if whole { Ok(a) } else { a.extract(&region.iter().map(|r| r.0).collect::<Vec<_>>(), &bshape) };
+    }
+    // want[i]: the region undoing filter i produces; undoing filter i needs want[i + 1]
+    let mut want = vec![region.to_vec()];
+    for s in &p.filters {
+        let mut w = want.last().unwrap().clone();
+        let (Step::Delta { axis } | Step::Xor { axis }) = s else { unreachable!() };
+        check_axis(*axis, shape)?;
+        w[*axis].0 = 0;
+        want.push(w);
+    }
+    // the serialized values up to the last one that want[n] holds
+    let st = strides(shape);
+    let prefix = 1 + want.last().unwrap().iter().zip(&st).map(|(r, s)| (r.1 - 1) * s).sum::<usize>();
+    let (mut a, _, dtypes) = decode_serialized(b, p, dtype, shape, Some(prefix))?;
+    if p.filters.is_empty() {
+        return NdArray::new(bshape, crop(&a, shape, region));
+    }
+    // `a` covers want[i + 1] of the chunk (all of it, at first)
+    let mut cur: Vec<(usize, usize)> = shape.iter().map(|&n| (0, n)).collect();
+    for (i, s) in p.filters.iter().enumerate().rev() {
+        let cshape: Vec<usize> = cur.iter().map(|r| r.1 - r.0).collect();
+        let rel: Vec<(usize, usize)> = want[i].iter().zip(&cur).map(|(w, c)| (w.0 - c.0, w.1 - c.0)).collect();
+        a = match s {
+            Step::Delta { axis } => running_region(&a, &cshape, *axis, &rel, Running::Add)?,
+            Step::Xor { axis } => xor_to_float(running_region(&a, &cshape, *axis, &rel, Running::Xor)?, dtypes[i])?,
+            _ => unreachable!(),
+        };
+        cur = want[i].clone();
+    }
+    NdArray::new(bshape, a)
+}
+
+fn xor_to_float(u: Data, dtype: DType) -> Result<Data> {
+    Ok(match (u, dtype) {
+        (Data::UInt32(v), DType::Float32) => Data::Float32(v.into_iter().map(f32::from_bits).collect()),
+        (Data::UInt64(v), DType::Float64) => Data::Float64(v.into_iter().map(f64::from_bits).collect()),
+        _ => bail!("xor applies to float32 and float64 only"),
+    })
+}
+
+/// Side data, compressors and serializer undone: the serialized values (only the first
+/// `prefix` of them, if given: pcodec stops decoding there), each filter's side data, and the
+/// dtype after each filter.
+#[allow(clippy::type_complexity)]
+fn decode_serialized<'a>(
+    b: &'a [u8],
+    p: &Pipeline,
+    dtype: DType,
+    shape: &[usize],
+    prefix: Option<usize>,
+) -> Result<(Data, Vec<Option<&'a [u8]>>, Vec<DType>)> {
     let n: usize = shape.iter().product();
     // side data comes first, in filter order (SPEC §5)
     let mut sides: Vec<Option<&[u8]>> = vec![None; p.filters.len()];
@@ -168,52 +254,45 @@ pub fn decode(b: &[u8], p: &Pipeline, dtype: DType, shape: &[usize]) -> Result<D
             pos += 4 + len;
         }
     }
+    let dtypes = p.dtypes(dtype)?;
+    let ser = *dtypes.last().unwrap();
+    // with the bytes serializer, every compressor stage holds n values' bytes (a last
+    // shuffle can stop at the prefix)
+    let size = matches!(p.serializer, Step::Bytes).then_some(n * ser.size());
+    let want = prefix.unwrap_or(n);
     let mut bytes: std::borrow::Cow<[u8]> = std::borrow::Cow::Borrowed(&b[pos..]);
-    for s in p.compressors.iter().rev() {
+    for (k, s) in p.compressors.iter().enumerate().rev() {
         bytes = std::borrow::Cow::Owned(match s {
-            Step::Zstd { .. } => zstd_decompress(&bytes)?,
-            Step::Shuffle { element_size } => unshuffle(&bytes, *element_size),
+            Step::Zstd { .. } => match size {
+                Some(m) => zstd::bulk::decompress(&bytes, m).map_err(|e| format_err(format!("zstd: {e}")))?,
+                None => zstd_decompress(&bytes)?,
+            },
+            Step::Shuffle { element_size } => {
+                // a last shuffle by the value size: read the values straight from the planes
+                if k == 0 && size == Some(bytes.len()) && *element_size == ser.size() {
+                    if let Some(a) = unshuffle_values(&bytes, ser, want) {
+                        return Ok((a, sides, dtypes));
+                    }
+                }
+                unshuffle(&bytes, *element_size)
+            }
             _ => unreachable!(),
         });
     }
-    let dtypes = p.dtypes(dtype)?;
-    let ser = *dtypes.last().unwrap();
-    let mut a = match p.serializer {
+    let a = match p.serializer {
         Step::Bytes => {
             if bytes.len() != n * ser.size() {
                 bail!("chunk holds {} bytes, expected {} {} values", bytes.len(), n, ser.name());
             }
-            Data::from_le_bytes(ser, &bytes)?
+            Data::from_le_bytes(ser, &bytes[..want * ser.size()])?
         }
-        Step::Pcodec { .. } => pcodec_decode(&bytes, ser)?,
+        Step::Pcodec { .. } => pcodec_decode(&bytes, ser, n, prefix)?,
         _ => unreachable!(),
     };
-    if a.len() != n {
-        bail!("decoded {} values, expected {n}", a.len());
+    if a.len() != want {
+        bail!("decoded {} values, expected {want}", a.len());
     }
-    for (i, s) in p.filters.iter().enumerate().rev() {
-        a = match s {
-            Step::Delta { axis } => {
-                check_axis(*axis, shape)?;
-                undo_running(a, shape, *axis, Running::Add)?
-            }
-            Step::Xor { axis } => {
-                check_axis(*axis, shape)?;
-                let u = undo_running(a, shape, *axis, Running::Xor)?;
-                match (u, dtypes[i]) {
-                    (Data::UInt32(v), DType::Float32) => Data::Float32(v.into_iter().map(f32::from_bits).collect()),
-                    (Data::UInt64(v), DType::Float64) => Data::Float64(v.into_iter().map(f64::from_bits).collect()),
-                    _ => bail!("xor applies to float32 and float64 only"),
-                }
-            }
-            Step::Decimal { exponent, .. } => {
-                let Data::Int64(v) = a else { bail!("decimal expects int64") };
-                decimal_decode(&v, *exponent, dtypes[i], sides[i])?
-            }
-            _ => unreachable!(),
-        };
-    }
-    Ok(a)
+    Ok((a, sides, dtypes))
 }
 
 fn check_axis(axis: usize, shape: &[usize]) -> Result<()> {
@@ -223,19 +302,50 @@ fn check_axis(axis: usize, shape: &[usize]) -> Result<()> {
     Ok(())
 }
 
-fn pcodec_decode(b: &[u8], dtype: DType) -> Result<Data> {
-    fn go<T: pco::data_types::Number>(b: &[u8]) -> Result<Vec<T>> {
-        pco::standalone::simple_decompress::<T>(b).map_err(|e| format_err(format!("pcodec: {e}")))
+/// Decode `n` pcodec values, or only the first `prefix` of them: pcodec decodes in batches,
+/// and stops once it has them.
+fn pcodec_decode(b: &[u8], dtype: DType, n: usize, prefix: Option<usize>) -> Result<Data> {
+    fn go<T: pco::data_types::Number + Default>(b: &[u8], n: usize, prefix: Option<usize>) -> Result<Vec<T>> {
+        let err = |e: pco::errors::PcoError| format_err(format!("pcodec: {e}"));
+        let Some(want) = prefix.filter(|&w| w < n) else {
+            return pco::standalone::simple_decompress::<T>(b).map_err(err);
+        };
+        use pco::standalone::{DecompressorItem, FileDecompressor};
+        let (fd, mut src) = FileDecompressor::new(b).map_err(err)?;
+        // reads are whole batches of 256 (or the rest of a pcodec chunk), so leave room for one
+        let mut out = vec![T::default(); n.min(want + 256)];
+        let mut got = 0;
+        while got < want {
+            let DecompressorItem::Chunk(mut cd) = fd.chunk_decompressor::<T, _>(src).map_err(err)? else {
+                bail!("pcodec: {got} values, expected {n}");
+            };
+            let mut left = cd.n();
+            while got < want && left > 0 {
+                let k = left.min((want - got).next_multiple_of(256));
+                if got + k > out.len() {
+                    bail!("pcodec: more than {n} values");
+                }
+                let r = cd.read(&mut out[got..got + k]).map_err(err)?;
+                if r.n_processed == 0 {
+                    bail!("pcodec: no progress");
+                }
+                got += r.n_processed;
+                left -= r.n_processed;
+            }
+            src = cd.into_src();
+        }
+        out.truncate(want);
+        Ok(out)
     }
     Ok(match dtype {
-        DType::Int16 => Data::Int16(go(b)?),
-        DType::Int32 => Data::Int32(go(b)?),
-        DType::Int64 => Data::Int64(go(b)?),
-        DType::UInt16 => Data::UInt16(go(b)?),
-        DType::UInt32 => Data::UInt32(go(b)?),
-        DType::UInt64 => Data::UInt64(go(b)?),
-        DType::Float32 => Data::Float32(go(b)?),
-        DType::Float64 => Data::Float64(go(b)?),
+        DType::Int16 => Data::Int16(go(b, n, prefix)?),
+        DType::Int32 => Data::Int32(go(b, n, prefix)?),
+        DType::Int64 => Data::Int64(go(b, n, prefix)?),
+        DType::UInt16 => Data::UInt16(go(b, n, prefix)?),
+        DType::UInt32 => Data::UInt32(go(b, n, prefix)?),
+        DType::UInt64 => Data::UInt64(go(b, n, prefix)?),
+        DType::Float32 => Data::Float32(go(b, n, prefix)?),
+        DType::Float64 => Data::Float64(go(b, n, prefix)?),
         _ => bail!("pcodec supports 16-, 32- and 64-bit numbers only"),
     })
 }
@@ -246,13 +356,42 @@ pub fn unshuffle(src: &[u8], s: usize) -> Vec<u8> {
     let n = src.len() / s;
     let mut out = vec![0u8; src.len()];
     out[n * s..].copy_from_slice(&src[n * s..]);
-    for k in 0..s {
-        let plane = &src[k * n..(k + 1) * n];
-        for (i, &b) in plane.iter().enumerate() {
-            out[i * s + k] = b;
+    // elements in blocks, so the planes' reads and the output stay in cache
+    const BLOCK: usize = 4096;
+    for (blk, o) in out[..n * s].chunks_mut(BLOCK * s).enumerate() {
+        let i0 = blk * BLOCK;
+        for k in 0..s {
+            let plane = &src[k * n + i0..k * n + i0 + o.len() / s];
+            for (e, &b) in o.chunks_exact_mut(s).zip(plane) {
+                e[k] = b;
+            }
         }
     }
     out
+}
+
+/// The first `m` values of `ser` (of 2, 4 or 8 bytes) from shuffled bytes `src`, which hold
+/// whole values only; None for other sizes.
+fn unshuffle_values(src: &[u8], ser: DType, m: usize) -> Option<Data> {
+    fn go<T: Element, const S: usize>(src: &[u8], m: usize) -> Vec<T> {
+        let n = src.len() / S;
+        let planes: [&[u8]; S] = std::array::from_fn(|k| &src[k * n..k * n + m]);
+        (0..m).map(|i| T::read_le(&std::array::from_fn::<u8, S, _>(|k| planes[k][i]))).collect()
+    }
+    if src.len() % ser.size() != 0 || m > src.len() / ser.size() {
+        return None;
+    }
+    Some(match ser {
+        DType::Int16 => Data::Int16(go::<_, 2>(src, m)),
+        DType::UInt16 => Data::UInt16(go::<_, 2>(src, m)),
+        DType::Int32 => Data::Int32(go::<_, 4>(src, m)),
+        DType::UInt32 => Data::UInt32(go::<_, 4>(src, m)),
+        DType::Float32 => Data::Float32(go::<_, 4>(src, m)),
+        DType::Int64 => Data::Int64(go::<_, 8>(src, m)),
+        DType::UInt64 => Data::UInt64(go::<_, 8>(src, m)),
+        DType::Float64 => Data::Float64(go::<_, 8>(src, m)),
+        _ => return None,
+    })
 }
 
 /// The byte shuffle.
@@ -347,6 +486,100 @@ fn undo_running(a: Data, shape: &[usize], axis: usize, op: Running) -> Result<Da
         }
         a => bail!("running filter on {} values", a.dtype().name()),
     })
+}
+
+/// Undo a running filter along `axis` of `a` (of `shape`) for `region` of it, whose start
+/// along `axis` is reached from position 0: one pass over the positions up to the region's
+/// end, keeping the running value of each element of the region's cross-section.
+fn running_region(a: &Data, shape: &[usize], axis: usize, region: &[(usize, usize)], op: Running) -> Result<Data> {
+    fn go<T: RunningOp>(src: &[T], shape: &[usize], axis: usize, region: &[(usize, usize)], op: Running) -> Vec<T> {
+        let nd = shape.len();
+        let st = strides(shape);
+        // start offsets of the runs (along the last axis) that make up the cross-section
+        let (inner, run) = if axis + 1 < nd {
+            (region_offsets(&region[axis + 1..nd - 1], &st[axis + 1..nd - 1], region[nd - 1].0), region[nd - 1].1 - region[nd - 1].0)
+        } else {
+            (vec![0], 1)
+        };
+        let outer = region_offsets(&region[..axis], &st[..axis], 0);
+        let (lo, hi) = region[axis];
+        let mut out = Vec::with_capacity(outer.len() * (hi - lo) * inner.len() * run);
+        let mut acc: Vec<T> = Vec::with_capacity(inner.len() * run);
+        for &o in &outer {
+            acc.clear();
+            for j in 0..hi {
+                let base = o + j * st[axis];
+                if j == 0 {
+                    for &r in &inner {
+                        acc.extend_from_slice(&src[base + r..base + r + run]);
+                    }
+                } else {
+                    for (k, &r) in inner.iter().enumerate() {
+                        let (dst, row) = (&mut acc[k * run..(k + 1) * run], &src[base + r..base + r + run]);
+                        match op {
+                            Running::Add => dst.iter_mut().zip(row).for_each(|(d, &v)| *d = d.add(v)),
+                            Running::Xor => dst.iter_mut().zip(row).for_each(|(d, &v)| *d = d.xor(v)),
+                        }
+                    }
+                }
+                if j >= lo {
+                    out.extend_from_slice(&acc);
+                }
+            }
+        }
+        out
+    }
+    Ok(match a {
+        Data::Int8(v) => Data::Int8(go(v, shape, axis, region, op)),
+        Data::Int16(v) => Data::Int16(go(v, shape, axis, region, op)),
+        Data::Int32(v) => Data::Int32(go(v, shape, axis, region, op)),
+        Data::Int64(v) => Data::Int64(go(v, shape, axis, region, op)),
+        Data::UInt8(v) => Data::UInt8(go(v, shape, axis, region, op)),
+        Data::UInt16(v) => Data::UInt16(go(v, shape, axis, region, op)),
+        Data::UInt32(v) => Data::UInt32(go(v, shape, axis, region, op)),
+        Data::UInt64(v) => Data::UInt64(go(v, shape, axis, region, op)),
+        a => bail!("running filter on {} values", a.dtype().name()),
+    })
+}
+
+/// `region` of `a`, which holds (at least) the values of `shape` up to the region's last.
+fn crop(a: &Data, shape: &[usize], region: &[(usize, usize)]) -> Data {
+    fn go<T: Copy>(src: &[T], shape: &[usize], region: &[(usize, usize)]) -> Vec<T> {
+        let nd = shape.len();
+        let st = strides(shape);
+        let (lo, hi) = region[nd - 1];
+        let rows = region_offsets(&region[..nd - 1], &st[..nd - 1], lo);
+        let mut out = Vec::with_capacity(rows.len() * (hi - lo));
+        for r in rows {
+            out.extend_from_slice(&src[r..r + hi - lo]);
+        }
+        out
+    }
+    if shape.is_empty() {
+        return a.clone();
+    }
+    match a {
+        Data::Bool(v) => Data::Bool(go(v, shape, region)),
+        Data::Int8(v) => Data::Int8(go(v, shape, region)),
+        Data::Int16(v) => Data::Int16(go(v, shape, region)),
+        Data::Int32(v) => Data::Int32(go(v, shape, region)),
+        Data::Int64(v) => Data::Int64(go(v, shape, region)),
+        Data::UInt8(v) => Data::UInt8(go(v, shape, region)),
+        Data::UInt16(v) => Data::UInt16(go(v, shape, region)),
+        Data::UInt32(v) => Data::UInt32(go(v, shape, region)),
+        Data::UInt64(v) => Data::UInt64(go(v, shape, region)),
+        Data::Float32(v) => Data::Float32(go(v, shape, region)),
+        Data::Float64(v) => Data::Float64(go(v, shape, region)),
+    }
+}
+
+/// The offsets (from `base`) of every point of `region` with `strides`, in row-major order.
+fn region_offsets(region: &[(usize, usize)], strides: &[usize], base: usize) -> Vec<usize> {
+    let mut offs = vec![base];
+    for (r, &s) in region.iter().zip(strides) {
+        offs = offs.iter().flat_map(|&o| (r.0..r.1).map(move |i| o + i * s)).collect();
+    }
+    offs
 }
 
 /// `10^e` as Python's `10.0 ** e` computes it (C `pow`).
@@ -823,6 +1056,57 @@ mod tests {
         let mut v: Vec<i32> = vec![1, 1, 1, 1, 1, 1];
         accumulate(&mut v, &[2, 3], 0, Running::Add);
         assert_eq!(v, vec![1, 1, 1, 2, 2, 2]);
+    }
+
+    #[test]
+    fn decode_box_matches_decode() {
+        let mut seed = 12345u64;
+        let mut rnd = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let pipes = [
+            (DType::Int32, json!([{"name": "delta", "axis": 1}, {"name": "pcodec"}])),
+            (
+                DType::Int32,
+                json!([{"name": "delta", "axis": 1}, {"name": "delta", "axis": 3}, {"name": "bytes"}, {"name": "shuffle", "element_size": 4}, {"name": "zstd"}]),
+            ),
+            (DType::Int32, json!([{"name": "bytes"}, {"name": "shuffle", "element_size": 4}, {"name": "zstd"}])),
+            (DType::Int16, json!([{"name": "delta", "axis": 0}, {"name": "bytes"}, {"name": "shuffle", "element_size": 2}])),
+            (DType::Float32, json!([{"name": "xor", "axis": 2}, {"name": "bytes"}, {"name": "zstd"}])),
+            (DType::Float64, json!([{"name": "pcodec"}])),
+            (DType::UInt8, json!([{"name": "delta", "axis": 3}, {"name": "bytes"}, {"name": "zstd"}])),
+        ];
+        for shape in [vec![2usize, 6, 30, 40], vec![1, 3, 300, 300]] {
+            let n: usize = shape.iter().product();
+            for (dtype, pj) in &pipes {
+                let p = Pipeline::from_json(pj).unwrap();
+                let a = match dtype {
+                    DType::Int32 => Data::Int32((0..n).map(|i| (i / 7) as i32 + rnd(50) as i32 - 25).collect()),
+                    DType::Int16 => Data::Int16((0..n).map(|_| rnd(1000) as i16 - 500).collect()),
+                    DType::Float32 => Data::Float32((0..n).map(|i| i as f32 * 0.25 + rnd(9) as f32).collect()),
+                    DType::Float64 => Data::Float64((0..n).map(|_| rnd(1 << 20) as f64 / 7.0).collect()),
+                    _ => Data::UInt8((0..n).map(|_| rnd(256) as u8).collect()),
+                };
+                let enc = encode(&a, &shape, &p).unwrap().unwrap();
+                let full = NdArray::new(shape.clone(), decode(&enc, &p, *dtype, &shape).unwrap()).unwrap();
+                assert!(full.data.bit_eq(&a));
+                for _ in 0..12 {
+                    let region: Vec<(usize, usize)> = shape
+                        .iter()
+                        .map(|&m| {
+                            let lo = rnd(m as u64) as usize;
+                            (lo, lo + 1 + rnd((m - lo) as u64) as usize)
+                        })
+                        .collect();
+                    let start: Vec<usize> = region.iter().map(|r| r.0).collect();
+                    let bshape: Vec<usize> = region.iter().map(|r| r.1 - r.0).collect();
+                    let got = decode_box(&enc, &p, *dtype, &shape, &region).unwrap();
+                    assert_eq!(got.shape, bshape);
+                    assert!(got.data.bit_eq(&full.extract(&start, &bshape).unwrap().data), "{pj} {region:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -433,6 +433,9 @@ pub(crate) fn scatter<T: Copy>(
     let ss = strides(src_shape);
     let ds = strides(dst_shape);
     let last = nd - 1;
+    let consecutive = |p: &[usize]| p.windows(2).all(|w| w[1] == w[0] + 1);
+    // along the last axis: one copy per row when both sides are runs
+    let run = (consecutive(&spos[last]) && consecutive(&dpos[last])).then(|| (spos[last][0], dpos[last][0], spos[last].len()));
     let mut idx = vec![0usize; nd];
     loop {
         let mut so = 0;
@@ -441,8 +444,13 @@ pub(crate) fn scatter<T: Copy>(
             so += spos[a][idx[a]] * ss[a];
             d_o += dpos[a][idx[a]] * ds[a];
         }
-        for (s, d) in spos[last].iter().zip(dpos[last].iter()) {
-            dst[d_o + d] = src[so + s];
+        match run {
+            Some((s, d, n)) => dst[d_o + d..d_o + d + n].copy_from_slice(&src[so + s..so + s + n]),
+            None => {
+                for (s, d) in spos[last].iter().zip(dpos[last].iter()) {
+                    dst[d_o + d] = src[so + s];
+                }
+            }
         }
         // advance the odometer over the leading axes
         let mut a = last;

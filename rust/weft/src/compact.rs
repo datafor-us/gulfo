@@ -44,6 +44,9 @@ pub struct CompactStats {
 const HINT_SLACK: f64 = 1.25;
 
 /// (offset, length, type) of every record up to `end`; a FOOT's trailer is folded in.
+/// A merged chunk: (key in its page, coords, (pipeline, bytes) or None if all fill).
+type Rebuilt = (usize, Vec<usize>, Option<(usize, Vec<u8>)>);
+
 fn records(src: &dyn Source, end: u64) -> Result<Vec<(u64, u64, [u8; 4])>> {
     let (mut pos, mut out) = (HEADER_SIZE, Vec::new());
     while pos < end {
@@ -295,33 +298,44 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
                 let mut rows = p.rows.clone();
                 if !merged.is_empty() {
                     let pipelines = a.pipelines.as_deref().ok_or_else(|| format_err(format!("array {:?} has no pipelines", a.name)))?;
-                    for &k in merged {
-                        let mut coords = vec![e];
-                        coords.extend(unravel(k, &shape));
-                        let base = (c[2 * k + 1] != 0).then(|| Ref::new(c[2 * k], c[2 * k + 1]));
+                    // chunks are rebuilt and encoded on the workers and written in order
+                    let jobs: Vec<(usize, Vec<usize>, Option<Ref>)> = merged
+                        .iter()
+                        .map(|&k| {
+                            let mut coords = vec![e];
+                            coords.extend(unravel(k, &shape));
+                            (k, coords, (c[2 * k + 1] != 0).then(|| Ref::new(c[2 * k], c[2 * k + 1])))
+                        })
+                        .collect();
+                    let rebuild = |(k, coords, base): (usize, Vec<usize>, Option<Ref>)| -> Result<Rebuilt> {
                         let block = a.assemble(&coords, lv, base, &p.slices(&coords))?;
-                        let mut r = Ref::new(0, 0);
-                        if !a.is_all_fill(&block) {
-                            let mut enc = None;
-                            if a.codec_selection == Selection::Ranked {
-                                if let Some((i, per_value)) = hint(src, a, lv, &p, &coords, &mset, &shape)? {
-                                    if let Some(b) = codecs::encode(&block.data, &block.shape, &pipelines[i])? {
-                                        if b.len() as f64 <= HINT_SLACK * per_value * block.len() as f64 {
-                                            enc = Some((i, b));
-                                        }
+                        if a.is_all_fill(&block) {
+                            return Ok((k, coords, None));
+                        }
+                        if a.codec_selection == Selection::Ranked {
+                            if let Some((i, per_value)) = hint(src, a, lv, &p, &coords, &mset, &shape)? {
+                                if let Some(b) = codecs::encode(&block.data, &block.shape, &pipelines[i])? {
+                                    if b.len() as f64 <= HINT_SLACK * per_value * block.len() as f64 {
+                                        return Ok((k, coords, Some((i, b))));
                                     }
                                 }
                             }
-                            let (i, b) = match enc {
-                                Some(x) => x,
-                                None => encode_best(&block.data, &block.shape, pipelines, a.codec_selection)?,
-                            };
-                            let c32: Vec<u32> = coords.iter().map(|&x| x as u32).collect();
-                            r = w.write_record(b"CHNK", &chunk_payload(a.id, lv as u8, &c32, i as u8, &b))?;
                         }
+                        Ok((k, coords, Some(encode_best(&block.data, &block.shape, pipelines, a.codec_selection)?)))
+                    };
+                    let write = |(k, coords, enc): Rebuilt| {
+                        let r = match enc {
+                            None => Ref::new(0, 0),
+                            Some((i, b)) => {
+                                let c32: Vec<u32> = coords.iter().map(|&x| x as u32).collect();
+                                w.write_record(b"CHNK", &chunk_payload(a.id, lv as u8, &c32, i as u8, &b))?
+                            }
+                        };
                         c[2 * k] = r.offset;
                         c[2 * k + 1] = r.length;
-                    }
+                        Ok(())
+                    };
+                    crate::pool::ordered(a.workers, rebuild, write, |push| jobs.into_iter().try_for_each(push))?;
                     let wd = p.width();
                     rows = p
                         .rows
@@ -419,9 +433,22 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
 /// so an interrupted compaction is finished by the next open. Readers must not have the file
 /// open meanwhile. With `dst`, writes a fully compacted copy and leaves `src` alone.
 pub fn compact(src: impl AsRef<Path>, dst: Option<&Path>, slack: f64, merge: Merge, grids: &Grids) -> Result<CompactStats> {
+    compact_with(src, dst, slack, merge, grids, crate::pool::default_workers())
+}
+
+/// `compact`, rebuilding merged chunks on `workers` threads (the output is the same).
+pub fn compact_with(
+    src: impl AsRef<Path>,
+    dst: Option<&Path>,
+    slack: f64,
+    merge: Merge,
+    grids: &Grids,
+    workers: usize,
+) -> Result<CompactStats> {
     let src = src.as_ref();
     replay_journal(src, true)?;
-    let s = File::open(src, grids)?;
+    let mut s = File::open(src, grids)?;
+    s.set_workers(workers);
     let plan = plan(&s, merge)?;
     let size = s.source().size();
     let (w, cut) = match dst {

@@ -384,6 +384,18 @@ impl PyFile {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_none()
     }
 
+    /// Threads that decode and encode chunks.
+    #[getter]
+    fn workers(&self) -> PyResult<usize> {
+        Ok(self.lock()?.as_ref().unwrap().workers())
+    }
+
+    #[setter]
+    fn set_workers(&self, n: usize) -> PyResult<()> {
+        self.lock()?.as_mut().unwrap().set_workers(n);
+        Ok(())
+    }
+
     /// Array names, in file order.
     fn array_names(&self) -> PyResult<Vec<String>> {
         Ok(self.lock()?.as_ref().unwrap().arrays.iter().map(|a| a.name.clone()).collect())
@@ -664,7 +676,7 @@ fn create_on_grid(
 
 /// Compact `src` in place or into `dst`; returns (size_before, size_after, rewritten).
 #[pyfunction]
-#[pyo3(signature = (src, dst, slack, merge, grids))]
+#[pyo3(signature = (src, dst, slack, merge, grids, workers=None))]
 fn compact(
     py: Python<'_>,
     src: PathBuf,
@@ -672,6 +684,7 @@ fn compact(
     slack: f64,
     merge: &str,
     grids: Option<&Bound<'_, PyList>>,
+    workers: Option<usize>,
 ) -> PyResult<(u64, u64, u64)> {
     let merge = match merge {
         "all" => Merge::All,
@@ -680,7 +693,8 @@ fn compact(
         m => return Err(value_error(format!("merge must be True, False or 'full', not {m:?}"))),
     };
     let g = Grids::new(self::grids(grids)?);
-    let st = py.detach(|| weft::compact(&src, dst.as_deref(), slack, merge, &g)).py()?;
+    let workers = workers.unwrap_or_else(weft::default_workers);
+    let st = py.detach(|| weft::compact_with(&src, dst.as_deref(), slack, merge, &g, workers)).py()?;
     Ok((st.size_before, st.size_after, st.rewritten))
 }
 

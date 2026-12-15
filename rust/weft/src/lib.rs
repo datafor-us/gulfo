@@ -13,13 +13,15 @@ pub mod grid;
 pub mod jcs;
 pub mod library;
 pub mod overview;
+pub mod pool;
 pub mod table;
 pub mod topology;
 
 pub use array::{Array, ArraySpec, Decimals};
 pub use collection::Collection;
-pub use compact::{CompactStats, Merge, compact};
+pub use compact::{CompactStats, Merge, compact, compact_with};
 pub use error::{Error, Result};
 pub use file::{File, GridSource, Grids, NewGrid, Space};
 pub use grid::{Grid, RegularGrid};
 pub use library::Library;
+pub use pool::default_workers;

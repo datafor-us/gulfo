@@ -159,6 +159,25 @@ def test_selections(tmp_path):
             fb["depth"].read(nope=1)
 
 
+def test_random_windows(tmp_path):
+    """Reads decode only the part of each chunk (and slice) they need: compare many."""
+    p = tmp_path / "r.weft"
+    _build_regular(weft, p)
+    rng = np.random.default_rng(7)
+    with weft.open(p) as fa, weft_rs.open(p) as fb:
+        for name in ["depth", "cls", "total"]:
+            for lv in range(fa[name].levels + 1):
+                h, w = fa[name].shape(lv)[-2:]
+                for _ in range(15):
+                    r0, c0 = int(rng.integers(0, h)), int(rng.integers(0, w))
+                    kw = {"window": (r0, int(rng.integers(r0 + 1, h + 1)), c0, int(rng.integers(c0 + 1, w + 1))), "level": lv}
+                    if name == "depth":
+                        kw["year"] = sorted(rng.choice([2030, 2040, 2050, 2060], int(rng.integers(1, 4)), replace=False).tolist())
+                    _same(fa[name].read(**kw).data, fb[name].read(**kw).data)
+
+
+
+
 @pytest.mark.parametrize("merge", [True, "full", False])
 def test_compact(tmp_path, merge):
     for k, mod in MODS.items():
@@ -295,3 +314,20 @@ def test_create_on_referenced_grid(tmp_path, grid_file):
             mod.create(tmp_path / f"{k}.sub.weft", grid_file=g, cells=g.ids()[:5]).close()
     _identical(tmp_path / "py.ref.weft", tmp_path / "rs.ref.weft")
     _identical(tmp_path / "py.sub.weft", tmp_path / "rs.sub.weft")
+
+
+def test_workers_do_not_change_output(tmp_path, monkeypatch):
+    """Chunks are encoded and decoded on threads; the bytes and the values don't depend on
+    how many."""
+    real = weft_rs.create
+    for n in (1, 3, 8):
+        monkeypatch.setattr(weft_rs, "create", lambda *a, n=n, **k: real(*a, **k, workers=n))
+        p = tmp_path / f"w{n}.weft"
+        _build_regular(weft_rs, p)
+        weft_rs.compact(p, tmp_path / f"w{n}.c.weft", workers=n)
+    for n in (3, 8):
+        _identical(tmp_path / "w1.weft", tmp_path / f"w{n}.weft")
+        _identical(tmp_path / "w1.c.weft", tmp_path / f"w{n}.c.weft")
+    with weft_rs.open(tmp_path / "w1.weft", workers=1) as fa, weft_rs.open(tmp_path / "w1.weft", workers=8) as fb:
+        for name in fa.arrays:
+            np.testing.assert_array_equal(fa[name].read().data, fb[name].read().data)

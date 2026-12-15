@@ -608,14 +608,21 @@ class File:
         self._native.close()
 
 
-def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False) -> File:
+def _workers(f: File, workers) -> File:
+    if workers is not None:
+        f._native.workers = int(workers)
+    return f
+
+
+def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False, workers=None) -> File:
     """Open a file for reading ("r") or appending ("a"). A file that references its grid by
     fingerprint needs ``grids``: a grid file, a directory of them, a library ``.json``, a
     mapping from fingerprint to path, or a list of those. An append session compacts in
     place on close (merging full chunks only) with ``compact_threshold`` (when the file
     exceeds that multiple of its live bytes) or ``merge_full`` (when a chunk it wrote slices
-    into is now full)."""
-    return File(_weft.open(os.fspath(path), mode, _grid_sources(grids), compact_threshold, merge_full))
+    into is now full). ``workers`` is the number of threads that decode and encode chunks
+    (default: the number of cores, at most 8); files are the same whatever the number."""
+    return _workers(File(_weft.open(os.fspath(path), mode, _grid_sources(grids), compact_threshold, merge_full)), workers)
 
 
 open_file = open
@@ -631,13 +638,18 @@ def _grid_source(g):
     return None
 
 
-def create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False) -> File:
+def create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False, workers=None) -> File:
     """Create a file. ``grid`` is embedded: a ``RegularGrid`` (or any object with ``crs``,
     ``transform``, ``shape``, ``levels`` and ``mask(0)``), or the grid of an existing file
     (a path, ``File`` or ``Grid``). ``grid_file`` instead references the grid of an existing
     file by fingerprint; with ``cells`` (level-0 cell ids of an irregular grid, in storage
     order) the file covers only those cells and has no overview levels. With ``stream``, the
-    file is written as a stream (SPEC §7)."""
+    file is written as a stream (SPEC §7). ``workers`` as in ``open``."""
+    return _workers(_create(path, grid, grid_file=grid_file, cells=cells, attrs=attrs, stream=stream), workers)
+
+
+def _create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False) -> File:
+    """The body of ``create``."""
     if (grid is None) == (grid_file is None):
         raise ValueError("give exactly one of grid= or grid_file=")
     if cells is not None and grid_file is None:
@@ -666,14 +678,15 @@ def write_grid(path, grid) -> File:
     return open(path)
 
 
-def compact(src, dst=None, *, slack=0.01, merge=True, grids=None) -> dict:
+def compact(src, dst=None, *, slack=0.01, merge=True, grids=None, workers=None) -> dict:
     """Reclaim dead space and merge pending slices: ``merge=True`` merges every chunk with
-    slices, ``merge="full"`` only full ones, ``merge=False`` none. In place, or into ``dst``."""
+    slices, ``merge="full"`` only full ones, ``merge=False`` none. In place, or into ``dst``.
+    Merged chunks are rebuilt on ``workers`` threads (as in ``open``)."""
     m = {True: "all", False: "none", "full": "full"}.get(merge)
     if m is None:
         raise ValueError(f"merge must be True, False or 'full', not {merge!r}")
     before, after, rewritten = _weft.compact(os.fspath(src), None if dst is None else os.fspath(dst), float(slack), m,
-                                             _grid_sources(grids))
+                                             _grid_sources(grids), None if workers is None else int(workers))
     return {"size_before": before, "size_after": after, "rewritten": rewritten}
 
 
