@@ -16,6 +16,7 @@ use crate::data::vec_to_le;
 use crate::error::{Error, Result, bail, format_err, value_err};
 use crate::grid::{Grid, RegularGrid, i32_blob};
 use crate::library::Library;
+use crate::remote::{is_url, open_source};
 
 /// Where a map or lookup source says a grid is.
 #[derive(Clone)]
@@ -47,10 +48,12 @@ pub enum GridSource {
 }
 
 impl GridSource {
-    /// A path: a library if it ends in `.json`, a directory, or a grid file.
+    /// A path or URL: a library if it ends in `.json` (or is a URL ending in `/`), a
+    /// directory, or a grid file.
     pub fn path(p: impl Into<PathBuf>) -> GridSource {
         let p = p.into();
-        if p.extension().is_some_and(|e| e == "json") {
+        let url_dir = crate::remote::is_url(&p) && p.to_str().is_some_and(|s| s.ends_with('/'));
+        if url_dir || p.extension().is_some_and(|e| e == "json") {
             GridSource::Library(p)
         } else if p.is_dir() {
             GridSource::Dir(p)
@@ -192,10 +195,10 @@ fn scan_dir(d: &Path) -> Result<HashMap<String, PathBuf>> {
     Ok(data)
 }
 
-/// The grid embedded in file `p`, if its fingerprint is `fp`; otherwise an error (`strict`)
-/// or None.
+/// The grid embedded in file `p` (a path or URL), if its fingerprint is `fp`; otherwise an
+/// error (`strict`) or None.
 pub fn open_grid(p: &Path, fp: &str, strict: bool) -> Result<Option<Arc<Grid>>> {
-    let src: Arc<dyn Source> = Arc::new(FileSource::open(p)?);
+    let src = open_source(p)?;
     let (man, _) = read_manifest(&*src)?;
     let g = &man["grid"];
     if g.get("type").is_none() || g.get("fingerprint").and_then(Value::as_str) != Some(fp) {
@@ -314,11 +317,20 @@ pub struct File {
 }
 
 impl File {
-    /// Open a file, replaying an interrupted in-place compaction first (SPEC §4.3).
+    /// Open a file at a path or an http(s) URL. A local file's interrupted in-place
+    /// compaction is replayed first (SPEC §4.3).
     pub fn open(path: impl AsRef<Path>, grids: &Grids) -> Result<File> {
         let path = path.as_ref();
-        replay_journal(path, true)?;
-        let src: Arc<dyn Source> = Arc::new(FileSource::open(path)?);
+        if !is_url(path) {
+            replay_journal(path, true)?;
+        }
+        File::from_source(path, open_source(path)?, grids)
+    }
+
+    /// Open a file read through `src` (an `HttpSource` with its own options, say); `path`
+    /// names it.
+    pub fn from_source(path: impl AsRef<Path>, src: Arc<dyn Source>, grids: &Grids) -> Result<File> {
+        let path = path.as_ref();
         let (manifest, footer) = read_manifest(&*src)?;
         let gdef = manifest.get("grid").ok_or_else(|| format_err("manifest has no grid"))?.clone();
         let grid = resolve_grid(&gdef, &src, grids)?;
@@ -352,6 +364,9 @@ impl File {
     /// Open a file for appending: new entries, regions, arrays and axis values. A session
     /// can compact the file in place on `close` (see `compact_threshold`, `merge_full`).
     pub fn open_append(path: impl AsRef<Path>, grids: &Grids) -> Result<File> {
+        if is_url(&path) {
+            return Err(value_err("remote files are read-only"));
+        }
         let mut f = File::open(path, grids)?;
         let w = Arc::new(Writer::append(&f.path)?);
         for a in &mut f.arrays {

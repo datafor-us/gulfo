@@ -2,6 +2,7 @@
 the same with both, and the Python API must behave the same."""
 
 import datetime as dt
+import json
 import shutil
 
 import numpy as np
@@ -409,3 +410,102 @@ def test_workers_do_not_change_output(tmp_path, monkeypatch):
     with weft_rs.open(tmp_path / "w1.weft", workers=1) as fa, weft_rs.open(tmp_path / "w1.weft", workers=8) as fb:
         for name in fa.arrays:
             np.testing.assert_array_equal(fa[name].read().data, fb[name].read().data)
+
+
+# --- remote ------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def http_dir(tmp_path):
+    """A local server for ``tmp_path`` that honours Range requests, and its request log."""
+    import importlib.util
+    import pathlib
+    spec = importlib.util.spec_from_file_location("range_server", pathlib.Path(__file__).parents[3] / "tests" / "range_server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    log = []
+    srv, url = mod.serve(str(tmp_path), log=log)
+    yield tmp_path, url, log
+    srv.shutdown()
+
+
+def test_http(http_dir, grid_file):
+    """Files, external grids, libraries and collection indexes read over HTTP as locally."""
+    d, url, log = http_dir
+    _build_regular(weft_rs, d / "r.weft")
+    log.clear()
+    with weft.open(d / "r.weft") as fa, weft_rs.open(url + "r.weft") as fb:
+        assert len(log) == 1  # the tail read on open holds the metadata
+        assert fb.path == url + "r.weft"
+        _compare(fa, fb)
+        want = fa["depth"].read().data
+    # small requests: the footer, catalog and pages are read separately, chunks one at a time
+    log.clear()
+    opts = {"tail": 64, "gap": 0, "max_request": 4096, "workers": 1, "cache": 0}
+    with weft_rs.open(url + "r.weft", reader_options=opts) as f:
+        _same(f["depth"].read().data, want)
+        _same(f["depth"].read(window=(5, 40, 10, 50), year=2040).data, weft.open(d / "r.weft")["depth"].read(window=(5, 40, 10, 50), year=2040).data)
+    small = len(log)
+    assert all(r is not None and r.startswith("bytes=") for _, r in log)
+    # merged and cached: one read takes fewer requests, and reading again takes none
+    with weft_rs.open(url + "r.weft") as f:
+        log.clear()
+        _same(f["depth"].read().data, want)
+        merged = len(log)
+        _same(f["depth"].read().data, want)
+        assert len(log) == merged < small
+    with pytest.raises(ValueError):
+        weft_rs.open(url + "r.weft", "a")
+    with pytest.raises(ValueError):
+        weft_rs.open(url + "r.weft", reader_options={"tial": 1})
+    with pytest.raises(FileNotFoundError):
+        weft_rs.open(url + "missing.weft")
+
+    # a stream, and one cut off after its last commit (SPEC §7)
+    g = weft.RegularGrid("EPSG:4326", [1.0, 0.0, 0.0, 0.0, -1.0, 40.0], (40, 40))
+    d1 = RNG.integers(0, 100, (2, 40, 40)).astype("int16")
+    with weft.create(d / "s.weft", g, stream=True) as f:
+        a = f.create_array("v", "int16", chunks=(1, 16, 16), fill_value=-1)
+        a.append({"k": [1, 2]}, d1)
+        f.flush()
+        n = (d / "s.weft").stat().st_size
+        a.append({"k": [3]}, d1[:1])
+    (d / "cut.weft").write_bytes((d / "s.weft").read_bytes()[: n + 40])
+    with weft_rs.open(url + "s.weft") as f:
+        assert f["v"].catalog["k"].to_list() == [1, 2, 3]
+    with weft_rs.open(url + "cut.weft") as f:
+        _same(f["v"].read().data, d1)
+
+    # an external grid at a URL, in a library, and a collection index whose members it names
+    (d / "lib").mkdir()
+    shutil.copy(grid_file, d / "lib" / "g.weft")
+    fp = weft.open(grid_file).grid.fingerprint
+    (d / "lib" / "weft-library.json").write_text(json.dumps({"weft_library": 1, "grids": [{"fingerprint": fp, "href": "g.weft"}]}))
+    for i in range(2):
+        _build_irregular(weft_rs, d / f"m{i}.weft", grid_file, "reference")
+    with weft.open(d / "m0.weft", grids=grid_file) as f:
+        want = f["v"].read().data
+    for grids in [url + "lib/g.weft", url + "lib/", url + "lib/weft-library.json", weft_rs.Grids(url + "lib/")]:
+        with weft_rs.open(url + "m0.weft", grids=grids) as f:
+            _same(f["v"].read().data, want)
+    weft.write_collection_index(d / "c.weftc", [d / "m0.weft", d / "m1.weft"], grids=grid_file)
+    with weft.open_collection(d / "c.weftc", grids=grid_file) as ca, weft_rs.open_collection(url + "c.weftc", grids=url + "lib/") as cb:
+        assert cb.members == [url + "m0.weft", url + "m1.weft"]
+        _same(ca["v"].read().data, cb["v"].read().data)
+
+
+def test_http_without_ranges(tmp_path):
+    """A server that ignores Range sends the whole file, which is then read from memory."""
+    import functools
+    import http.server
+    import threading
+
+    _build_regular(weft_rs, tmp_path / "r.weft")
+    handler = type("H", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None})
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(handler, directory=str(tmp_path)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with weft.open(tmp_path / "r.weft") as fa, weft_rs.open(f"http://127.0.0.1:{srv.server_address[1]}/r.weft") as fb:
+            _compare(fa, fb)
+    finally:
+        srv.shutdown()

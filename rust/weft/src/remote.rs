@@ -1,0 +1,514 @@
+//! Locations that are paths or http(s) URLs, and reading files over HTTP range requests
+//! (SPEC §6.1).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::container::{FileSource, Ref, Source};
+use crate::error::Result;
+
+/// Whether `p` is an `http://` or `https://` URL.
+pub fn is_url(p: impl AsRef<Path>) -> bool {
+    p.as_ref().to_str().is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
+}
+
+/// `href` resolved relative to the file `base` (a path or a URL).
+pub fn join(base: impl AsRef<Path>, href: &str) -> PathBuf {
+    let base = base.as_ref();
+    if let (true, Some(b)) = (is_url(base), base.to_str()) {
+        return PathBuf::from(join_url(b, href));
+    }
+    let base = std::path::absolute(base).unwrap_or_else(|_| base.to_path_buf());
+    base.parent().map_or_else(|| PathBuf::from(href), |d| d.join(href))
+}
+
+/// RFC 3986 reference resolution, for the hrefs of collection indexes and libraries.
+fn join_url(base: &str, href: &str) -> String {
+    if href.split(['/', '?', '#']).next().is_some_and(|s| s.contains(':')) {
+        return href.to_string(); // has a scheme
+    }
+    let base = &base[..base.find(['?', '#']).unwrap_or(base.len())];
+    let scheme_end = base.find("://").map_or(0, |i| i + 3);
+    let auth_end = base[scheme_end..].find('/').map_or(base.len(), |i| scheme_end + i);
+    let (origin, path) = base.split_at(auth_end);
+    if let Some(rest) = href.strip_prefix("//") {
+        return format!("{}//{rest}", &base[..scheme_end.saturating_sub(2)]);
+    }
+    let (href_path, suffix) = href.split_at(href.find(['?', '#']).unwrap_or(href.len()));
+    let merged = if href_path.is_empty() {
+        path.to_string()
+    } else if href_path.starts_with('/') {
+        href_path.to_string()
+    } else {
+        format!("{}{href_path}", &path[..path.rfind('/').map_or(0, |i| i + 1)])
+    };
+    let mut out: Vec<&str> = Vec::new();
+    let segs: Vec<&str> = merged.split('/').collect();
+    for (i, s) in segs.iter().enumerate() {
+        let last = i + 1 == segs.len();
+        match *s {
+            "." => {
+                if last {
+                    out.push("");
+                }
+            }
+            ".." => {
+                if out.len() > 1 {
+                    out.pop();
+                }
+                if last {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    let mut p = out.join("/");
+    if !p.starts_with('/') {
+        p.insert(0, '/');
+    }
+    format!("{origin}{p}{suffix}")
+}
+
+/// A source for a path or URL; URLs are read with default `HttpOptions`.
+pub fn open_source(p: impl AsRef<Path>) -> Result<Arc<dyn Source>> {
+    let p = p.as_ref();
+    Ok(if is_url(p) { Arc::new(HttpSource::open(url_of(p)?, HttpOptions::default())?) } else { Arc::new(FileSource::open(p)?) })
+}
+
+/// The whole of a small file at a path or URL (a library's JSON).
+pub fn read_all(p: impl AsRef<Path>) -> Result<Vec<u8>> {
+    let p = p.as_ref();
+    if !is_url(p) {
+        return Ok(std::fs::read(p)?);
+    }
+    http::get_all(url_of(p)?, &HttpOptions::default())
+}
+
+fn url_of(p: &Path) -> Result<&str> {
+    p.to_str().ok_or_else(|| crate::error::value_err("URL is not valid UTF-8"))
+}
+
+/// How an `HttpSource` reads.
+#[derive(Clone, Debug)]
+pub struct HttpOptions {
+    /// Bytes read from the end of the file on open, in one request.
+    pub tail: u64,
+    /// Ranges less than this many bytes apart are merged into one request.
+    pub gap: u64,
+    /// Requests issued in parallel by `read_many`.
+    pub workers: usize,
+    /// Merged requests are at most this long (a single longer range stays whole).
+    pub max_request: u64,
+    /// Bytes of ranges kept for reading again (least recently used first out).
+    pub cache: u64,
+    /// Seconds before a request fails.
+    pub timeout: f64,
+}
+
+impl Default for HttpOptions {
+    fn default() -> HttpOptions {
+        HttpOptions { tail: 1 << 20, gap: 1 << 16, workers: 8, max_request: 8 << 20, cache: 128 << 20, timeout: 30.0 }
+    }
+}
+
+/// Counters of an `HttpSource`, for benchmarking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HttpStats {
+    /// Ranges asked for.
+    pub reads: u64,
+    /// Requests actually issued, after caching and merging.
+    pub requests: u64,
+    pub bytes_read: u64,
+}
+
+/// Merge `(offset, length)` ranges less than or `gap` bytes apart into ranges of at most
+/// `max_len` bytes (a single longer range stays whole). Returns `(offset, length, indexes of
+/// the ranges it covers)`.
+pub fn coalesce(ranges: &[Ref], gap: u64, max_len: Option<u64>) -> Vec<(u64, u64, Vec<usize>)> {
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_by_key(|&i| ranges[i].offset);
+    let mut out: Vec<(u64, u64, Vec<usize>)> = Vec::new();
+    for i in order {
+        let (o, n) = (ranges[i].offset, ranges[i].length);
+        if let Some(last) = out.last_mut() {
+            let merged = last.1.max(o + n - last.0);
+            if o <= last.0 + last.1 + gap && max_len.is_none_or(|m| merged <= m) {
+                last.1 = merged;
+                last.2.push(i);
+                continue;
+            }
+        }
+        out.push((o, n, vec![i]));
+    }
+    out
+}
+
+pub use http::HttpSource;
+
+#[cfg(feature = "http")]
+mod http {
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::time::Duration;
+
+    use super::{HttpOptions, HttpStats, coalesce};
+    use crate::container::{Ref, Source};
+    use crate::error::Result;
+
+    fn agent(opts: &HttpOptions) -> ureq::Agent {
+        let cfg = ureq::Agent::config_builder()
+            .timeout_global(Duration::try_from_secs_f64(opts.timeout).ok()) // none if not a valid duration
+            .http_status_as_error(false)
+            .user_agent("weft")
+            .build();
+        ureq::Agent::new_with_config(cfg)
+    }
+
+    fn io_err(url: &str, msg: impl std::fmt::Display) -> crate::Error {
+        std::io::Error::other(format!("{url}: {msg}")).into()
+    }
+
+    fn status_err(url: &str, status: u16) -> crate::Error {
+        if status == 404 || status == 410 {
+            std::io::Error::new(std::io::ErrorKind::NotFound, format!("{url}: HTTP {status}")).into()
+        } else {
+            io_err(url, format!("HTTP {status}"))
+        }
+    }
+
+    /// GET `url` (with a `Range` header if given): (status, Content-Range, body). A dropped
+    /// connection is retried once.
+    fn get(agent: &ureq::Agent, url: &str, range: Option<&str>) -> Result<(u16, Option<String>, Vec<u8>)> {
+        let mut attempt = 0;
+        loop {
+            let mut req = agent.get(url);
+            if let Some(r) = range {
+                req = req.header("Range", r);
+            }
+            let res = req.call().and_then(|mut resp| {
+                let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).map(str::to_string);
+                let body = resp.body_mut().with_config().limit(u64::MAX).read_to_vec()?;
+                Ok((resp.status().as_u16(), cr, body))
+            });
+            match res {
+                Ok(r) => return Ok(r),
+                Err(e) if attempt == 0 && matches!(e, ureq::Error::Io(_) | ureq::Error::Protocol(_)) => attempt += 1,
+                Err(e) => return Err(io_err(url, e)),
+            }
+        }
+    }
+
+    pub(super) fn get_all(url: &str, opts: &HttpOptions) -> Result<Vec<u8>> {
+        match get(&agent(opts), url, None)? {
+            (200, _, body) => Ok(body),
+            (s, _, _) => Err(status_err(url, s)),
+        }
+    }
+
+    /// `(start, total)` of a Content-Range header `bytes a-b/total`.
+    fn content_range(cr: &str) -> Option<(u64, Option<u64>)> {
+        let (span, total) = cr.strip_prefix("bytes ")?.split_once('/')?;
+        Some((span.split_once('-')?.0.trim().parse().ok()?, total.trim().parse().ok()))
+    }
+
+    /// A file read over HTTP range requests (SPEC §6.1). Opening fetches the last `tail`
+    /// bytes in one request: commits write the metadata just before the footer, so that
+    /// request usually holds everything an open needs. `read_many` merges nearby ranges and
+    /// issues them in parallel; ranges read are kept in an LRU cache.
+    pub struct HttpSource {
+        url: String,
+        opts: HttpOptions,
+        agent: ureq::Agent,
+        size: u64,
+        /// The tail read on open (the whole file if the server ignored Range).
+        tail: (u64, Vec<u8>),
+        lru: Mutex<Lru>,
+        reads: AtomicU64,
+        requests: AtomicU64,
+        bytes_read: AtomicU64,
+    }
+
+    #[derive(Default)]
+    struct Lru {
+        map: HashMap<(u64, u64), (Vec<u8>, u64)>,
+        order: BTreeMap<u64, (u64, u64)>,
+        tick: u64,
+        bytes: u64,
+    }
+
+    impl HttpSource {
+        pub fn open(url: &str, opts: HttpOptions) -> Result<HttpSource> {
+            let agent = agent(&opts);
+            let mut src = HttpSource {
+                url: url.to_string(),
+                agent,
+                size: 0,
+                tail: (0, Vec::new()),
+                lru: Mutex::new(Lru::default()),
+                reads: AtomicU64::new(0),
+                requests: AtomicU64::new(0),
+                bytes_read: AtomicU64::new(0),
+                opts,
+            };
+            let (start, body, total) = src.fetch(&format!("bytes=-{}", src.opts.tail.max(1)))?;
+            src.size = total.ok_or_else(|| io_err(url, "server did not give the file's size"))?;
+            src.tail = (start, body);
+            Ok(src)
+        }
+
+        pub fn url(&self) -> &str {
+            &self.url
+        }
+
+        pub fn options(&self) -> &HttpOptions {
+            &self.opts
+        }
+
+        pub fn stats(&self) -> HttpStats {
+            HttpStats { reads: self.reads.load(Relaxed), requests: self.requests.load(Relaxed), bytes_read: self.bytes_read.load(Relaxed) }
+        }
+
+        /// One request: (offset of the body, body, file size if given).
+        fn fetch(&self, range: &str) -> Result<(u64, Vec<u8>, Option<u64>)> {
+            let (status, cr, body) = get(&self.agent, &self.url, Some(range))?;
+            self.requests.fetch_add(1, Relaxed);
+            self.bytes_read.fetch_add(body.len() as u64, Relaxed);
+            match status {
+                206 => {
+                    let (start, total) =
+                        cr.as_deref().and_then(content_range).ok_or_else(|| io_err(&self.url, format!("bad Content-Range {cr:?}")))?;
+                    Ok((start, body, total))
+                }
+                200 => {
+                    // the server ignored Range: this is the whole file
+                    let n = body.len() as u64;
+                    Ok((0, body, Some(n)))
+                }
+                // nothing to send: an empty file
+                416 if cr.as_deref().is_some_and(|c| c.trim() == "bytes */0") => Ok((0, Vec::new(), Some(0))),
+                s => Err(status_err(&self.url, s)),
+            }
+        }
+
+        fn fetch_range(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
+            let (start, mut body, _) = self.fetch(&format!("bytes={offset}-{}", offset + length - 1))?;
+            let lo = (offset.saturating_sub(start) as usize).min(body.len());
+            let hi = (lo + length as usize).min(body.len());
+            if lo == 0 && hi == body.len() {
+                return Ok(body);
+            }
+            body.truncate(hi);
+            Ok(body.split_off(lo))
+        }
+
+        fn cached(&self, offset: u64, length: u64) -> Option<Vec<u8>> {
+            let (start, data) = &self.tail;
+            if *start <= offset && offset + length <= start + data.len() as u64 {
+                let lo = (offset - start) as usize;
+                return Some(data[lo..lo + length as usize].to_vec());
+            }
+            let mut lru = self.lru.lock().unwrap();
+            let tick = lru.tick + 1;
+            let (data, old) = {
+                let e = lru.map.get_mut(&(offset, length))?;
+                (e.0.clone(), std::mem::replace(&mut e.1, tick))
+            };
+            lru.tick = tick;
+            lru.order.remove(&old);
+            lru.order.insert(tick, (offset, length));
+            Some(data)
+        }
+
+        fn remember(&self, offset: u64, data: &[u8]) {
+            let n = data.len() as u64;
+            if n > self.opts.cache {
+                return;
+            }
+            let mut lru = self.lru.lock().unwrap();
+            if lru.map.contains_key(&(offset, n)) {
+                return;
+            }
+            lru.tick += 1;
+            let tick = lru.tick;
+            lru.map.insert((offset, n), (data.to_vec(), tick));
+            lru.order.insert(tick, (offset, n));
+            lru.bytes += n;
+            while lru.bytes > self.opts.cache {
+                let Some((_, k)) = lru.order.pop_first() else { break };
+                if let Some((d, _)) = lru.map.remove(&k) {
+                    lru.bytes -= d.len() as u64;
+                }
+            }
+        }
+
+        fn clamp(&self, offset: u64, length: u64) -> u64 {
+            length.min(self.size.saturating_sub(offset))
+        }
+    }
+
+    impl Source for HttpSource {
+        fn size(&self) -> u64 {
+            self.size
+        }
+
+        fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
+            self.reads.fetch_add(1, Relaxed);
+            let length = self.clamp(offset, length);
+            if length == 0 {
+                return Ok(Vec::new());
+            }
+            if let Some(b) = self.cached(offset, length) {
+                return Ok(b);
+            }
+            let b = self.fetch_range(offset, length)?;
+            self.remember(offset, &b);
+            Ok(b)
+        }
+
+        fn read_many(&self, ranges: &[Ref]) -> Result<Vec<Vec<u8>>> {
+            self.reads.fetch_add(ranges.len() as u64, Relaxed);
+            let ranges: Vec<Ref> = ranges.iter().map(|r| Ref::new(r.offset, self.clamp(r.offset, r.length))).collect();
+            let mut out: Vec<Option<Vec<u8>>> =
+                ranges.iter().map(|r| if r.length == 0 { Some(Vec::new()) } else { self.cached(r.offset, r.length) }).collect();
+            let todo: Vec<usize> = (0..ranges.len()).filter(|&i| out[i].is_none()).collect();
+            let want: Vec<Ref> = todo.iter().map(|&i| ranges[i]).collect();
+            let groups = coalesce(&want, self.opts.gap, Some(self.opts.max_request));
+            let blobs: Vec<Mutex<Option<Result<Vec<u8>>>>> = groups.iter().map(|_| Mutex::new(None)).collect();
+            let next = AtomicUsize::new(0);
+            let work = || {
+                loop {
+                    let g = next.fetch_add(1, Relaxed);
+                    if g >= groups.len() {
+                        return;
+                    }
+                    *blobs[g].lock().unwrap() = Some(self.fetch_range(groups[g].0, groups[g].1));
+                }
+            };
+            let threads = self.opts.workers.max(1).min(groups.len());
+            if threads > 1 {
+                std::thread::scope(|s| {
+                    for _ in 0..threads {
+                        s.spawn(work);
+                    }
+                });
+            } else {
+                work();
+            }
+            for ((o, _, members), blob) in groups.iter().zip(blobs) {
+                let blob = blob.into_inner().unwrap().expect("fetched")?;
+                for &j in members {
+                    let r = want[j];
+                    let lo = ((r.offset - o) as usize).min(blob.len());
+                    let hi = (lo + r.length as usize).min(blob.len());
+                    let b = blob[lo..hi].to_vec();
+                    self.remember(r.offset, &b);
+                    out[todo[j]] = Some(b);
+                }
+            }
+            Ok(out.into_iter().map(|b| b.expect("read")).collect())
+        }
+
+        fn remote(&self) -> bool {
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::content_range;
+
+        #[test]
+        fn parse_content_range() {
+            assert_eq!(content_range("bytes 10-19/100"), Some((10, Some(100))));
+            assert_eq!(content_range("bytes 10-19/*"), Some((10, None)));
+            assert_eq!(content_range("items 1-2/3"), None);
+        }
+    }
+}
+
+#[cfg(not(feature = "http"))]
+mod http {
+    use super::{HttpOptions, HttpStats};
+    use crate::container::Source;
+    use crate::error::{Result, value_err};
+
+    fn disabled() -> crate::Error {
+        value_err("weft was built without the http feature: URLs can't be read")
+    }
+
+    pub(super) fn get_all(_url: &str, _opts: &HttpOptions) -> Result<Vec<u8>> {
+        Err(disabled())
+    }
+
+    /// Reading over HTTP needs the `http` feature.
+    pub struct HttpSource(());
+
+    impl HttpSource {
+        pub fn open(_url: &str, _opts: HttpOptions) -> Result<HttpSource> {
+            Err(disabled())
+        }
+
+        pub fn url(&self) -> &str {
+            ""
+        }
+
+        pub fn options(&self) -> &HttpOptions {
+            unreachable!()
+        }
+
+        pub fn stats(&self) -> HttpStats {
+            HttpStats::default()
+        }
+    }
+
+    impl Source for HttpSource {
+        fn size(&self) -> u64 {
+            0
+        }
+
+        fn read_at(&self, _offset: u64, _length: u64) -> Result<Vec<u8>> {
+            Err(disabled())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_join() {
+        let b = "https://h.example/a/b/c.weftc?x=1";
+        assert_eq!(join_url(b, "m0.weft"), "https://h.example/a/b/m0.weft");
+        assert_eq!(join_url(b, "../g/grid.weft"), "https://h.example/a/g/grid.weft");
+        assert_eq!(join_url(b, "./d/../e.weft"), "https://h.example/a/b/e.weft");
+        assert_eq!(join_url(b, "/root.weft"), "https://h.example/root.weft");
+        assert_eq!(join_url(b, "//other.example/x"), "https://other.example/x");
+        assert_eq!(join_url(b, "http://o.example/y"), "http://o.example/y");
+        assert_eq!(join_url("http://h.example", "z.weft"), "http://h.example/z.weft");
+        assert_eq!(join_url(b, "../../../up.weft?v=2"), "https://h.example/up.weft?v=2");
+        assert!(is_url(b) && !is_url("/tmp/x.weft"));
+    }
+
+    #[test]
+    fn ranges_coalesce() {
+        let r = |v: &[(u64, u64)]| v.iter().map(|&(o, n)| Ref::new(o, n)).collect::<Vec<_>>();
+        let g = coalesce(&r(&[(100, 10), (0, 10), (12, 5), (500, 1)]), 2, None);
+        let mut g: Vec<_> = g
+            .into_iter()
+            .map(|(o, n, mut m)| {
+                (o, n, {
+                    m.sort();
+                    m
+                })
+            })
+            .collect();
+        g.sort();
+        assert_eq!(g, vec![(0, 17, vec![1, 2]), (100, 10, vec![0]), (500, 1, vec![3])]);
+        let g = coalesce(&r(&[(0, 10), (10, 10), (20, 10), (30, 50), (80, 5)]), 0, Some(20));
+        let g: Vec<_> = g.into_iter().map(|(o, n, _)| (o, n)).collect();
+        assert_eq!(g, vec![(0, 20), (20, 10), (30, 50), (80, 5)]);
+    }
+}

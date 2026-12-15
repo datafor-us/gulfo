@@ -25,6 +25,13 @@ for path in paths:
         ...
 ```
 
+Files, grid files, collection indexes and libraries can also be read from http(s) URLs, over range requests (SPEC §6.1). Opening reads the end of the file in one request, which usually holds all the metadata. Chunk reads are merged into a few requests, issued in parallel, and cached. `reader_options` tunes the reader (`tail`, `gap`, `max_request`, `workers`, `cache`, `timeout`). Remote files are read-only:
+
+```python
+with weft_rs.open("https://example.org/data/run.weft", grids="https://example.org/grids/") as f:
+    ...
+```
+
 ## Development
 
 ```sh

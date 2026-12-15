@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyKeyError, PyLookupError, PyOSError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyException, PyKeyError, PyLookupError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::{Value, json};
@@ -40,7 +40,7 @@ fn err(e: weft::Error) -> PyErr {
         weft::Error::GridNotFound(m) => GridNotFound::new_err(m),
         weft::Error::Collection(m) => CollectionError::new_err(m),
         weft::Error::Value(m) => PyValueError::new_err(m),
-        weft::Error::Io(e) => PyOSError::new_err(e.to_string()),
+        weft::Error::Io(e) => e.into(), // FileNotFoundError and the like
         weft::Error::Json(e) => PyValueError::new_err(e.to_string()),
         // raised by a Python grid lookup: re-raise it as it was
         weft::Error::External(e) => match e.downcast::<PyErr>() {
@@ -473,8 +473,9 @@ impl PyFile {
 #[pymethods]
 impl PyFile {
     #[getter]
-    fn path(&self) -> PyResult<PathBuf> {
-        Ok(self.lock()?.as_ref().unwrap().path.clone())
+    fn path(&self) -> PyResult<std::ffi::OsString> {
+        // a str, which keeps the "//" of a URL (a pathlib.Path would not)
+        Ok(self.lock()?.as_ref().unwrap().path.clone().into_os_string())
     }
 
     #[getter]
@@ -680,8 +681,25 @@ impl PyFile {
     }
 }
 
+/// `HttpOptions` from a dict of `tail`, `gap`, `workers`, `max_request`, `cache`, `timeout`.
+fn http_options(d: &Bound<'_, PyDict>) -> PyResult<weft::HttpOptions> {
+    let mut o = weft::HttpOptions::default();
+    for (k, v) in d.iter() {
+        match k.extract::<String>()?.as_str() {
+            "tail" => o.tail = v.extract()?,
+            "gap" => o.gap = v.extract()?,
+            "workers" => o.workers = v.extract()?,
+            "max_request" => o.max_request = v.extract()?,
+            "cache" => o.cache = v.extract()?,
+            "timeout" => o.timeout = v.extract()?,
+            k => return Err(value_error(format!("unknown reader option {k:?}"))),
+        }
+    }
+    Ok(o)
+}
+
 #[pyfunction]
-#[pyo3(signature = (path, mode="r", grids=None, compact_threshold=None, merge_full=false))]
+#[pyo3(signature = (path, mode="r", grids=None, compact_threshold=None, merge_full=false, reader_options=None))]
 fn open(
     py: Python<'_>,
     path: PathBuf,
@@ -689,12 +707,21 @@ fn open(
     grids: Option<PyRef<'_, PyGrids>>,
     compact_threshold: Option<f64>,
     merge_full: bool,
+    reader_options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyFile> {
     let g = resolver(grids);
-    let mut f = py.detach(|| match mode {
-        "r" => File::open(&path, &g).py(),
-        "a" => File::open_append(&path, &g).py(),
-        m => Err(value_error(format!("mode must be 'r' or 'a', not {m:?}"))),
+    let http = match reader_options {
+        Some(d) if weft::is_url(&path) => Some(http_options(d)?),
+        _ => None,
+    };
+    let mut f = py.detach(|| match (mode, http) {
+        ("r", Some(o)) => {
+            let url = path.to_str().expect("a URL is UTF-8");
+            File::from_source(&path, Arc::new(weft::HttpSource::open(url, o).py()?), &g).py()
+        }
+        ("r", None) => File::open(&path, &g).py(),
+        ("a", _) => File::open_append(&path, &g).py(),
+        (m, _) => Err(value_error(format!("mode must be 'r' or 'a', not {m:?}"))),
     })?;
     f.compact_threshold = compact_threshold;
     f.merge_full = merge_full;
@@ -826,8 +853,8 @@ impl PyCollection {
         self.inner.arrays.iter().map(|a| a.name.clone()).collect()
     }
 
-    fn member_paths(&self) -> Vec<PathBuf> {
-        self.inner.member_paths().into_iter().map(PathBuf::from).collect()
+    fn member_paths(&self) -> Vec<std::ffi::OsString> {
+        self.inner.member_paths().into_iter().map(|p| p.as_os_str().to_owned()).collect()
     }
 
     fn array_meta(&self, name: &str) -> PyResult<String> {

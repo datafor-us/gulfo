@@ -165,6 +165,34 @@ pub(crate) struct Page {
     dirty_s: bool,
 }
 
+/// Bytes of chunk records a remote read asks for at once (SPEC §6.1: merged and issued in
+/// parallel by the source).
+const READ_BATCH: u64 = 64 << 20;
+
+/// The records of a chunk: its CHNK record, then its SLCE records.
+fn item_refs(base: Option<Ref>, slices: &[SliceRef]) -> impl Iterator<Item = Ref> + '_ {
+    base.into_iter().chain(slices.iter().map(|s| s.record))
+}
+
+/// Records read ahead, in front of the source they came from.
+struct Fetched<'a> {
+    got: Vec<(Ref, Vec<u8>)>,
+    inner: &'a dyn Source,
+}
+
+impl Source for Fetched<'_> {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read_at(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
+        match self.got.iter().find(|(r, _)| r.offset == offset && r.length == length) {
+            Some((_, b)) => Ok(b.clone()),
+            None => self.inner.read_at(offset, length),
+        }
+    }
+}
+
 /// One slice record of a chunk.
 #[derive(Clone, Debug)]
 pub struct SliceRef {
@@ -893,6 +921,7 @@ impl Array {
     /// region needs them (see `codecs::decode_box`).
     pub(crate) fn assemble_box(
         &self,
+        src: &dyn Source,
         coords: &[usize],
         level: usize,
         base: Option<Ref>,
@@ -903,7 +932,7 @@ impl Array {
         let cshape = self.chunk_shape(coords, level);
         let mut out = match base {
             Some(r) => {
-                let payload = read_record(&*self.src, r)?;
+                let payload = read_record(src, r)?;
                 let (key, pidx, data) = parse_chunk_payload(&payload)?;
                 self.check_key(&key, coords, level, "chunk")?;
                 decode_box(data, self.pipeline(pidx)?, self.dtype, &cshape, region)?
@@ -911,7 +940,7 @@ impl Array {
             None => NdArray::full(self.dtype, &shape, self.fill_value),
         };
         for s in slices {
-            let payload = read_record(&*self.src, s.record)?;
+            let payload = read_record(src, s.record)?;
             let sp = parse_slice_payload(&payload)?;
             self.check_key(&sp.key, coords, level, "slice")?;
             if sp.box_start.len() != region.len() || sp.box_shape.len() != region.len() {
@@ -990,27 +1019,57 @@ impl Array {
         let nd = per_axis.len();
         // the box around the positions asked for in each chunk is decoded on the workers and
         // copied into `out` in order
-        let decode = |(coords, base, slices, at): (Vec<usize>, Option<Ref>, Vec<SliceRef>, Vec<usize>)| {
+        // records read ahead (remote sources): the chunk's, then its slices'
+        type Item = (Vec<usize>, Option<Ref>, Vec<SliceRef>, Vec<usize>, Option<Vec<Vec<u8>>>);
+        let decode = |(coords, base, slices, at, pre): Item| {
             let region: Vec<(usize, usize)> = (0..nd).map(|a| per_axis[a][at[a]].3).collect();
-            Ok((self.assemble_box(&coords, level, base, &slices, &region)?, at))
+            let part = match pre {
+                Some(got) => {
+                    let got = Fetched { got: item_refs(base, &slices).zip(got).collect(), inner: &*self.src };
+                    self.assemble_box(&got, &coords, level, base, &slices, &region)?
+                }
+                None => self.assemble_box(&*self.src, &coords, level, base, &slices, &region)?,
+            };
+            Ok((part, at))
         };
         let place = |(part, at): (NdArray, Vec<usize>)| {
             let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].2.clone()).collect();
             let outpos: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].1.clone()).collect();
             part.scatter_into(&local, out, &outpos)
         };
+        // a remote source reads the records of a batch of chunks in a few merged requests
+        let remote = self.src.remote();
+        let flush = |batch: &mut Vec<Item>, push: &mut dyn FnMut(Item) -> Result<()>| -> Result<()> {
+            let refs: Vec<Ref> = batch.iter().flat_map(|it| item_refs(it.1, &it.2)).collect();
+            let mut got = self.src.read_many(&refs)?.into_iter();
+            for mut it in batch.drain(..) {
+                it.4 = Some(got.by_ref().take(usize::from(it.1.is_some()) + it.2.len()).collect());
+                push(it)?;
+            }
+            Ok(())
+        };
         crate::pool::ordered(self.workers, decode, place, |push| {
             let mut odo = vec![0usize; nd];
+            let (mut batch, mut bytes) = (Vec::new(), 0u64);
             loop {
                 let coords: Vec<usize> = (0..nd).map(|a| per_axis[a][odo[a]].0).collect();
                 let (base, slices) = self.chunk_records(&coords, level)?;
                 if base.is_some() || !slices.is_empty() {
-                    push((coords, base, slices, odo.clone()))?;
+                    if remote {
+                        bytes += item_refs(base, &slices).map(|r| r.length).sum::<u64>();
+                        batch.push((coords, base, slices, odo.clone(), None));
+                        if bytes >= READ_BATCH {
+                            flush(&mut batch, push)?;
+                            bytes = 0;
+                        }
+                    } else {
+                        push((coords, base, slices, odo.clone(), None))?;
+                    }
                 }
                 let mut a = nd;
                 loop {
                     if a == 0 {
-                        return Ok(());
+                        return flush(&mut batch, push);
                     }
                     a -= 1;
                     odo[a] += 1;

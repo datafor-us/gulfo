@@ -332,6 +332,12 @@ pub trait Source: Send + Sync {
     fn read_many(&self, ranges: &[Ref]) -> Result<Vec<Vec<u8>>> {
         ranges.iter().map(|r| self.read_at(r.offset, r.length)).collect()
     }
+
+    /// Whether reads are remote requests: such sources trust a valid trailer (one less
+    /// read on open), and chunk reads are batched through `read_many`.
+    fn remote(&self) -> bool {
+        false
+    }
 }
 
 /// A local file.
@@ -456,14 +462,22 @@ fn last_commit(src: &dyn Source) -> Result<Option<Ref>> {
 /// stream), the trailer at EOF; if there is none (an unfinished stream), the last commit
 /// point found by walking the records (SPEC §2.1, §7).
 pub fn find_footer(src: &dyn Source) -> Result<Ref> {
-    let h = unpack_header(&src.read_at(0, HEADER_SIZE)?)?;
-    let mut loc = Ref::new(h.footer_offset, h.footer_length);
-    if loc.offset == 0 {
-        loc = match footer_from_trailer(src)? {
-            Some(r) => r,
-            None => last_commit(src)?.ok_or_else(|| format_err("file has no committed footer"))?,
-        };
-    }
+    // a remote reader trusts a trailer that points at a footer ending at it (SPEC §6.1): the
+    // tail read on open holds it, while the header would be another request
+    let trusted = if src.remote() { footer_from_trailer(src)? } else { None };
+    let loc = match trusted {
+        Some(r) => r,
+        None => {
+            let h = unpack_header(&src.read_at(0, HEADER_SIZE)?)?;
+            match Ref::new(h.footer_offset, h.footer_length) {
+                r if r.offset != 0 => r,
+                _ => match footer_from_trailer(src)? {
+                    Some(r) => r,
+                    None => last_commit(src)?.ok_or_else(|| format_err("file has no committed footer"))?,
+                },
+            }
+        }
+    };
     if loc.offset.checked_add(loc.length).is_none_or(|end| end > src.size()) {
         bail!("footer pointer lies past the end of the file");
     }

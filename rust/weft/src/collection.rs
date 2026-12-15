@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::array::Axis;
-use crate::container::{FileSource, read_manifest, read_record};
+use crate::container::{read_manifest, read_record};
 use crate::data::{DType, Data, NdArray, Scalar};
 use crate::error::{Error, Result, format_err, value_err};
 use crate::file::{File, Grids, open_grid};
 use crate::grid::Grid;
+use crate::remote::{join, open_source};
 use crate::table::{self, ColType, Column, Table, Values};
 
 pub const INDEX_KEY: &str = "collection";
@@ -72,12 +73,11 @@ impl Collection {
     /// and member files' grids are resolved through `grids`, which keeps the collection's grid.
     pub fn open(path: impl AsRef<Path>, grids: Arc<Grids>) -> Result<Collection> {
         let path = path.as_ref();
-        let src = FileSource::open(path)?;
-        let (man, _) = read_manifest(&src)?;
+        let src = open_source(path)?;
+        let (man, _) = read_manifest(&*src)?;
         let Some(ci) = man.get(INDEX_KEY) else {
             return Collection::from_members(&[path.to_path_buf()], grids);
         };
-        let base = std::path::absolute(path)?.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut members = Vec::new();
         for m in ci.get("members").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
             let rel = m.get("path").and_then(Value::as_str).ok_or_else(|| format_err("collection member has no path"))?;
@@ -95,7 +95,7 @@ impl Collection {
                 .and_then(Value::as_object)
                 .map(|e| e.iter().filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n as usize))).collect())
                 .unwrap_or_default();
-            members.push(Member { path: base.join(rel), footer, entries, file: Mutex::new(None) });
+            members.push(Member { path: join(path, rel), footer, entries, file: Mutex::new(None) });
         }
         let mut arrays = Vec::new();
         for (name, d) in ci.get("arrays").and_then(Value::as_object).into_iter().flatten() {
@@ -106,7 +106,7 @@ impl Collection {
                 Some(v) => v.clone(),
                 None => Value::Null,
             };
-            let mut cat = table::decode(&read_record(&src, crate::container::Ref::from_json(&d["catalog"])?)?)?;
+            let mut cat = table::decode(&read_record(&*src, crate::container::Ref::from_json(&d["catalog"])?)?)?;
             let take = |cat: &mut Table, col: &str| -> Result<Vec<usize>> {
                 let i =
                     cat.columns.iter().position(|c| c.name == col).ok_or_else(|| format_err(format!("collection catalog has no {col}")))?;
@@ -125,7 +125,7 @@ impl Collection {
                 .map(Vec::as_slice)
                 .unwrap_or_default()
                 .iter()
-                .map(|a| Axis::read(a, &src))
+                .map(|a| Axis::read(a, &*src))
                 .collect::<Result<Vec<_>>>()?;
             arrays.push(CollectionArray {
                 name: name.clone(),

@@ -14,6 +14,7 @@ pub mod jcs;
 pub mod library;
 pub mod overview;
 pub mod pool;
+pub mod remote;
 pub mod table;
 pub mod topology;
 
@@ -25,3 +26,4 @@ pub use file::{File, GridLookup, GridSource, GridTarget, Grids, NewGrid, Space};
 pub use grid::{Grid, RegularGrid};
 pub use library::Library;
 pub use pool::default_workers;
+pub use remote::{HttpOptions, HttpSource, HttpStats, is_url};

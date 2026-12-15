@@ -690,15 +690,23 @@ def _workers(f: File, workers) -> File:
     return f
 
 
-def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False, workers=None) -> File:
+def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False, workers=None,
+         reader_options=None) -> File:
     """Open a file for reading ("r") or appending ("a"). A file that references its grid by
     fingerprint needs ``grids``: a ``Grids``, or what its constructor takes (a grid file, a
     directory of them, a library ``.json``, a mapping, a callable, or a list of those). An append session compacts in
     place on close (merging full chunks only) with ``compact_threshold`` (when the file
     exceeds that multiple of its live bytes) or ``merge_full`` (when a chunk it wrote slices
     into is now full). ``workers`` is the number of threads that decode and encode chunks
-    (default: the number of cores, at most 8); files are the same whatever the number."""
-    return _workers(File(_weft.open(os.fspath(path), mode, _resolver(grids), compact_threshold, merge_full)), workers)
+    (default: the number of cores, at most 8); files are the same whatever the number.
+
+    ``path`` may be an http(s) URL, read with range requests (read-only). ``reader_options``
+    tunes that reader: ``tail`` (bytes read from the end on open, default 1 MiB), ``gap``
+    (ranges closer than this are merged, 64 KiB), ``max_request`` (8 MiB), ``workers``
+    (parallel requests, 8), ``cache`` (bytes of ranges kept, 128 MiB) and ``timeout``
+    (seconds, 30). Grid sources, collection indexes and libraries may be URLs too."""
+    native = _weft.open(os.fspath(path), mode, _resolver(grids), compact_threshold, merge_full, reader_options)
+    return _workers(File(native), workers)
 
 
 open_file = open

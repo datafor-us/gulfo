@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 
 use crate::error::{Result, bail};
+use crate::remote::{is_url, join, read_all};
 
 pub const LIBRARY_NAME: &str = "weft-library.json";
 pub const VERSION: u64 = 1;
@@ -19,13 +20,18 @@ pub struct Library {
 }
 
 impl Library {
-    /// Read a library: a `weft-library.json` path, or a directory that holds one.
+    /// Read a library: a `weft-library.json` path or URL, or a directory or URL prefix
+    /// (ending in `/`) that holds one.
     pub fn open(location: impl AsRef<Path>) -> Result<Library> {
         let mut loc = location.as_ref().to_path_buf();
-        if loc.is_dir() {
+        if is_url(&loc) {
+            if let Some(s) = loc.to_str().filter(|s| s.ends_with('/')) {
+                loc = PathBuf::from(format!("{s}{LIBRARY_NAME}"));
+            }
+        } else if loc.is_dir() {
             loc.push(LIBRARY_NAME);
         }
-        let data: Value = serde_json::from_slice(&std::fs::read(&loc)?)?;
+        let data: Value = serde_json::from_slice(&read_all(&loc)?)?;
         if data.get("weft_library").and_then(Value::as_u64) != Some(VERSION) {
             bail!("{}: not a weft library (version {})", loc.display(), data.get("weft_library").unwrap_or(&Value::Null));
         }
@@ -38,8 +44,7 @@ impl Library {
 
     /// `href` resolved against the library's location.
     pub fn href(&self, href: &str) -> PathBuf {
-        let base = std::path::absolute(&self.location).unwrap_or_else(|_| self.location.clone());
-        base.parent().map_or_else(|| PathBuf::from(href), |d| d.join(href))
+        join(&self.location, href)
     }
 
     fn child(&self, href: &str) -> Result<Arc<Library>> {
