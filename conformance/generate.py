@@ -1,8 +1,8 @@
-"""Build or check the weft conformance corpus (see README.md).
+"""Build or check the GULFo conformance corpus (see README.md).
 
   uv run python conformance/generate.py            # rebuild conformance/ in place
   uv run python conformance/generate.py --out DIR  # build elsewhere
-  uv run python conformance/generate.py --check    # check weft against the committed corpus
+  uv run python conformance/generate.py --check    # check the reference implementation against the committed corpus
 
 Everything is synthetic and seeded, and the reference writer is deterministic, so a rebuild
 reproduces the committed files byte for byte unless the format or the writer changed.
@@ -27,10 +27,10 @@ import pyarrow as pa
 import shapely
 import zstandard
 
-import weft
-from weft import container as C
-from weft import table as T
-from weft.grid import clean_coverage, compute_fingerprint
+import gulfo_reference
+from gulfo_reference import container as C
+from gulfo_reference import table as T
+from gulfo_reference.grid import clean_coverage, compute_fingerprint
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -102,7 +102,7 @@ class Out:
         self.cases.append(kw)
 
     def finish(self):
-        doc = {"format": "weft", "version": list(C.VERSION), "cases": self.cases}
+        doc = {"format": "gulfo", "version": list(C.VERSION), "cases": self.cases}
         with open(os.path.join(self.root, "cases.json"), "w") as fh:
             json.dump(doc, fh, indent=1, ensure_ascii=False)
             fh.write("\n")
@@ -143,7 +143,7 @@ def file_json(out: Out, stem: str, path: str, grids=None) -> dict:
     reader = C.open_reader(path)
     man = C.read_manifest(reader)["manifest"]
     exp = {"arrays": {}}
-    with weft.open(path, grids=grids) as f:
+    with gulfo_reference.open(path, grids=grids) as f:
         exp["grid"] = grid_json(out, stem, reader, man["grid"], f.grid)
         for name, m in man["arrays"].items():
             a = f[name]
@@ -164,7 +164,7 @@ def collection_json(out: Out, stem: str, path: str, grids=None) -> dict:
     reader = C.open_reader(path)
     ci = C.read_manifest(reader)["manifest"]["collection"]
     exp = {"members": [m["path"] for m in ci["members"]], "arrays": {}}
-    with weft.open_collection(path, grids=grids) as c:
+    with gulfo_reference.open_collection(path, grids=grids) as c:
         for name, d in ci["arrays"].items():
             a = c[name]
             exp["arrays"][name] = {
@@ -234,7 +234,7 @@ def regular(out: Out, rng):
     mask = np.zeros((H, W), bool)
     mask[3:37, 2:53] = True
     mask[15:22, 20:30] = False
-    g = weft.RegularGrid("EPSG:26915", [30.0, 0.0, 500000.0, 0.0, -30.0, 3300000.0], (H, W), mask=mask, levels=2)
+    g = gulfo_reference.RegularGrid("EPSG:26915", [30.0, 0.0, 500000.0, 0.0, -30.0, 3300000.0], (H, W), mask=mask, levels=2)
     yrs = np.arange(2000, 2006, dtype="int16")
     i16 = (rng.integers(-500, 500, (3, 1, H, W)) + np.arange(6)[None, :, None, None] * 7).astype("int16")
     cls = rng.integers(0, 7, (3, H, W)).astype("uint8")
@@ -242,7 +242,7 @@ def regular(out: Out, rng):
     f64 = np.round(rng.random((2, H, W)) * 1000, 2)
     f64[0, 5:9, 5:20] = np.nan
     f64[0, 10, 6:9] = -0.0  # in a chunk with NaN: both under decimal's mask
-    f64[1, 4, 5] = -0.0  # in a slice in regular.weft, in a merged chunk once compacted
+    f64[1, 4, 5] = -0.0  # in a slice in regular.gulfo, in a merged chunk once compacted
     cat = pl.DataFrame({
         "id": pl.Series([10, 2**40], dtype=pl.Int64),
         "u": pl.Series([0, 255], dtype=pl.UInt8),
@@ -257,8 +257,8 @@ def regular(out: Out, rng):
         "tags": pl.Series([[1, 2, 3], []], dtype=pl.List(pl.Int32)),
         "nested": pl.Series([[["a"], []], [["b", "c"]]], dtype=pl.List(pl.List(pl.String))),
     })
-    p = out.file("regular.weft")
-    with weft.create(p, g) as f:
+    p = out.file("regular.gulfo")
+    with gulfo_reference.create(p, g) as f:
         a = f.create_array("i16", "int16", axes={"year": yrs}, chunks=(2, 3, 16, 16), fill_value=-32768,
                            overview="mean", attrs={"units": "cm"})
         a.append({"run": [1, 2, 3], "name": ["x", "y", "z"]})
@@ -267,16 +267,16 @@ def regular(out: Out, rng):
         a.write(i16[:, :, 20:, 30:], window_origin=(20, 30))
         f.create_array("cls", "uint8", chunks=(1, 16, 16), fill_value=255, overview="mode").append(
             {"run": [1, 2, 3]}, cls)
-        f.create_array("flag", "bool", axes={"k": weft.Axis(["d", "a", "c", "b"], sorted=False)},
+        f.create_array("flag", "bool", axes={"k": gulfo_reference.Axis(["d", "a", "c", "b"], sorted=False)},
                        chunks=(1, 4, 20, 20), overview="max").append({"run": [1, 2]}, flag)
         b = f.create_array("f64", "float64", chunks=(1, 16, 16), fill_value=float("nan"), overview="mean")
         b.append(cat)
         b.write(f64[:1], entry=0)
         b.write(f64[1:, 2:20, 3:40], entry=1, window_origin=(2, 3))
-    with weft.open(p, "a") as f:
+    with gulfo_reference.open(p, "a") as f:
         f["i16"].write(i16[:, 4:, 20:, :30], window_origin=(20, 0), year=4)
         f["f64"].write(f64[1:, 25:30, 10:14], entry=1, window_origin=(25, 10))
-    with weft.open(p) as f:  # level 0 is what was written
+    with gulfo_reference.open(p) as f:  # level 0 is what was written
         exp = np.where(mask, i16, -32768)
         assert np.array_equal(f["i16"].read().data, exp)
         assert np.array_equal(f["cls"].read().data, np.where(mask, cls, 255))
@@ -286,14 +286,14 @@ def regular(out: Out, rng):
         e1[25:30, 10:14] = f64[1, 25:30, 10:14]
         assert np.array_equal(f["f64"].read().data, np.where(mask, [f64[0], e1], np.nan), equal_nan=True)
         assert f["f64"].catalog.equals(cat)
-    out.case(name="regular", kind="file", path="files/regular.weft",
+    out.case(name="regular", kind="file", path="files/regular.gulfo",
              about="embedded masked regular grid; int16/uint8/bool/float64 arrays (NaN and -0.0 under decimal's mask); slices from windowed "
                    "writes over two sessions; a catalog with every table type",
              expect=out.json("regular.json", file_json(out, "regular", p)))
-    q = out.file("regular_compacted.weft")
-    weft.compact(p, q)
-    out.case(name="regular_compacted", kind="file", path="files/regular_compacted.weft",
-             about="regular.weft compacted: slices merged into chunks",
+    q = out.file("regular_compacted.gulfo")
+    gulfo_reference.compact(p, q)
+    out.case(name="regular_compacted", kind="file", path="files/regular_compacted.gulfo",
+             about="regular.gulfo compacted: slices merged into chunks",
              expect=out.json("regular_compacted.json", file_json(out, "regular_compacted", q)))
 
 
@@ -307,11 +307,11 @@ def topology(out: Out, rng):
     geoms[5] = shapely.union(geoms[5], geoms[7]) if shapely.intersects(geoms[5], geoms[7]) else geoms[5]
     clean = clean_coverage(geoms, quantum=0.01)
     ids = rng.permutation(np.arange(100, 100 + 3 * len(clean)))[: len(clean)]
-    g = weft.IrregularGrid.from_geometries(ids, clean, "EPSG:26915", min_cells=12, geometry_encoding="topology",
+    g = gulfo_reference.IrregularGrid.from_geometries(ids, clean, "EPSG:26915", min_cells=12, geometry_encoding="topology",
                                            group_rows=64)  # row groups and a bbox index at level 0
-    gp = out.file("topo.grid.weft")
-    weft.write_grid(gp, g).close()
-    out.case(name="topology_grid", kind="file", path="files/topo.grid.weft",
+    gp = out.file("topo.grid.gulfo")
+    gulfo_reference.write_grid(gp, g).close()
+    out.case(name="topology_grid", kind="file", path="files/topo.grid.gulfo",
              about="grid-only file: irregular grid with arc-node topology, holes, islands, a cell without "
                    "geometry, and overview levels; cells tables in row groups of 64 with a bbox index",
              expect=out.json("topo.grid.json", file_json(out, "topo.grid", gp)))
@@ -324,30 +324,30 @@ def topology(out: Out, rng):
     v[2, 12:15, 20:25] = np.nan
     v[0, 5:8] = np.nan  # days with no data: a gap in entry 0's coverage
     grids = {g.fingerprint: gp}
-    case_grids = {g.fingerprint: "files/topo.grid.weft"}
-    p = out.file("topo.weft")
-    with weft.create(p, grid_file=gp) as f:
+    case_grids = {g.fingerprint: "files/topo.grid.gulfo"}
+    p = out.file("topo.gulfo")
+    with gulfo_reference.create(p, grid_file=gp) as f:
         a = f.create_array("v", "float32", axes={"day": days}, chunks=(1, 10, 64), overview="mean")
         a.append({"scenario": ["low", "mid", "high"], "n": [1, 2, 3]}, None)
         a.write(v[:2], entry=0)
     for s in range(0, 30, 10):
-        with weft.open(p, "a", grids=grids) as f:
+        with gulfo_reference.open(p, "a", grids=grids) as f:
             f["v"].write(v[2:, s : s + 10], entry=2, day=s)
-    with weft.open(p, grids=grids) as f:
+    with gulfo_reference.open(p, grids=grids) as f:
         assert np.array_equal(f["v"].read().data, v, equal_nan=True)
-    out.case(name="topology_data", kind="file", path="files/topo.weft", grids=case_grids,
+    out.case(name="topology_data", kind="file", path="files/topo.gulfo", grids=case_grids,
              about="float32 data on an external topology grid, referenced by fingerprint; date32 axis; one "
                    "entry filled over three sessions (slices); NaN values, and days without data that split an "
                    "entry's coverage",
              expect=out.json("topo.json", file_json(out, "topo", p, grids)))
 
-    with weft.open(gp) as gf:
+    with gulfo_reference.open(gp) as gf:
         pick = np.arange(3, n, 5)[:25]  # no draws from rng: the later cases stay as they were
-        q = out.file("topo_subset.weft")
-        with weft.create(q, grid_file=gf.grid, cells=gf.grid.ids()[pick]) as f:
+        q = out.file("topo_subset.gulfo")
+        with gulfo_reference.create(q, grid_file=gf.grid, cells=gf.grid.ids()[pick]) as f:
             f.create_array("v", "float32", axes={"day": days[:7]}, chunks=(2, 7, 16), overview="mean").append(
                 {"scenario": ["low", "mid", "high"]}, v[:, :7, pick])
-    out.case(name="topology_subset", kind="file", path="files/topo_subset.weft", grids=case_grids,
+    out.case(name="topology_subset", kind="file", path="files/topo_subset.gulfo", grids=case_grids,
              about="float32 data on 25 cells of the external topology grid (a cell subset: level 0 only, "
                    "spatial chunks over the subset's cells, the last one partial) (§1.5)",
              expect=out.json("topo_subset.json", file_json(out, "topo_subset", q, grids)))
@@ -359,14 +359,14 @@ def polygons(out: Out, rng):
     geoms = shapely.buffer(shapely.points(pts), 150, quad_segs=3)
     geoms[[4, 40]] = None
     ids = np.arange(90) * 3 + 7
-    g = weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915", min_cells=10, geometry_encoding="polygons",
+    g = gulfo_reference.IrregularGrid.from_geometries(ids, geoms, "EPSG:26915", min_cells=10, geometry_encoding="polygons",
                                            group_rows=32)
     data = rng.integers(0, 100, (2, 90)).astype("int32")
-    p = out.file("polygons.weft")
-    with weft.create(p, g) as f:
+    p = out.file("polygons.gulfo")
+    with gulfo_reference.create(p, g) as f:
         f.create_array("count", "int32", chunks=(1, 40), fill_value=-1, overview="sum").append(
             {"site": ["a", "b"]}, data[:, np.argsort(np.argsort(f.grid.index_of(ids)))])
-    out.case(name="polygons", kind="file", path="files/polygons.weft",
+    out.case(name="polygons", kind="file", path="files/polygons.gulfo",
              about="embedded irregular grid with overlapping cells stored as WKB, in row groups of 32 "
                    "with a bbox index; int32 array without axes; sum overviews",
              expect=out.json("polygons.json", file_json(out, "polygons", p)))
@@ -374,13 +374,13 @@ def polygons(out: Out, rng):
 
 def small(out: Out, rng) -> bytes:
     """A small clean file, the base for the raw-edit cases."""
-    g = weft.RegularGrid("EPSG:4326", [0.5, 0.0, -10.0, 0.0, -0.5, 10.0], (20, 30), levels=1)
-    p = out.file("small.weft")
-    with weft.create(p, g) as f:
+    g = gulfo_reference.RegularGrid("EPSG:4326", [0.5, 0.0, -10.0, 0.0, -0.5, 10.0], (20, 30), levels=1)
+    p = out.file("small.gulfo")
+    with gulfo_reference.create(p, g) as f:
         f.create_array("v", "int32", axes={"t": [0, 1, 2]}, chunks=(1, 3, 16, 16), fill_value=-1,
                        overview="mean").append({"k": [1, 2]}, rng.integers(0, 50, (2, 3, 20, 30)).astype("int32"))
     exp = out.json("small.json", file_json(out, "small", p))
-    out.case(name="small", kind="file", path="files/small.weft", about="a small regular file", expect=exp)
+    out.case(name="small", kind="file", path="files/small.gulfo", about="a small regular file", expect=exp)
     return read_bytes(p), exp
 
 
@@ -389,108 +389,108 @@ def raw_edits(out: Out, base: bytes, base_exp: str, rng):
     b = with_footer_copy(base, C.pack_record(b"XTRA", b"a record type from the future"))
     struct.pack_into("<I", b, 12, 1 << 31)  # an unknown flag bit
     b[40:64] = bytes(range(1, 25))  # nonzero reserved bytes
-    write_bytes(out.file("ignorable.weft"), b)
-    out.case(name="ignorable", kind="file", path="files/ignorable.weft", expect=base_exp,
-             about="small.weft plus an unknown record type, an unknown flag bit and nonzero reserved "
+    write_bytes(out.file("ignorable.gulfo"), b)
+    out.case(name="ignorable", kind="file", path="files/ignorable.gulfo", expect=base_exp,
+             about="small.gulfo plus an unknown record type, an unknown flag bit and nonzero reserved "
                    "header bytes, all of which readers must ignore (§2.2, §6)")
 
-    write_bytes(out.file("uncommitted_tail.weft"), base + C.RECORD_HEADER.pack(b"CHNK", 1000, 0) + bytes(100))
-    out.case(name="uncommitted_tail", kind="file", path="files/uncommitted_tail.weft", expect=base_exp,
-             about="small.weft followed by a partial record and no trailer, as left by a crashed append; "
+    write_bytes(out.file("uncommitted_tail.gulfo"), base + C.RECORD_HEADER.pack(b"CHNK", 1000, 0) + bytes(100))
+    out.case(name="uncommitted_tail", kind="file", path="files/uncommitted_tail.gulfo", expect=base_exp,
+             about="small.gulfo followed by a partial record and no trailer, as left by a crashed append; "
                    "the header's footer is still valid (§6)")
 
     newer = with_footer_copy(base, C.pack_record(b"BLOB", b"written by an append that never committed"))
     newer[16:36] = base[16:36]  # header still points at the old footer; the trailer at the new one
-    write_bytes(out.file("header_wins.weft"), newer)
-    out.case(name="header_wins", kind="file", path="files/header_wins.weft", expect=base_exp,
+    write_bytes(out.file("header_wins.gulfo"), newer)
+    out.case(name="header_wins", kind="file", path="files/header_wins.gulfo", expect=base_exp,
              about="the trailer points at a newer footer than the header, as after a crash between "
                    "writing the trailer and updating the header; the header wins (§2.1)")
 
     # invalid
     def bad(name, data, stage, about, **kw):
         write_bytes(out.file(name), data)
-        out.case(name=name.removesuffix(".weft"), kind="error", path=f"files/{name}", stage=stage, about=about, **kw)
+        out.case(name=name.removesuffix(".gulfo"), kind="error", path=f"files/{name}", stage=stage, about=about, **kw)
 
     b = bytearray(base)
     b[3] = ord("X")
-    bad("bad_magic.weft", b, "open", "wrong magic bytes")
+    bad("bad_magic.gulfo", b, "open", "wrong magic bytes")
     b = bytearray(base)
     struct.pack_into("<H", b, 8, 1)
-    bad("bad_version.weft", b, "open", "major version 1 (§6)")
-    bad("truncated.weft", base[: len(base) // 2], "open", "cut short: the footer lies past the end (§6)")
+    bad("bad_version.gulfo", b, "open", "major version 1 (§6)")
+    bad("truncated.gulfo", base[: len(base) // 2], "open", "cut short: the footer lies past the end (§6)")
     b = bytearray(base)
     first = next(records(base))
     set_footer(b, first[0], 16 + first[2], 0)
-    bad("not_a_footer.weft", b, "open", "the header's footer pointer locates a record that isn't FOOT (§6)")
+    bad("not_a_footer.gulfo", b, "open", "the header's footer pointer locates a record that isn't FOOT (§6)")
     b = bytearray(base)
     fo, fl, _ = header_footer(base)
     b[fo + fl - 5] ^= 0x01
-    bad("bad_footer_crc.weft", b, "open", "a FOOT payload whose CRC doesn't match (§6)")
+    bad("bad_footer_crc.gulfo", b, "open", "a FOOT payload whose CRC doesn't match (§6)")
     b = bytearray(base)
     off, _, n = next(r for r in records(base) if r[1] == b"CHNK")
     b[off + 16 + n // 2] ^= 0x01
-    bad("bad_chunk_crc.weft", b, "read", "one level-0 CHNK payload whose CRC doesn't match: opening "
+    bad("bad_chunk_crc.gulfo", b, "read", "one level-0 CHNK payload whose CRC doesn't match: opening "
         "succeeds, reading level 0 must fail (§6)", array="v", level=0)
 
 
 def grid_mismatch(out: Out, rng):
-    g1 = weft.RegularGrid("EPSG:4326", [1.0, 0.0, 0.0, 0.0, -1.0, 8.0], (8, 8))
-    g2 = weft.RegularGrid("EPSG:4326", [1.0, 0.0, 0.0, 0.0, -1.0, 9.0], (8, 8))
-    gp = out.file("mismatch.grid.weft")
-    weft.write_grid(gp, g1).close()
-    with weft.create(out.file("mismatch.weft"), grid_file=gp) as f:
+    g1 = gulfo_reference.RegularGrid("EPSG:4326", [1.0, 0.0, 0.0, 0.0, -1.0, 8.0], (8, 8))
+    g2 = gulfo_reference.RegularGrid("EPSG:4326", [1.0, 0.0, 0.0, 0.0, -1.0, 9.0], (8, 8))
+    gp = out.file("mismatch.grid.gulfo")
+    gulfo_reference.write_grid(gp, g1).close()
+    with gulfo_reference.create(out.file("mismatch.gulfo"), grid_file=gp) as f:
         f.create_array("v", "uint8", chunks=(1, 8, 8), fill_value=0).append({"k": [1]}, np.ones((1, 8, 8), "uint8"))
     os.remove(gp)
-    weft.write_grid(gp, g2).close()
-    out.case(name="grid_mismatch", kind="error", path="files/mismatch.weft", stage="open",
-             grids={g1.fingerprint: "files/mismatch.grid.weft"},
+    gulfo_reference.write_grid(gp, g2).close()
+    out.case(name="grid_mismatch", kind="error", path="files/mismatch.gulfo", stage="open",
+             grids={g1.fingerprint: "files/mismatch.grid.gulfo"},
              about="the grid file given for the fingerprint the data file references holds another grid (§1.5)")
 
 
 def collections(out: Out, rng):
     mask = np.ones((24, 32), bool)
     mask[:4, :6] = False
-    g = weft.RegularGrid("EPSG:26915", [100.0, 0.0, 0.0, 0.0, -100.0, 2400.0], (24, 32), mask=mask, levels=2)
-    gp = out.file("cgrid.grid.weft")
-    weft.write_grid(gp, g).close()
+    g = gulfo_reference.RegularGrid("EPSG:26915", [100.0, 0.0, 0.0, 0.0, -100.0, 2400.0], (24, 32), mask=mask, levels=2)
+    gp = out.file("cgrid.grid.gulfo")
+    gulfo_reference.write_grid(gp, g).close()
     yrs = np.arange(2030, 2036, dtype="int16")
     d = rng.integers(0, 1000, (5, 6, 24, 32)).astype("int32")
 
     def member(name, runs, data, n_years):
-        with weft.create(out.file(name), grid_file=gp) as f:
+        with gulfo_reference.create(out.file(name), grid_file=gp) as f:
             f.create_array("elev", "int32", axes={"year": yrs[:n_years]}, chunks=(1, 3, 16, 16), fill_value=-1,
                            overview="mean").append({"run": runs, "tag": [f"r{r}" for r in runs]}, data[:, :n_years])
 
-    member("c0.weft", [10, 11], d[:2], 6)
-    member("c1.weft", [12], d[2:3], 6)
-    member("c2.weft", [13, 14], d[3:], 4)  # runs still in progress: a shorter sorted axis
+    member("c0.gulfo", [10, 11], d[:2], 6)
+    member("c1.gulfo", [12], d[2:3], 6)
+    member("c2.gulfo", [13, 14], d[3:], 4)  # runs still in progress: a shorter sorted axis
     grids = {g.fingerprint: gp}
-    case_grids = {g.fingerprint: "files/cgrid.grid.weft"}
-    idx = out.file("c.weftc")
-    weft.write_collection_index(idx, [out.file(f"c{i}.weft") for i in range(3)], grids=grids)
-    with weft.open_collection(idx, grids=grids) as c:
+    case_grids = {g.fingerprint: "files/cgrid.grid.gulfo"}
+    idx = out.file("c.gulfoc")
+    gulfo_reference.write_collection_index(idx, [out.file(f"c{i}.gulfo") for i in range(3)], grids=grids)
+    with gulfo_reference.open_collection(idx, grids=grids) as c:
         exp = np.where(mask, d, -1)
         exp[3:, 4:] = -1
         assert np.array_equal(c["elev"].read().data, exp)
-    out.case(name="collection", kind="collection", path="files/c.weftc", grids=case_grids,
+    out.case(name="collection", kind="collection", path="files/c.gulfoc", grids=case_grids,
              about="collection index over three members sharing an external grid; one member's sorted "
                    "axis is a prefix of the others' (§8)",
              expect=out.json("c.json", collection_json(out, "c", idx, grids)))
 
-    member("s0.weft", [20, 21], d[:2], 6)
-    member("s1.weft", [22], d[2:3], 6)
-    sidx = out.file("stale.weftc")
-    weft.write_collection_index(sidx, [out.file("s0.weft"), out.file("s1.weft")], grids=grids)
-    with weft.open(out.file("s0.weft"), "a", grids=grids) as f:  # rewritten values: the index stays valid
+    member("s0.gulfo", [20, 21], d[:2], 6)
+    member("s1.gulfo", [22], d[2:3], 6)
+    sidx = out.file("stale.gulfoc")
+    gulfo_reference.write_collection_index(sidx, [out.file("s0.gulfo"), out.file("s1.gulfo")], grids=grids)
+    with gulfo_reference.open(out.file("s0.gulfo"), "a", grids=grids) as f:  # rewritten values: the index stays valid
         f["elev"].write(np.full((1, 2, 5, 5), 7, "int32"), entry=1, window_origin=(10, 10), year=1)
-    with weft.open(out.file("s1.weft"), "a", grids=grids) as f:  # a new entry: the index is stale for s1
+    with gulfo_reference.open(out.file("s1.gulfo"), "a", grids=grids) as f:  # a new entry: the index is stale for s1
         f["elev"].append({"run": [23], "tag": ["r23"]}, d[3:4])
-    with weft.open(out.file("s0.weft"), grids=grids) as f:
+    with gulfo_reference.open(out.file("s0.gulfo"), grids=grids) as f:
         s0 = f["elev"].read().data
-    out.case(name="collection_stale", kind="collection_stale", path="files/stale.weftc", array="elev",
+    out.case(name="collection_stale", kind="collection_stale", path="files/stale.gulfoc", array="elev",
              grids=case_grids,
-             about="after indexing, s0.weft had values rewritten (its footer moved but its entries and "
-                   "axes didn't, so the index still holds) and s1.weft gained an entry (the index is "
+             about="after indexing, s0.gulfo had values rewritten (its footer moved but its entries and "
+                   "axes didn't, so the index still holds) and s1.gulfo gained an entry (the index is "
                    "stale for it). Collection entries 0-1 must read s0's new values; reading entry 2 "
                    "must fail (§8.2)",
              readable={"entries": [0, 1], "data": out.npy("stale.elev.entries01.npy", s0)},
@@ -500,10 +500,10 @@ def collections(out: Out, rng):
 def streams(out: Out, rng):
     """A file written as a stream (§7): the header's footer pointer stays zero and each flush
     is a commit point found through its trailer."""
-    g = weft.RegularGrid("EPSG:4326", [0.25, 0.0, -90.0, 0.0, -0.25, 30.0], (24, 40), levels=1)
-    p = out.file("stream.weft")
+    g = gulfo_reference.RegularGrid("EPSG:4326", [0.25, 0.0, -90.0, 0.0, -0.25, 30.0], (24, 40), levels=1)
+    p = out.file("stream.gulfo")
     ends = []
-    with weft.create(p, g, stream=True) as f:
+    with gulfo_reference.create(p, g, stream=True) as f:
         a = f.create_array("v", "int16", axes={"t": [1, 2, 3]}, chunks=(1, 2, 16, 16), fill_value=-9,
                            overview="max")
         for runs in ([1, 2], [3], [4, 5]):
@@ -514,22 +514,22 @@ def streams(out: Out, rng):
     b = read_bytes(p)  # close() made the third commit
     ends.append(len(b))
     assert b[16:36] == bytes(20)
-    out.case(name="stream", kind="file", path="files/stream.weft",
+    out.case(name="stream", kind="file", path="files/stream.gulfo",
              about="written as a stream with three commits: the header's footer pointer is zero, so "
                    "readers use the trailer (§2.1)", expect=out.json("stream.json", file_json(out, "stream", p)))
 
     with tempfile.TemporaryDirectory() as tmp:  # the state at the second commit
-        second = os.path.join(tmp, "second.weft")
+        second = os.path.join(tmp, "second.gulfo")
         write_bytes(second, b[: ends[1]])
         exp = out.json("stream_cut.json", file_json(out, "stream_cut", second))
-    write_bytes(out.file("stream_cut.weft"), b[: ends[2] - 10])
-    out.case(name="stream_cut", kind="file", path="files/stream_cut.weft", expect=exp,
-             about="stream.weft cut off inside its last trailer, so its third FOOT has no trailer: "
+    write_bytes(out.file("stream_cut.gulfo"), b[: ends[2] - 10])
+    out.case(name="stream_cut", kind="file", path="files/stream_cut.gulfo", expect=exp,
+             about="stream.gulfo cut off inside its last trailer, so its third FOOT has no trailer: "
                    "readers find the second commit point by walking the records (§7)")
 
     # catalog rows before any data: the first data re-chooses the pipelines in a second SCHM (§7)
-    p = out.file("stream_pipelines.weft")
-    with weft.create(p, g, stream=True) as f:
+    p = out.file("stream_pipelines.gulfo")
+    with gulfo_reference.create(p, g, stream=True) as f:
         a = f.create_array("v", "float32", axes={"t": [1, 2, 3]}, chunks=(1, 3, 16, 16), overview="mean")
         a.append({"run": [1, 2]})
         f.flush()
@@ -537,30 +537,30 @@ def streams(out: Out, rng):
     sb = read_bytes(p)
     schm = [json.loads(sb[o + 16 : o + 16 + n]) for o, t, n in records(sb) if t == b"SCHM"]
     assert len(schm) == 2 and schm[0]["pipelines"] != schm[1]["pipelines"]
-    out.case(name="stream_pipelines", kind="file", path="files/stream_pipelines.weft",
+    out.case(name="stream_pipelines", kind="file", path="files/stream_pipelines.gulfo",
              about="catalog rows committed before any data, then float data: a second SCHM replaces the "
                    "pipelines (adding decimal) before the array's first chunk, so stream readers must decode "
                    "chunks with the latest SCHM (§7)",
              expect=out.json("stream_pipelines.json", file_json(out, "stream_pipelines", p)))
 
     first_foot = next(o for o, t, _ in records(b) if t == b"FOOT")
-    write_bytes(out.file("stream_uncommitted.weft"), b[:first_foot])
-    out.case(name="stream_uncommitted", kind="error", path="files/stream_uncommitted.weft", stage="open",
-             about="stream.weft cut off before its first FOOT: a zero footer pointer and no commit "
+    write_bytes(out.file("stream_uncommitted.gulfo"), b[:first_foot])
+    out.case(name="stream_uncommitted", kind="error", path="files/stream_uncommitted.gulfo", stage="open",
+             about="stream.gulfo cut off before its first FOOT: a zero footer pointer and no commit "
                    "point, so there is nothing to read (§2.1)")
 
 
 def journals(out: Out, rng):
     """In-place compactions interrupted before the journal was copied back (§4.3)."""
-    g = weft.RegularGrid("EPSG:26915", [10.0, 0.0, 0.0, 0.0, -10.0, 640.0], (64, 64))
+    g = gulfo_reference.RegularGrid("EPSG:26915", [10.0, 0.0, 0.0, 0.0, -10.0, 640.0], (64, 64))
     d = np.round(rng.random((2, 6, 64, 64)) * 100, 1).astype("float32")
 
     def build(name):
         p = out.file(name)
-        with weft.create(p, g) as f:
+        with gulfo_reference.create(p, g) as f:
             f.create_array("v", "float32", axes={"year": np.arange(6)}, chunks=(2, 6, 32, 32)).append({"k": [1, 2]})
         for y in range(6):
-            with weft.open(p, "a") as f:
+            with gulfo_reference.open(p, "a") as f:
                 f["v"].write(d[:, y : y + 1], year=y)
         return p
 
@@ -569,7 +569,7 @@ def journals(out: Out, rng):
         real = C.replay_journal
         C.replay_journal = lambda path, verify=True: False
         try:
-            weft.compact(p)
+            gulfo_reference.compact(p)
         finally:
             C.replay_journal = real
         jp = C.journal_path(p)
@@ -577,32 +577,32 @@ def journals(out: Out, rng):
         return p, jp
 
     # crashed after truncating the file to the cut, before copying the tail back
-    p, jp = interrupted("journal_truncated.weft")
+    p, jp = interrupted("journal_truncated.gulfo")
     with tempfile.TemporaryDirectory() as tmp:
-        q = os.path.join(tmp, "x.weft")
+        q = os.path.join(tmp, "x.gulfo")
         shutil.copy(p, q)
         shutil.copy(jp, C.journal_path(q))
-        with weft.open(q) as f:
+        with gulfo_reference.open(q) as f:
             assert np.array_equal(f["v"].read().data, d)
         after = sha256(q)
     _, cut, *_ = C.JOURNAL_HEADER.unpack(read_bytes(jp)[: C.JOURNAL_HEADER.size])
     with open(p, "r+b") as fh:
         fh.truncate(cut)
-    out.case(name="journal_truncated", kind="journal", path="files/journal_truncated.weft",
-             journal="files/journal_truncated.weft.weft-journal",
+    out.case(name="journal_truncated", kind="journal", path="files/journal_truncated.gulfo",
+             journal="files/journal_truncated.gulfo.gulfo-journal",
              about="an in-place compaction that crashed after truncating the file, before copying the "
                    "journal's tail back. A reader must replay the journal (work on a copy): afterwards "
                    "the journal is gone and the file has the given SHA-256",
              journal_valid=True, sha256_after=after, data=out.npy("journal.v.L0.npy", d))
 
     # a journal that doesn't check: never applied, so the file is untouched
-    p, jp = interrupted("journal_corrupt.weft")
+    p, jp = interrupted("journal_corrupt.gulfo")
     before = sha256(p)
     jb = bytearray(read_bytes(jp))
     jb[-100] ^= 0xFF
     write_bytes(jp, jb)
-    out.case(name="journal_corrupt", kind="journal", path="files/journal_corrupt.weft",
-             journal="files/journal_corrupt.weft.weft-journal",
+    out.case(name="journal_corrupt", kind="journal", path="files/journal_corrupt.gulfo",
+             journal="files/journal_corrupt.gulfo.gulfo-journal",
              about="a journal whose CRC doesn't check, so the compaction never modified the file. A reader "
                    "must delete the journal (work on a copy) and read the file as it is",
              journal_valid=False, sha256_after=before, data="expected/journal.v.L0.npy")
@@ -627,7 +627,7 @@ def build(root):
     out.finish()
 
 
-# --- checking weft against a corpus ----------------------------------------------------------
+# --- checking the reference implementation against a corpus ----------------------------------------------------------
 
 
 def _same(a, b):
@@ -640,7 +640,7 @@ def _same(a, b):
 
 
 def check(root) -> list[str]:
-    """Check weft against a corpus; returns the failures."""
+    """Check the reference implementation against a corpus; returns the failures."""
     with open(os.path.join(root, "cases.json")) as fh:
         cases = json.load(fh)["cases"]
     fails = []
@@ -678,13 +678,13 @@ def check(root) -> list[str]:
                 elif kind == "collection":
                     with open(os.path.join(root, case["expect"])) as fh:
                         want = json.load(fh)
-                    with weft.open_collection(path, grids=grids) as c:
+                    with gulfo_reference.open_collection(path, grids=grids) as c:
                         for arr, a in want["arrays"].items():
                             for lv, rel in enumerate(a["data"]):
                                 if not _same(c[arr].read(level=lv).data, np.load(os.path.join(root, rel))):
                                     fails.append(f"{name}: {arr} level {lv} data")
                 elif kind == "collection_stale":
-                    with weft.open_collection(path, grids=grids) as c:
+                    with gulfo_reference.open_collection(path, grids=grids) as c:
                         a = c[case["array"]]
                         if not _same(a.read(entries=case["readable"]["entries"]).data,
                                      np.load(os.path.join(root, case["readable"]["data"]))):
@@ -692,25 +692,25 @@ def check(root) -> list[str]:
                         try:
                             a.read(entries=case["rejected"]["entries"])
                             fails.append(f"{name}: a stale member was read")
-                        except weft.CollectionError:
+                        except gulfo_reference.CollectionError:
                             pass
                 elif kind == "error":
                     try:
-                        with weft.open(path, grids=grids) as f:
+                        with gulfo_reference.open(path, grids=grids) as f:
                             if case["stage"] == "read":
                                 f[case["array"]].read(level=case["level"])
                         fails.append(f"{name}: no error")
                     except C.FormatError:
                         if case["stage"] == "read":
                             try:
-                                weft.open(path, grids=grids).close()
+                                gulfo_reference.open(path, grids=grids).close()
                             except C.FormatError:
                                 fails.append(f"{name}: failed to open, but only reading should fail")
                 elif kind == "journal":
                     q = os.path.join(tmp, os.path.basename(path))
                     shutil.copy(path, q)
                     shutil.copy(os.path.join(root, case["journal"]), C.journal_path(q))
-                    with weft.open(q) as f:
+                    with gulfo_reference.open(q) as f:
                         if not _same(f["v"].read().data, np.load(os.path.join(root, case["data"]))):
                             fails.append(f"{name}: data")
                     if os.path.exists(C.journal_path(q)):

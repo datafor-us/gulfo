@@ -15,7 +15,7 @@ import time
 
 import numpy as np
 
-import weft
+import gulfo_reference
 
 libc = ctypes.CDLL("libc.so.6")
 
@@ -44,12 +44,12 @@ base = np.cumsum(rng.integers(-3, 4, (H, W)), 1).astype(np.int32)
 data = (base[None, None] + rng.integers(0, 3, (1, Y, H, W))).astype(np.int32)  # 240 MB caller array
 out = np.zeros_like(data)
 out[:] = 1  # resident before measuring
-g = weft.RegularGrid("EPSG:32615", (10, 0, 0, 0, -10, 0), (H, W), levels=3)
+g = gulfo_reference.RegularGrid("EPSG:32615", (10, 0, 0, 0, -10, 0), (H, W), levels=3)
 d = pathlib.Path(tempfile.mkdtemp(dir="/tmp"))
 print(f"max_memory={sys.argv[1]} MB workers={workers}")
 
 s = start()
-f = weft.create(d / "a.weft", g, workers=workers, max_memory=mm)
+f = gulfo_reference.create(d / "a.gulfo", g, workers=workers, max_memory=mm)
 f.create_array("v", "int32", axes={"year": np.arange(Y)}, chunks=(1, Y, 512, 512), overview="mean",
                fill_value=-1).append({"run": [1]}, data)
 stop("write", s)
@@ -58,16 +58,16 @@ f.close()
 stop("overviews", s)
 
 s = start()
-with weft.open(d / "a.weft", workers=workers, max_memory=mm) as f:
+with gulfo_reference.open(d / "a.gulfo", workers=workers, max_memory=mm) as f:
     f["v"].read(out=out)
 stop("read", s)
 assert np.array_equal(out, data)
 
-with weft.create(d / "b.weft", g, workers=workers, max_memory=mm) as f:
+with gulfo_reference.create(d / "b.gulfo", g, workers=workers, max_memory=mm) as f:
     f.create_array("v", "int32", axes={"year": np.arange(Y)}, chunks=(1, Y, 512, 512), fill_value=-1).append({"run": [1]})
 for y in range(Y):
-    with weft.open(d / "b.weft", "a", workers=workers, max_memory=mm) as f:
+    with gulfo_reference.open(d / "b.gulfo", "a", workers=workers, max_memory=mm) as f:
         f["v"].write(data[:, y : y + 1], year=y)
 s = start()
-weft.compact(d / "b.weft", workers=workers, max_memory=mm)
+gulfo_reference.compact(d / "b.gulfo", workers=workers, max_memory=mm)
 stop("compact", s)

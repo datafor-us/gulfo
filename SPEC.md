@@ -1,8 +1,8 @@
-# weft File Format Specification
+# GULFo File Format Specification
 
 **Version 0.1 (draft)**, 2026-12-13
 
-weft is a single-file format for data on a fixed grid. One file holds:
+GULFo (Geospatial Unified Lattice Format) is a single-file format for data on a fixed grid. One file holds:
 
 - a **grid**: either regular (a raster, optionally masked) or irregular (polygons or a mesh topology), with overview levels;
 - one or more **arrays** of values on that grid, each with a **catalog** that describes its entries (simulation runs, scenarios, species, …);
@@ -67,7 +67,7 @@ Extending an axis appends values at the end and never moves existing positions, 
 
 ### 1.5 External grids and cell subsets
 
-A grid can be embedded in the data file or stored in a separate **grid file**: a weft file with a grid and no arrays. A data file that uses an external grid references it by the grid's **fingerprint** (§3.6) alone (§3.7). The file doesn't say where the grid is: the application does, from a library (§8.3), a directory of grid files or its own configuration. Readers MUST check that the grid they find has the referenced fingerprint, because storage order and overview definitions have to be identical, and MUST fail if they can't find one. Any weft file that embeds the grid can serve as its grid file.
+A grid can be embedded in the data file or stored in a separate **grid file**: a GULFo file with a grid and no arrays. A data file that uses an external grid references it by the grid's **fingerprint** (§3.6) alone (§3.7). The file doesn't say where the grid is: the application does, from a library (§8.3), a directory of grid files or its own configuration. Readers MUST check that the grid they find has the referenced fingerprint, because storage order and overview definitions have to be identical, and MUST fail if they can't find one. Any GULFo file that embeds the grid can serve as its grid file.
 
 Without a location in the file, a reference doesn't break when files move, are served from another host, or are sent as an HTTP response from a temporary path.
 
@@ -127,7 +127,7 @@ All binary integers and floats (headers, records, BLOBs, and the `bytes` seriali
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 8 | magic `57 45 46 54 00 0D 0A 1A` (`"WEFT\0\r\n\x1a"`; the CR-LF and Ctrl-Z bytes detect text-mode corruption, as in PNG) |
+| 0 | 8 | magic `47 55 4C 46 00 0D 0A 1A` (`"GULF\0\r\n\x1a"`; the CR-LF and Ctrl-Z bytes detect text-mode corruption, as in PNG) |
 | 8 | 2 | `u16` major version (0) |
 | 10 | 2 | `u16` minor version (1) |
 | 12 | 4 | `u32` flags (none defined yet; writers write 0) |
@@ -136,7 +136,7 @@ All binary integers and floats (headers, records, BLOBs, and the `bytes` seriali
 | 32 | 4 | `u32` CRC-32 of the FOOT record payload |
 | 36 | 28 | reserved, zero |
 
-The **trailer** is the last 24 bytes of the file: `u64` FOOT record offset, `u64` FOOT record length, and the 8-byte magic `WEFT_END`. The header's footer pointer and the trailer at EOF point to the same footer. A reader with random access SHOULD use the header. A reader that only sees the end of the file, such as an HTTP client using a suffix range, MAY use the trailer. If the two disagree (for example, the writer crashed during an append), the **header wins**, because it is updated last (§6).
+The **trailer** is the last 24 bytes of the file: `u64` FOOT record offset, `u64` FOOT record length, and the 8-byte magic `GULF_END`. The header's footer pointer and the trailer at EOF point to the same footer. A reader with random access SHOULD use the header. A reader that only sees the end of the file, such as an HTTP client using a suffix range, MAY use the trailer. If the two disagree (for example, the writer crashed during an append), the **header wins**, because it is updated last (§6).
 
 A zero footer pointer means the file was written as a stream and its header never updated (§7). The reader then uses the trailer at EOF. If there is none, the stream was cut off, and the reader uses its last commit point (§7), or reports that the file has no committed footer if it has none.
 
@@ -199,7 +199,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 
 ```json
 {
-  "format": "weft",
+  "format": "gulfo",
   "version": [0, 1],
   "grid": { ... } | {"fingerprint": "sha256:..."},
   "arrays": {
@@ -241,7 +241,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 
 ### 2.5 Tables
 
-Catalogs, axis values, `CATL` rows, grid cell tables and the collection index are small columnar **tables**. They use weft's own encoding, built from the chunk codecs (§5), so a reader needs no Parquet or Arrow library. A table payload (the whole payload of a table BLOB, or the rest of a `CATL` payload) is:
+Catalogs, axis values, `CATL` rows, grid cell tables and the collection index are small columnar **tables**. They use gulfo's own encoding, built from the chunk codecs (§5), so a reader needs no Parquet or Arrow library. A table payload (the whole payload of a table BLOB, or the rest of a `CATL` payload) is:
 
 | Size | Field |
 |---|---|
@@ -410,7 +410,7 @@ The `GRID` record (§7) holds the same JSON as the manifest entry.
 
 ### 3.8 Crosswalk files
 
-A crosswalk file is a weft file whose `grid` is a reference (§3.7) to the crosswalk's source grid, with no cell subset, and whose manifest has a `crosswalk` key. The target grid is referenced by fingerprint in `target`, and readers find it as they find any referenced grid (§1.5). Both grids MUST be in the same CRS. Readers MUST check both fingerprints, and MUST reject a crosswalk whose kind doesn't match the grid types.
+A crosswalk file is a GULFo file whose `grid` is a reference (§3.7) to the crosswalk's source grid, with no cell subset, and whose manifest has a `crosswalk` key. The target grid is referenced by fingerprint in `target`, and readers find it as they find any referenced grid (§1.5). Both grids MUST be in the same CRS. Readers MUST check both fingerprints, and MUST reject a crosswalk whose kind doesn't match the grid types.
 
 **`overlay`** (irregular → irregular). The file has no arrays.
 
@@ -458,7 +458,7 @@ A target cell with no such pair gets the fill value (`count` gives 0).
 
 `A_s` is the source cell's `area` (§3.2) for irregular grids, `|a·e|` for regular grids, and, for the cells of a `zones` crosswalk used in reverse, `pixels × |a·e|`. With that last rule, a reverse `sum` gives each pixel an equal share of its cell's total, and a reverse `mean`, `min`, `max` or `mode` gives each pixel its cell's value. For the zones in the forward direction every pair has the same area, so `mean` is the plain mean of the cell's pixels.
 
-These are the same rules as the overview methods of irregular grids (§1.6), with pairs in place of the parent map: a crosswalk in which every source cell has one target, and the whole of its area, is a parent map. Projection is a reader operation: the format stores pairs, not projected values. A projected result is ordinary data on the target grid, and can be written to a weft file like any other.
+These are the same rules as the overview methods of irregular grids (§1.6), with pairs in place of the parent map: a crosswalk in which every source cell has one target, and the whole of its area, is a parent map. Projection is a reader operation: the format stores pairs, not projected values. A projected result is ordinary data on the target grid, and can be written to a GULFo file like any other.
 
 ---
 
@@ -509,7 +509,7 @@ Compaction normally also **merges** every chunk that has pending slices: its `CH
 
 Since appends only add records at the end, dead space accumulates after the point where the oldest still-changing data was written. Compacting after each run completes leaves earlier runs packed, so the next compaction's tail starts near the beginning of the latest run's data. When an entry chunk is shared by several runs, the tail starts at the first such chunk rewritten.
 
-A tail rewrite modifies bytes that readers may be using, so it requires exclusive access. For crash safety, the writer first writes the new tail to a **journal** next to the file (`<file>.weft-journal`): a 48-byte header (`"WEFTJRNL"`, `u64 cut`, `u64` tail length, `u32` CRC-32 of the tail, `u64` footer offset, `u64` footer length, `u32` footer CRC), zero padding up to the first offset ≥ 48 that is congruent to `cut` modulo 4096, then the tail bytes. The padding gives the tail the same alignment within a 4096-byte block in both files, so on filesystems with shared extents (btrfs, XFS) the copy back can be done by reference (`copy_file_range`) instead of by rewriting the bytes. It flushes the journal to stable storage, truncates the file to `cut`, copies the tail into it at `cut`, flushes, updates the header's footer pointer, flushes, and deletes the journal. A writer or reader that finds a journal whose CRC checks MUST replay it before using the file; a journal that doesn't check is incomplete, means the file was never modified, and is deleted.
+A tail rewrite modifies bytes that readers may be using, so it requires exclusive access. For crash safety, the writer first writes the new tail to a **journal** next to the file (`<file>.gulfo-journal`): a 48-byte header (`"GULFJRNL"`, `u64 cut`, `u64` tail length, `u32` CRC-32 of the tail, `u64` footer offset, `u64` footer length, `u32` footer CRC), zero padding up to the first offset ≥ 48 that is congruent to `cut` modulo 4096, then the tail bytes. The padding gives the tail the same alignment within a 4096-byte block in both files, so on filesystems with shared extents (btrfs, XFS) the copy back can be done by reference (`copy_file_range`) instead of by rewriting the bytes. It flushes the journal to stable storage, truncates the file to `cut`, copies the tail into it at `cut`, flushes, updates the header's footer pointer, flushes, and deletes the journal. A writer or reader that finds a journal whose CRC checks MUST replay it before using the file; a journal that doesn't check is incomplete, means the file was never modified, and is deleted.
 
 Rewritten tails keep stream order: a moved `GRID` follows its BLOBs, each array that had a `SCHM` in the tail gets one `SCHM` with its current definition (after its axis BLOBs) in place of the first, `CATL` records keep their order, and chunks follow level by level and, within a level, entry chunk by entry chunk: chunks in chunk-index order, then merged chunks. The remaining slices come after the chunks of every level, in the same order. Since they are what is still changing, the next compaction's tail can then start after the chunks.
 
@@ -603,7 +603,7 @@ Readers over HTTP range requests (or object-store GETs) SHOULD:
 
 ## 7. Streaming
 
-A **stream** is a weft file read or written sequentially, without seeking. A writer that can't go back to update the header leaves the footer pointer zero and commits only through trailers: a server sending a file while it is still being written, for example, has sent the header before the first footer exists. Streams follow these ordering rules, which a file with a zero footer pointer MUST meet and other files SHOULD meet, so that they too can be read as streams:
+A **stream** is a GULFo file read or written sequentially, without seeking. A writer that can't go back to update the header leaves the footer pointer zero and commits only through trailers: a server sending a file while it is still being written, for example, has sent the header before the first footer exists. Streams follow these ordering rules, which a file with a zero footer pointer MUST meet and other files SHOULD meet, so that they too can be read as streams:
 
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
 - the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `coverage` and `index`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
@@ -618,9 +618,9 @@ The reference writer meets them in every file it writes. A stream is also a rand
 
 These are not part of the binary format.
 
-- File extension: `.weft`. Media type (proposed): `application/vnd.weft`.
-- A **collection** is a set of weft files on the same grid; §8.1 gives the rules.
-- A **library** is a JSON file listing the weft files under a directory or URL prefix; §8.3 gives its layout.
+- File extension: `.gulfo`. Media type (proposed): `application/vnd.gulfo`.
+- A **collection** is a set of GULFo files on the same grid; §8.1 gives the rules.
+- A **library** is a JSON file listing the GULFo files under a directory or URL prefix; §8.3 gives its layout.
 
 ### 8.1 Collections
 
@@ -640,14 +640,14 @@ Choosing the partition (guidance, not normative):
 
 ### 8.2 Collection index
 
-A **collection index** is an optional weft file (suggested extension `.weftc`) that lets a reader find entries without opening every member. It has a GRID record and a footer like any weft file. Its manifest has no arrays (`"arrays": {}`). It has an extra `"collection"` key:
+A **collection index** is an optional GULFo file (suggested extension `.gulfoc`) that lets a reader find entries without opening every member. It has a GRID record and a footer like any GULFo file. Its manifest has no arrays (`"arrays": {}`). It has an extra `"collection"` key:
 
 ```jsonc
 "grid": {"fingerprint": "sha256:..."},
 "arrays": {},
 "collection": {
   "members": [
-    {"path": "elev_000.weft",                       // relative to the index file
+    {"path": "elev_000.gulfo",                       // relative to the index file
      "footer": {"offset": 2484012345, "length": 1873, "crc": 305419896},
      "entries": {"elev": 1}}
   ],
@@ -676,21 +676,21 @@ A reader MUST NOT read a member through the recorded footer without checking the
 
 ### 8.3 Library
 
-A **library** is a JSON file named `weft-library.json` at a directory or URL prefix. It lists the weft files below the prefix, so a client can browse datasets and resolve grid references (§1.5) without a directory listing and without opening each file. Like a collection index it is a cache: the files are authoritative.
+A **library** is a JSON file named `gulfo-library.json` at a directory or URL prefix. It lists the GULFo files below the prefix, so a client can browse datasets and resolve grid references (§1.5) without a directory listing and without opening each file. Like a collection index it is a cache: the files are authoritative.
 
 ```jsonc
 {
-  "weft_library": 1,                        // layout version
+  "gulfo_library": 1,                        // layout version
   "title": "Model outputs", "description": "...",   // optional
   "updated": "2026-12-14T10:00:00Z",
   "grids": [
-    {"href": "grids/cells.weft", "fingerprint": "sha256:...", "type": "regular", "crs": "EPSG:26915",
+    {"href": "grids/cells.gulfo", "fingerprint": "sha256:...", "type": "regular", "crs": "EPSG:26915",
      "levels": 6, "shape": [5824, 16640],            // irregular grids give "cells": n instead
      "bbox": [x0, y0, x1, y1], "bbox_wgs84": [lon0, lat0, lon1, lat1],
      "size": 123456, "footer": {"offset": 120000, "length": 900}, "updated": "2026-12-01T08:00:00Z"}
   ],
   "datasets": [
-    {"href": "stage/annual.weft", "kind": "file",    // or "collection" (a collection index, §8.2)
+    {"href": "stage/annual.gulfo", "kind": "file",    // or "collection" (a collection index, §8.2)
      "title": "Stage", "description": "...",         // from the manifest attrs, if present
      "grid": "sha256:...", "attrs": {...},
      "arrays": {
@@ -705,11 +705,11 @@ A **library** is a JSON file named `weft-library.json` at a directory or URL pre
      "size": 987654321, "footer": {"offset": 987650000, "length": 4100}, "updated": "..."}
   ],
   "crosswalks": [
-    {"href": "xw/pixels_to_zones.weft", "kind": "zones", "source": "sha256:...", "target": "sha256:...",
+    {"href": "xw/pixels_to_zones.gulfo", "kind": "zones", "source": "sha256:...", "target": "sha256:...",
      "size": 1234, "footer": {...}, "updated": "..."}
   ],
   "children": [
-    {"href": "archive/weft-library.json", "title": "...", "grids": ["sha256:..."]}
+    {"href": "archive/gulfo-library.json", "title": "...", "grids": ["sha256:..."]}
   ]
 }
 ```
@@ -722,7 +722,7 @@ A **library** is a JSON file named `weft-library.json` at a directory or URL pre
   - `data` summarizes coverage (§2.4) across entries: the number of positions holding data in any entry, the first and last of them, and, when some positions hold no data and at most 64 do, their values. `entries_with_data` counts entries with any coverage. Collection records have no `data` and no `entries_with_data`, since they come from the index alone.
 - **Crosswalks.** One record per crosswalk file (§3.8). `source` and `target` are fingerprints. Each file serves both directions.
 - **Freshness.** `size`, `footer` (the committed footer pointer from the header, §2.1) and `updated` (modification time, UTC) let a client detect a stale record. If the header's footer pointer differs from the recorded one, the file was appended to or compacted since the library was written.
-- **Children.** A subdirectory that holds its own `weft-library.json` is linked as a child instead of being listed, so a large tree is indexed level by level and each level can be rewritten on its own. A child record lists every grid fingerprint reachable through it, so a client resolving a grid knows which child to fetch.
+- **Children.** A subdirectory that holds its own `gulfo-library.json` is linked as a child instead of being listed, so a large tree is indexed level by level and each level can be rewritten on its own. A child record lists every grid fingerprint reachable through it, so a client resolving a grid knows which child to fetch.
 - A writer MAY list files it couldn't read under `skipped` ({`href`, `error`}).
 
 A client resolves a grid reference through a library by looking up the fingerprint in `grids`, then in the children that list it. As always, it MUST check the fingerprint of the grid it finds (§1.5). Field names follow STAC where they overlap (`href`, `title`, `description`, `bbox`), so a STAC export is mechanical.
@@ -735,14 +735,14 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - `decimal` with a mask for NaN and -0.0 (`"mask": true`, §5).
 - Collections and the collection index (§8.1, §8.2).
 - Metadata placement for one-request opens, and remote reading (§2.4, §6.1).
-- Tables in weft's own encoding (§2.5) instead of Apache Parquet and Arrow IPC, for catalogs, axis values, `CATL` rows, grid cell tables and the collection index.
+- Tables in GULFo's own encoding (§2.5) instead of Apache Parquet and Arrow IPC, for catalogs, axis values, `CATL` rows, grid cell tables and the collection index.
 - Slices (`SLCE`, §2.3, §4.2, §4.6): writes that fill part of a chunk no longer rewrite it; compaction merges them into chunks.
 - Paged chunk and slice indexes (§4.6): one page per entry chunk, located by a page directory per level, so a commit rewrites only the pages it changed and a read loads only the pages it needs.
 - Grid references by fingerprint only (§1.5, §3.7), instead of an `href` and a fingerprint, so references survive moves; the reader finds the grid. Cell subsets: a file whose arrays cover some cells of an irregular grid.
 - Exact coverage (§2.4) in place of the per-entry `extent` range: boxes of the positions that hold data, so gaps along an axis, and combinations across axes, are visible.
 - Crosswalks between grids (§1.7, §3.8, §3.9): `overlay` and `zones` crosswalk files, `resample` from the grid definitions, and projection with the overview methods plus `count`.
 - Grid fingerprints (§3.6) over decoded content (mask bits, parent indexes, table and arc digests) instead of the stored BLOB bytes, so they are the same whatever compressor, pipelines or row groups wrote the grid.
-- Libraries (§8.3): a `weft-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
+- Libraries (§8.3): a `gulfo-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
 
 ### Open questions
 

@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 import shapely
 
-import weft
-from weft import container as C
+import gulfo_reference
+from gulfo_reference import container as C
 
 RNG = np.random.default_rng(7)
 CRS = "EPSG:26915"
@@ -17,15 +17,15 @@ def _boxes(x0, y0, size, nx, ny):
 
 
 def _irregular(tmp_path, name, geoms):
-    g = weft.IrregularGrid.from_geometries(np.arange(len(geoms)) + 100, geoms, CRS, min_cells=4)
-    p = tmp_path / f"{name}.weft"
-    weft.write_grid(p, g).close()
+    g = gulfo_reference.IrregularGrid.from_geometries(np.arange(len(geoms)) + 100, geoms, CRS, min_cells=4)
+    p = tmp_path / f"{name}.gulfo"
+    gulfo_reference.write_grid(p, g).close()
     return p
 
 
 def _regular(tmp_path, name, transform, shape, mask=None):
-    p = tmp_path / f"{name}.weft"
-    weft.write_grid(p, weft.RegularGrid(CRS, transform, shape, mask=mask, levels=1)).close()
+    p = tmp_path / f"{name}.gulfo"
+    gulfo_reference.write_grid(p, gulfo_reference.RegularGrid(CRS, transform, shape, mask=mask, levels=1)).close()
     return p
 
 
@@ -81,13 +81,13 @@ def _check(xw, pairs, src_area, values, fill, reverse=False):
     src, dst = (xw.target, xw.source) if reverse else (xw.source, xw.target)
     n_out = int(np.prod(dst.spatial_shape(0)))
     flat = values.reshape(-1, int(np.prod(src.spatial_shape(0)))).astype(float)
-    if isinstance(src, weft.RegularGrid) and src.mask(0) is not None:
+    if isinstance(src, gulfo_reference.RegularGrid) and src.mask(0) is not None:
         flat[:, ~src.mask(0).ravel()] = np.nan  # masked pixels are missing
-    for method in weft.crosswalk.METHODS:
+    for method in gulfo_reference.crosswalk.METHODS:
         got = xw.project(values, method, fill=fill, reverse=reverse)
         exp = _reference(pairs, src_area, flat.tolist(), fill, method, n_out)
         got = np.asarray(got, float).reshape(len(flat), -1)
-        if isinstance(dst, weft.RegularGrid) and dst.mask(0) is not None:
+        if isinstance(dst, gulfo_reference.RegularGrid) and dst.mask(0) is not None:
             exp[:, ~dst.mask(0).ravel()] = 0 if method == "count" else np.nan
         if fill is not None and method in ("min", "max", "mode"):
             exp = np.where(np.isnan(exp), fill, exp)
@@ -99,10 +99,10 @@ def test_overlay(tmp_path):
     src[[3, 17]] = None  # cells without geometry have no pairs
     tgt = _boxes(-40, 30, 330, 3, 3)
     sp, tp = _irregular(tmp_path, "src", src), _irregular(tmp_path, "tgt", tgt)
-    xp = weft.write_crosswalk(tmp_path / "xw.weft", sp, tp)
-    with weft.open(sp) as sf, weft.open(tp) as tf:
+    xp = gulfo_reference.write_crosswalk(tmp_path / "xw.gulfo", sp, tp)
+    with gulfo_reference.open(sp) as sf, gulfo_reference.open(tp) as tf:
         sg, tg = sf.grid, tf.grid
-        with weft.open_crosswalk(xp, grids=[sp, tp]) as xw:
+        with gulfo_reference.open_crosswalk(xp, grids=[sp, tp]) as xw:
             assert xw.kind == "overlay" and xw.source.fingerprint == sg.fingerprint
             pairs = _brute_pairs(sg.geometries(), tg.geometries())
             s, t, area = xw._pairs
@@ -129,10 +129,10 @@ def test_overlay(tmp_path):
             with pytest.raises(ValueError):
                 xw.project(one, "median")
     # the crosswalk references both grids by fingerprint
-    with pytest.raises(weft.GridNotFound):
-        weft.open_crosswalk(xp, grids=[sp])
+    with pytest.raises(gulfo_reference.GridNotFound):
+        gulfo_reference.open_crosswalk(xp, grids=[sp])
     with pytest.raises(C.FormatError):
-        weft.open_crosswalk(sp)
+        gulfo_reference.open_crosswalk(sp)
 
 
 def test_zones(tmp_path):
@@ -142,8 +142,8 @@ def test_zones(tmp_path):
     geoms = np.array([shapely.box(-20, 95, 105, 260), shapely.box(105, 95, 250, 260),  # shared edge on pixel centres
                       shapely.Polygon([(150, 20), (390, 20), (390, 200)]), shapely.box(0, 0, 60, 60)], dtype=object)
     tp = _irregular(tmp_path, "zones", geoms)
-    xp = weft.write_crosswalk(tmp_path / "z.weft", sp, tp, chunks=(8, 16))
-    with weft.open(sp) as sf, weft.open(tp) as tf:
+    xp = gulfo_reference.write_crosswalk(tmp_path / "z.gulfo", sp, tp, chunks=(8, 16))
+    with gulfo_reference.open(sp) as sf, gulfo_reference.open(tp) as tf:
         rg, ig = sf.grid, tf.grid
         tg = ig.geometries()
         a, _, c, _, e, f = rg.transform
@@ -155,7 +155,7 @@ def test_zones(tmp_path):
                     hit = [t for t in range(len(tg)) if shapely.intersects_xy(tg[t], c + a * (j + .5), f + e * (i + .5))]
                     exp[i, j] = min(hit, default=-1)
         assert ((exp[None] == -1) | (exp[None] >= 0)).all() and len(np.unique(exp)) == 5
-        with weft.open_crosswalk(xp, grids=[sp, tp]) as xw:
+        with gulfo_reference.open_crosswalk(xp, grids=[sp, tp]) as xw:
             assert xw.kind == "zones" and tuple(xw._zone.chunks) == (1, 8, 16)
             assert np.array_equal(xw._zone.read().data[0], exp)
             assert np.array_equal(xw.pixels, np.bincount(exp[exp >= 0], minlength=len(tg)))
@@ -173,11 +173,11 @@ def test_zones(tmp_path):
             back = xw.project(zv, "sum", reverse=True)
             assert np.nansum(back, axis=(1, 2)) == pytest.approx((zv * (xw.pixels > 0)).sum(1))
     # compaction keeps the crosswalk's BLOBs
-    weft.compact(xp, grids=sp)
-    with weft.open_crosswalk(xp, grids=[sp, tp]) as xw:
+    gulfo_reference.compact(xp, grids=sp)
+    with gulfo_reference.open_crosswalk(xp, grids=[sp, tp]) as xw:
         assert np.array_equal(xw._zone.read().data[0], exp)
     with pytest.raises(TypeError):
-        weft.write_crosswalk(tmp_path / "bad.weft", tp, sp)  # irregular -> regular: use reverse
+        gulfo_reference.write_crosswalk(tmp_path / "bad.gulfo", tp, sp)  # irregular -> regular: use reverse
 
 
 @pytest.mark.parametrize("target", [([40, 0, 0, 0, -40, 240], (6, 3)),  # whole 4x4 blocks
@@ -187,9 +187,9 @@ def test_resample(tmp_path, target):
     mask[5:9, 2:7] = False
     sp = _regular(tmp_path, "s", [10, 0, 0, 0, -10, 240], (24, 12), mask=mask)
     tp = _regular(tmp_path, "t", *target)
-    with weft.open(sp) as sf, weft.open(tp) as tf:
+    with gulfo_reference.open(sp) as sf, gulfo_reference.open(tp) as tf:
         sg, tg = sf.grid, tf.grid
-        xw = weft.Crosswalk.resample(sg, tg)
+        xw = gulfo_reference.Crosswalk.resample(sg, tg)
         pairs = _brute_pairs(_pixel_boxes(sg), _pixel_boxes(tg))
         values = RNG.integers(0, 4, (2, 24, 12)).astype("float64")
         values[0, 0, :] = -1
@@ -202,6 +202,6 @@ def test_resample(tmp_path, target):
             blocks = np.where(mask, values[1], np.nan).reshape(6, 4, 3, 4)
             np.testing.assert_allclose(m, np.nanmean(blocks, axis=(1, 3)))
     with pytest.raises(ValueError):
-        weft.Crosswalk.resample(sg, weft.RegularGrid("EPSG:4326", [1, 0, 0, 0, -1, 0], (2, 2)))
+        gulfo_reference.Crosswalk.resample(sg, gulfo_reference.RegularGrid("EPSG:4326", [1, 0, 0, 0, -1, 0], (2, 2)))
     with pytest.raises(TypeError):
-        weft.write_crosswalk(tmp_path / "rr.weft", sp, tp)
+        gulfo_reference.write_crosswalk(tmp_path / "rr.gulfo", sp, tp)

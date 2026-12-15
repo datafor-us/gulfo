@@ -1,0 +1,1121 @@
+//! Python bindings for GULFo: the native module `gulfo._gulfo`.
+//!
+//! This layer is deliberately thin: it moves arrays, tables and definitions across the
+//! boundary and releases the GIL around file work. The Python package `gulfo` builds the
+//! user-facing API on it (selections, polars catalogs, grid helpers).
+//!
+//! Conventions:
+//! - Arrays cross as NumPy arrays in C order, with the array's own dtype.
+//! - Table columns cross as dicts: `name`, `type` (a GULFo table type, SPEC §2.5), `len`,
+//!   optional `tz` and `valid` (a bool array, present only when the column has nulls), and
+//!   the values: `values` (an array of the physical type) for primitives, dates, timestamps
+//!   and durations; `lens` (int32) and `data` (bytes) for strings and binary; `lens` and
+//!   `child` (a dict without name or validity) for lists; nothing more for null columns.
+//! - Definitions that are JSON in the file (attributes, array metadata, grid information)
+//!   cross as JSON text.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use gulfo::codecs::{Selection, pipelines_from_json};
+use gulfo::data::{DType, Data, NdArray, Scalar};
+use gulfo::overview::Method;
+use gulfo::table::{ColType, Column, Table, Values};
+use gulfo::{ArraySpec, Collection, Decimals, File, Grid, GridSource, GridTarget, Grids, Merge, NewGrid, RegularGrid};
+use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods};
+use pyo3::create_exception;
+use pyo3::exceptions::{PyException, PyKeyError, PyLookupError, PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+use serde_json::{Value, json};
+
+create_exception!(_gulfo, FormatError, PyException, "The file breaks the GULFo format.");
+create_exception!(_gulfo, GridNotFound, PyLookupError, "No grid source has the grid a file references.");
+create_exception!(_gulfo, CollectionError, FormatError, "A collection member disagrees with the collection or its index.");
+
+/// A GULFo error as the matching Python exception.
+fn err(e: gulfo::Error) -> PyErr {
+    match e {
+        gulfo::Error::Format(m) => FormatError::new_err(m),
+        gulfo::Error::GridNotFound(m) => GridNotFound::new_err(m),
+        gulfo::Error::Collection(m) => CollectionError::new_err(m),
+        gulfo::Error::Value(m) => PyValueError::new_err(m),
+        gulfo::Error::Io(e) => e.into(), // FileNotFoundError and the like
+        gulfo::Error::Json(e) => PyValueError::new_err(e.to_string()),
+        // raised by a Python grid lookup: re-raise it as it was
+        gulfo::Error::External(e) => match e.downcast::<PyErr>() {
+            Ok(e) => *e,
+            Err(e) => PyRuntimeError::new_err(e.to_string()),
+        },
+    }
+}
+
+trait OrPy<T> {
+    fn py(self) -> PyResult<T>;
+}
+
+impl<T> OrPy<T> for gulfo::Result<T> {
+    fn py(self) -> PyResult<T> {
+        self.map_err(err)
+    }
+}
+
+fn value_error(m: impl Into<String>) -> PyErr {
+    PyValueError::new_err(m.into())
+}
+
+fn parse_json(s: &str, what: &str) -> PyResult<Value> {
+    serde_json::from_str(s).map_err(|e| value_error(format!("{what}: {e}")))
+}
+
+// --- arrays ---------------------------------------------------------------------------------
+
+fn to_numpy<'py, T: Element>(py: Python<'py>, v: Vec<T>, shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
+    Ok(PyArray1::from_vec(py, v).reshape(shape.to_vec())?.into_any())
+}
+
+/// A typed buffer as a NumPy array of `shape`.
+fn data_to_numpy<'py>(py: Python<'py>, d: Data, shape: &[usize]) -> PyResult<Bound<'py, PyAny>> {
+    match d {
+        Data::Bool(v) => to_numpy(py, v.into_iter().map(|b| b != 0).collect::<Vec<bool>>(), shape),
+        Data::Int8(v) => to_numpy(py, v, shape),
+        Data::Int16(v) => to_numpy(py, v, shape),
+        Data::Int32(v) => to_numpy(py, v, shape),
+        Data::Int64(v) => to_numpy(py, v, shape),
+        Data::UInt8(v) => to_numpy(py, v, shape),
+        Data::UInt16(v) => to_numpy(py, v, shape),
+        Data::UInt32(v) => to_numpy(py, v, shape),
+        Data::UInt64(v) => to_numpy(py, v, shape),
+        Data::Float32(v) => to_numpy(py, v, shape),
+        Data::Float64(v) => to_numpy(py, v, shape),
+    }
+}
+
+fn nd_to_numpy<'py>(py: Python<'py>, a: NdArray) -> PyResult<Bound<'py, PyAny>> {
+    data_to_numpy(py, a.data, &a.shape)
+}
+
+fn extract<T: Element + Copy>(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<(Vec<T>, Vec<usize>)> {
+    let a: PyReadonlyArrayDyn<T> = obj.extract().map_err(|_| value_error(format!("expected a NumPy array of {}", dtype.name())))?;
+    let shape = a.shape().to_vec();
+    let v = match a.as_slice() {
+        Ok(s) => s.to_vec(),
+        Err(_) => a.as_array().iter().copied().collect(),
+    };
+    Ok((v, shape))
+}
+
+/// A NumPy array of element type `dtype` as a typed buffer and its shape.
+fn numpy_to_data(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<(Data, Vec<usize>)> {
+    Ok(match dtype {
+        DType::Bool => {
+            let (v, s) = extract::<bool>(obj, dtype)?;
+            (Data::Bool(v.into_iter().map(u8::from).collect()), s)
+        }
+        DType::Int8 => extract(obj, dtype).map(|(v, s)| (Data::Int8(v), s))?,
+        DType::Int16 => extract(obj, dtype).map(|(v, s)| (Data::Int16(v), s))?,
+        DType::Int32 => extract(obj, dtype).map(|(v, s)| (Data::Int32(v), s))?,
+        DType::Int64 => extract(obj, dtype).map(|(v, s)| (Data::Int64(v), s))?,
+        DType::UInt8 => extract(obj, dtype).map(|(v, s)| (Data::UInt8(v), s))?,
+        DType::UInt16 => extract(obj, dtype).map(|(v, s)| (Data::UInt16(v), s))?,
+        DType::UInt32 => extract(obj, dtype).map(|(v, s)| (Data::UInt32(v), s))?,
+        DType::UInt64 => extract(obj, dtype).map(|(v, s)| (Data::UInt64(v), s))?,
+        DType::Float32 => extract(obj, dtype).map(|(v, s)| (Data::Float32(v), s))?,
+        DType::Float64 => extract(obj, dtype).map(|(v, s)| (Data::Float64(v), s))?,
+    })
+}
+
+fn nd_from_numpy(obj: &Bound<'_, PyAny>, dtype: DType) -> PyResult<NdArray> {
+    let (d, shape) = numpy_to_data(obj, dtype)?;
+    NdArray::new(shape, d).py()
+}
+
+/// Position lists (one int64 array per dimension) as indexes.
+fn positions(idx: Vec<PyReadonlyArray1<'_, i64>>) -> PyResult<Vec<Vec<usize>>> {
+    idx.iter()
+        .map(|a| a.as_array().iter().map(|&p| usize::try_from(p).map_err(|_| value_error(format!("negative position {p}")))).collect())
+        .collect()
+}
+
+// --- tables ---------------------------------------------------------------------------------
+
+/// The values of a column (or a list's child) into `d`.
+fn values_to_py(py: Python<'_>, ty: &ColType, v: &Values, d: &Bound<'_, PyDict>) -> PyResult<()> {
+    d.set_item("type", ty.name())?;
+    d.set_item("len", v.len())?;
+    match v {
+        Values::Prim(data) => d.set_item("values", data_to_numpy(py, data.clone(), &[data.len()])?)?,
+        Values::Bytes { lens, data } => {
+            d.set_item("lens", PyArray1::from_slice(py, lens))?;
+            d.set_item("data", PyBytes::new(py, data))?;
+        }
+        Values::List { lens, child } => {
+            let ColType::List(inner) = ty else { return Err(value_error("list values without a list type")) };
+            d.set_item("lens", PyArray1::from_slice(py, lens))?;
+            let c = PyDict::new(py);
+            values_to_py(py, inner, child, &c)?;
+            d.set_item("child", c)?;
+        }
+        Values::Null(_) => {}
+    }
+    Ok(())
+}
+
+fn column_to_py<'py>(py: Python<'py>, c: &Column) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("name", &c.name)?;
+    values_to_py(py, &c.ty, &c.values, &d)?;
+    if let Some(tz) = &c.tz {
+        d.set_item("tz", tz)?;
+    }
+    if let Some(v) = &c.validity
+        && c.ty != ColType::Null
+    {
+        d.set_item("valid", PyArray1::from_slice(py, v))?;
+    }
+    Ok(d)
+}
+
+fn table_to_py<'py>(py: Python<'py>, t: &Table) -> PyResult<Bound<'py, PyList>> {
+    PyList::new(py, t.columns.iter().map(|c| column_to_py(py, c)).collect::<PyResult<Vec<_>>>()?)
+}
+
+fn item<'py>(d: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    d.get_item(key)?.ok_or_else(|| PyKeyError::new_err(format!("column dict has no {key:?}")))
+}
+
+fn i32s(obj: &Bound<'_, PyAny>) -> PyResult<Vec<i32>> {
+    let a: PyReadonlyArray1<i32> = obj.extract().map_err(|_| value_error("lens must be an int32 array"))?;
+    Ok(a.as_array().to_vec())
+}
+
+fn values_from_py(ty: &ColType, d: &Bound<'_, PyDict>) -> PyResult<Values> {
+    Ok(match ty {
+        ColType::Null => Values::Null(item(d, "len")?.extract()?),
+        ColType::String | ColType::Binary => Values::Bytes { lens: i32s(&item(d, "lens")?)?, data: item(d, "data")?.extract::<Vec<u8>>()? },
+        ColType::List(inner) => {
+            let child = item(d, "child")?;
+            let child = child.cast::<PyDict>()?;
+            Values::List { lens: i32s(&item(d, "lens")?)?, child: Box::new(values_from_py(inner, child)?) }
+        }
+        ColType::Prim(dt) => Values::Prim(numpy_to_data(&item(d, "values")?, *dt)?.0),
+        ColType::Date32 => Values::Prim(numpy_to_data(&item(d, "values")?, DType::Int32)?.0),
+        ColType::Timestamp(_) | ColType::Duration(_) => Values::Prim(numpy_to_data(&item(d, "values")?, DType::Int64)?.0),
+    })
+}
+
+fn column_from_py(d: &Bound<'_, PyAny>) -> PyResult<Column> {
+    let d = d.cast::<PyDict>()?;
+    let name: String = item(d, "name")?.extract()?;
+    let ty = ColType::parse(&item(d, "type")?.extract::<String>()?).py()?;
+    let mut c = Column::new(name, ty.clone(), values_from_py(&ty, d)?);
+    c.tz = d.get_item("tz")?.map(|x| x.extract()).transpose()?;
+    if let Some(v) = d.get_item("valid")? {
+        let a: PyReadonlyArray1<bool> = v.extract().map_err(|_| value_error("valid must be a bool array"))?;
+        let v = a.as_array().to_vec();
+        if v.len() != c.len() {
+            return Err(value_error(format!("column {:?}: {} validity flags for {} rows", c.name, v.len(), c.len())));
+        }
+        if v.iter().any(|b| !b) {
+            c.validity = Some(v);
+        }
+    }
+    Ok(c)
+}
+
+fn table_from_py(columns: &Bound<'_, PyList>, rows: usize) -> PyResult<Table> {
+    let columns: Vec<Column> = columns.iter().map(|c| column_from_py(&c)).collect::<PyResult<_>>()?;
+    if let Some(c) = columns.iter().find(|c| c.len() != rows) {
+        return Err(value_error(format!("column {:?} has {} rows, not {rows}", c.name, c.len())));
+    }
+    Ok(Table { rows, columns })
+}
+
+// --- grids ----------------------------------------------------------------------------------
+
+/// The grid of an open file or collection, or a grid already resolved; None for anything
+/// else.
+fn grid_of(o: &Bound<'_, PyAny>) -> PyResult<Option<Arc<Grid>>> {
+    if let Ok(f) = o.cast::<PyFile>() {
+        return Ok(Some(f.borrow().lock()?.as_ref().unwrap().grid.clone()));
+    }
+    if let Ok(c) = o.cast::<PyCollection>() {
+        return Ok(Some(c.borrow().inner.grid.clone()));
+    }
+    if let Ok(g) = o.cast::<PyGrid>() {
+        return Ok(Some(g.borrow().inner.clone()));
+    }
+    Ok(None)
+}
+
+/// Where a mapping or lookup says a grid is: an open grid, or the path of a file embedding it.
+fn grid_target(o: &Bound<'_, PyAny>) -> PyResult<GridTarget> {
+    Ok(match grid_of(o)? {
+        Some(g) => GridTarget::Grid(g),
+        None => GridTarget::Path(o.extract()?),
+    })
+}
+
+/// A grid source: an open grid, a mapping from fingerprint to target, a callable taking a
+/// fingerprint and returning a target or None, or a path (a grid file, a directory of them
+/// or a library).
+fn grid_source(o: &Bound<'_, PyAny>) -> PyResult<GridSource> {
+    if let Some(g) = grid_of(o)? {
+        return Ok(GridSource::Grid(g));
+    }
+    if let Ok(m) = o.cast::<PyDict>() {
+        let map = m.iter().map(|(k, v)| Ok((k.extract::<String>()?, grid_target(&v)?))).collect::<PyResult<_>>()?;
+        return Ok(GridSource::Map(map));
+    }
+    if o.is_callable() {
+        let f: Py<PyAny> = o.clone().unbind();
+        let ext = |e: PyErr| gulfo::Error::External(Box::new(e));
+        return Ok(GridSource::Lookup(Arc::new(move |fp: &str| {
+            Python::attach(|py| {
+                let t = f.bind(py).call1((fp,)).map_err(ext)?;
+                if t.is_none() { Ok(None) } else { grid_target(&t).map(Some).map_err(ext) }
+            })
+        })));
+    }
+    Ok(GridSource::path(o.extract::<PathBuf>()?))
+}
+
+/// The resolver for an optional `Grids` argument: the one given (shared, with what it has
+/// found so far) or an empty one.
+fn resolver(grids: Option<PyRef<'_, PyGrids>>) -> Arc<Grids> {
+    grids.map(|g| g.inner.clone()).unwrap_or_default()
+}
+
+/// Grid sources, tried in turn, that remember the grids they find: share one between opens
+/// to scan directories, read libraries and read each grid only once.
+#[pyclass(module = "gulfo._gulfo", name = "Grids", frozen)]
+struct PyGrids {
+    inner: Arc<Grids>,
+}
+
+#[pymethods]
+impl PyGrids {
+    #[new]
+    fn new(sources: &Bound<'_, PyList>) -> PyResult<PyGrids> {
+        let sources = sources.iter().map(|s| grid_source(&s)).collect::<PyResult<_>>()?;
+        Ok(PyGrids { inner: Arc::new(Grids::new(sources)) })
+    }
+
+    /// The grid with `fingerprint`.
+    fn resolve(&self, py: Python<'_>, fingerprint: &str) -> PyResult<PyGrid> {
+        let g = self.inner.clone();
+        Ok(PyGrid { inner: py.detach(|| g.resolve(fingerprint)).py()? })
+    }
+
+    /// Remember the grid of an open file or collection (the full grid, for a cell subset).
+    fn add(&self, grid: &Bound<'_, PyAny>) -> PyResult<()> {
+        let g = grid_of(grid)?.ok_or_else(|| value_error("add takes an open File, Collection or Grid"))?;
+        self.inner.add(&g);
+        Ok(())
+    }
+
+    /// Fingerprints of the grids found or added so far.
+    fn cached(&self) -> Vec<String> {
+        self.inner.cached()
+    }
+}
+
+/// A grid resolved by fingerprint, not tied to an open file.
+#[pyclass(module = "gulfo._gulfo", name = "Grid", frozen)]
+struct PyGrid {
+    inner: Arc<Grid>,
+}
+
+#[pymethods]
+impl PyGrid {
+    fn grid_info(&self) -> String {
+        grid_info(&self.inner).to_string()
+    }
+
+    fn grid_mask<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        grid_mask(py, &self.inner, level)
+    }
+
+    #[pyo3(signature = (level, columns=None))]
+    fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
+        grid_cells_py(py, &self.inner, level, columns)
+    }
+}
+
+fn grid_info(g: &Grid) -> Value {
+    let mut v = json!({
+        "type": g.kind(), "crs": g.crs(), "fingerprint": g.fingerprint(), "levels": g.levels(),
+        "spatial_dims": g.spatial_dims(),
+        "shapes": (0..=g.levels()).map(|l| g.spatial_shape(l)).collect::<Vec<_>>(),
+    });
+    if let Grid::Regular(r) = g {
+        v["transform"] = json!(r.transform);
+    }
+    if let Grid::Subset(s) = g {
+        v["indexes"] = json!(s.indexes);
+        v["parent"] = grid_info(&s.grid);
+    }
+    v
+}
+
+/// The cells table of an irregular grid (or the rows of a subset's cells) at `level`: only
+/// the named columns, if given.
+fn grid_cells(g: &Grid, level: usize, columns: Option<&[&str]>) -> gulfo::Result<Table> {
+    match g {
+        Grid::Irregular(ig) => ig.cell_columns(level, columns),
+        Grid::Subset(sg) => {
+            if level > 0 {
+                return Err(gulfo::Error::Value("a subset grid has no overview levels".into()));
+            }
+            Ok(grid_cells(&sg.grid, 0, columns)?.take(&sg.indexes))
+        }
+        Grid::Regular(_) => Err(gulfo::Error::Value("a regular grid has no cells table".into())),
+    }
+}
+
+// --- arrays specs ---------------------------------------------------------------------------
+
+/// Valid cells of a regular grid at `level` (None: every cell is valid).
+fn grid_mask<'py>(py: Python<'py>, g: &Grid, level: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let Grid::Regular(r) = g else { return Err(value_error("only regular grids have masks")) };
+    if level > r.levels {
+        return Err(value_error(format!("the grid has {} overview levels", r.levels)));
+    }
+    let (h, w) = r.spatial_shape(level);
+    r.mask(level).py()?.map(|m| to_numpy(py, m.to_vec(), &[h, w])).transpose()
+}
+
+fn grid_cells_py<'py>(py: Python<'py>, g: &Grid, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
+    let names: Option<Vec<&str>> = columns.as_ref().map(|c| c.iter().map(String::as_str).collect());
+    let t = py.detach(|| grid_cells(g, level, names.as_deref())).py()?;
+    table_to_py(py, &t)
+}
+
+fn scalar(v: &Bound<'_, PyAny>) -> PyResult<Scalar> {
+    if let Ok(b) = v.extract::<bool>()
+        && v.is_instance_of::<pyo3::types::PyBool>()
+    {
+        return Ok(Scalar::Bool(b));
+    }
+    if let Ok(i) = v.extract::<i64>() {
+        return Ok(Scalar::Int(i));
+    }
+    if let Ok(u) = v.extract::<u64>() {
+        return Ok(Scalar::UInt(u));
+    }
+    Ok(Scalar::Float(v.extract::<f64>().map_err(|_| value_error("fill_value must be a number or a bool"))?))
+}
+
+fn array_meta(a: &gulfo::Array) -> Value {
+    json!({
+        "dtype": a.dtype.name(),
+        "dims": a.dims(),
+        "chunks": a.chunks,
+        "fill_value": a.fill_json,
+        "levels": a.levels,
+        "overview": a.overview,
+        "n_entries": a.n_entries,
+        "shapes": (0..=a.levels).map(|l| a.shape(l)).collect::<Vec<_>>(),
+        "axes": a.axes.iter().map(|x| json!({"name": x.name, "sorted": x.sorted})).collect::<Vec<_>>(),
+        "pipelines": a.meta.get("pipelines"),
+        "codec_selection": a.meta.get("codec_selection"),
+        "attrs": a.attrs,
+    })
+}
+
+// --- files ----------------------------------------------------------------------------------
+
+/// An open GULFo file. Methods take the array name; the Python `gulfo.File` wraps them.
+#[pyclass(module = "gulfo._gulfo", name = "File")]
+struct PyFile {
+    inner: Mutex<Option<File>>,
+}
+
+fn new_file(f: File) -> PyFile {
+    PyFile { inner: Mutex::new(Some(f)) }
+}
+
+fn closed() -> PyErr {
+    value_error("the file is closed")
+}
+
+fn no_array(name: &str) -> PyErr {
+    PyKeyError::new_err(format!("no array {name:?}"))
+}
+
+impl PyFile {
+    fn lock(&self) -> PyResult<MutexGuard<'_, Option<File>>> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            return Err(closed());
+        }
+        Ok(g)
+    }
+
+    /// Run `f` on the file without the GIL.
+    fn with<T: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut File) -> PyResult<T> + Send) -> PyResult<T> {
+        py.detach(|| {
+            let mut g = self.lock()?;
+            f(g.as_mut().unwrap())
+        })
+    }
+
+    fn dtype(&self, name: &str) -> PyResult<DType> {
+        let g = self.lock()?;
+        Ok(g.as_ref().unwrap().array(name).ok_or_else(|| no_array(name))?.dtype)
+    }
+
+    fn with_array<T: Send>(&self, py: Python<'_>, name: &str, f: impl FnOnce(&mut gulfo::Array) -> PyResult<T> + Send) -> PyResult<T> {
+        self.with(py, |file| f(file.array_mut(name).ok_or_else(|| no_array(name))?))
+    }
+}
+
+#[pymethods]
+impl PyFile {
+    #[getter]
+    fn path(&self) -> PyResult<std::ffi::OsString> {
+        // a str, which keeps the "//" of a URL (a pathlib.Path would not)
+        Ok(self.lock()?.as_ref().unwrap().path.clone().into_os_string())
+    }
+
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    /// Threads that decode and encode chunks.
+    #[getter]
+    fn workers(&self) -> PyResult<usize> {
+        Ok(self.lock()?.as_ref().unwrap().workers())
+    }
+
+    #[setter]
+    fn set_workers(&self, n: usize) -> PyResult<()> {
+        self.lock()?.as_mut().unwrap().set_workers(n);
+        Ok(())
+    }
+
+    /// Array names, in file order.
+    fn array_names(&self) -> PyResult<Vec<String>> {
+        Ok(self.lock()?.as_ref().unwrap().arrays.iter().map(|a| a.name.clone()).collect())
+    }
+
+    /// Grid information as JSON.
+    fn grid_info(&self) -> PyResult<String> {
+        Ok(grid_info(&self.lock()?.as_ref().unwrap().grid).to_string())
+    }
+
+    /// Valid cells of a regular grid at `level` (None: every cell is valid).
+    fn grid_mask<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let g = self.lock()?.as_ref().unwrap().grid.clone();
+        grid_mask(py, &g, level)
+    }
+
+    /// The cells table of an irregular grid (or subset) at `level`.
+    #[pyo3(signature = (level, columns=None))]
+    fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
+        let g = self.lock()?.as_ref().unwrap().grid.clone();
+        grid_cells_py(py, &g, level, columns)
+    }
+
+    /// File attributes as JSON.
+    fn attrs(&self) -> PyResult<String> {
+        Ok(self.lock()?.as_ref().unwrap().attrs().to_string())
+    }
+
+    fn set_attrs(&self, attrs: &str) -> PyResult<()> {
+        let v = parse_json(attrs, "attrs")?;
+        if !v.is_object() {
+            return Err(value_error("attrs must be a dict"));
+        }
+        *self.lock()?.as_mut().unwrap().attrs_mut() = v;
+        Ok(())
+    }
+
+    fn set_compaction(&self, threshold: Option<f64>, merge_full: bool) -> PyResult<()> {
+        let mut g = self.lock()?;
+        let f = g.as_mut().unwrap();
+        f.compact_threshold = threshold;
+        f.merge_full = merge_full;
+        Ok(())
+    }
+
+    /// (size, live, dead) bytes.
+    fn space(&self, py: Python<'_>) -> PyResult<(u64, u64, u64)> {
+        self.with(py, |f| f.space().py().map(|s| (s.size, s.live, s.dead)))
+    }
+
+    fn flush(&self, py: Python<'_>) -> PyResult<()> {
+        self.with(py, |f| f.flush().py())
+    }
+
+    /// Flush (when writing) and close; closing twice is allowed.
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            let f = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take();
+            f.map_or(Ok(()), |f| f.close().py())
+        })
+    }
+
+    /// An array's metadata as JSON.
+    fn array_meta(&self, name: &str) -> PyResult<String> {
+        let g = self.lock()?;
+        let a = g.as_ref().unwrap().array(name).ok_or_else(|| no_array(name))?;
+        Ok(array_meta(a).to_string())
+    }
+
+    /// The values of an axis, as a column dict.
+    fn axis<'py>(&self, py: Python<'py>, name: &str, axis: &str) -> PyResult<Bound<'py, PyDict>> {
+        let g = self.lock()?;
+        let a = g.as_ref().unwrap().array(name).ok_or_else(|| no_array(name))?;
+        let x = a.axis(axis).ok_or_else(|| PyKeyError::new_err(format!("array {name:?} has no axis {axis:?}")))?;
+        column_to_py(py, &x.values)
+    }
+
+    fn catalog<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
+        let t = self.with_array(py, name, |a| a.catalog().py())?;
+        table_to_py(py, &t)
+    }
+
+    /// Coverage rows (SPEC §2.4): `[e0, e1, a0, a1, ...]` per box, as an int64 array of shape
+    /// (rows, 2 + 2 * axes).
+    fn coverage<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+        let (rows, w) = self.with_array(py, name, |a| Ok((a.coverage().py()?, 2 + 2 * a.axes.len())))?;
+        let n = rows.len();
+        to_numpy(py, rows.concat(), &[n, w])
+    }
+
+    /// The cross product of per-dimension positions at `level`.
+    fn read<'py>(&self, py: Python<'py>, name: &str, idx: Vec<PyReadonlyArray1<'py, i64>>, level: usize) -> PyResult<Bound<'py, PyAny>> {
+        let idx = positions(idx)?;
+        let out = self.with_array(py, name, |a| a.read_positions(&idx, level).py())?;
+        nd_to_numpy(py, out)
+    }
+
+    fn read_chunk<'py>(&self, py: Python<'py>, name: &str, coords: Vec<usize>, level: usize) -> PyResult<Bound<'py, PyAny>> {
+        let out = self.with_array(py, name, |a| a.read_chunk(&coords, level).py())?;
+        nd_to_numpy(py, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (name, dtype, chunks, axes, fill_value, overview, overview_levels, overview_decimals, pipelines, codec_selection, attrs))]
+    fn create_array(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        dtype: &str,
+        chunks: Vec<usize>,
+        axes: Vec<(String, Bound<'_, PyAny>, Option<bool>)>,
+        fill_value: Option<Bound<'_, PyAny>>,
+        overview: Option<&str>,
+        overview_levels: Option<usize>,
+        overview_decimals: Bound<'_, PyAny>,
+        pipelines: Option<&str>,
+        codec_selection: &str,
+        attrs: &str,
+    ) -> PyResult<()> {
+        let mut s = ArraySpec::new(DType::parse(dtype).py()?, &chunks);
+        for (n, values, sorted) in &axes {
+            s = s.axis(n, column_from_py(values)?, *sorted);
+        }
+        s.fill_value = fill_value.as_ref().map(scalar).transpose()?;
+        s.overview = overview.map(Method::parse).transpose().py()?;
+        s.overview_levels = overview_levels;
+        s.overview_decimals = if overview_decimals.is_none() {
+            Decimals::None
+        } else if let Ok(x) = overview_decimals.extract::<String>() {
+            if x != "auto" {
+                return Err(value_error(format!("overview_decimals must be 'auto', None or an int, not {x:?}")));
+            }
+            Decimals::Auto
+        } else {
+            let p: i32 = overview_decimals.extract().map_err(|_| value_error("overview_decimals must be 'auto', None or an int"))?;
+            if p < 0 || overview_decimals.is_instance_of::<pyo3::types::PyBool>() {
+                return Err(value_error("overview_decimals must be a non-negative int"));
+            }
+            Decimals::Places(p)
+        };
+        if let Some(p) = pipelines {
+            s.pipelines = Some(pipelines_from_json(Some(&parse_json(p, "pipelines")?)).py()?);
+        }
+        s.codec_selection = Selection::parse(codec_selection).py()?;
+        s.attrs = parse_json(attrs, "attrs")?;
+        self.with(py, |f| f.create_array(name, s).py().map(|_| ()))
+    }
+
+    /// Append catalog rows and optionally their data; returns the first new entry.
+    #[pyo3(signature = (name, columns, rows, data=None))]
+    fn append(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        columns: &Bound<'_, PyList>,
+        rows: usize,
+        data: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let cat = table_from_py(columns, rows)?;
+        let dtype = self.dtype(name)?;
+        let nd = data.map(|d| nd_from_numpy(&d, dtype)).transpose()?;
+        self.with_array(py, name, |a| a.append(&cat, nd.as_ref()).py())
+    }
+
+    fn write(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        data: &Bound<'_, PyAny>,
+        entry: usize,
+        axis_starts: Vec<(String, usize)>,
+        window_origin: (usize, usize),
+    ) -> PyResult<()> {
+        let nd = nd_from_numpy(data, self.dtype(name)?)?;
+        self.with_array(py, name, |a| {
+            let starts: Vec<(&str, usize)> = axis_starts.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+            a.write(&nd, entry, &starts, window_origin).py()
+        })
+    }
+
+    fn extend_axis(&self, py: Python<'_>, name: &str, axis: &str, values: &Bound<'_, PyAny>) -> PyResult<()> {
+        let c = column_from_py(values)?;
+        self.with_array(py, name, |a| a.extend_axis(axis, &c).py())
+    }
+}
+
+/// `HttpOptions` from a dict of `tail`, `gap`, `workers`, `max_request`, `cache`, `timeout`.
+fn http_options(d: &Bound<'_, PyDict>) -> PyResult<gulfo::HttpOptions> {
+    let mut o = gulfo::HttpOptions::default();
+    for (k, v) in d.iter() {
+        match k.extract::<String>()?.as_str() {
+            "tail" => o.tail = v.extract()?,
+            "gap" => o.gap = v.extract()?,
+            "workers" => o.workers = v.extract()?,
+            "max_request" => o.max_request = v.extract()?,
+            "cache" => o.cache = v.extract()?,
+            "timeout" => o.timeout = v.extract()?,
+            k => return Err(value_error(format!("unknown reader option {k:?}"))),
+        }
+    }
+    Ok(o)
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, mode="r", grids=None, compact_threshold=None, merge_full=false, reader_options=None))]
+fn open(
+    py: Python<'_>,
+    path: PathBuf,
+    mode: &str,
+    grids: Option<PyRef<'_, PyGrids>>,
+    compact_threshold: Option<f64>,
+    merge_full: bool,
+    reader_options: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyFile> {
+    let g = resolver(grids);
+    let http = match reader_options {
+        Some(d) if gulfo::is_url(&path) => Some(http_options(d)?),
+        _ => None,
+    };
+    let mut f = py.detach(|| match (mode, http) {
+        ("r", Some(o)) => {
+            let url = path.to_str().expect("a URL is UTF-8");
+            File::from_source(&path, Arc::new(gulfo::HttpSource::open(url, o).py()?), &g).py()
+        }
+        ("r", None) => File::open(&path, &g).py(),
+        ("a", _) => File::open_append(&path, &g).py(),
+        (m, _) => Err(value_error(format!("mode must be 'r' or 'a', not {m:?}"))),
+    })?;
+    f.compact_threshold = compact_threshold;
+    f.merge_full = merge_full;
+    Ok(new_file(f))
+}
+
+/// Create a file with a new regular grid.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (path, crs, transform, shape, mask, levels, attrs, stream))]
+fn create_regular(
+    py: Python<'_>,
+    path: PathBuf,
+    crs: &str,
+    transform: [f64; 6],
+    shape: (usize, usize),
+    mask: Option<Bound<'_, PyAny>>,
+    levels: Option<usize>,
+    attrs: &str,
+    stream: bool,
+) -> PyResult<PyFile> {
+    let mask = match mask {
+        Some(m) => {
+            let (d, s) = numpy_to_data(&m, DType::Bool)?;
+            if s != [shape.0, shape.1] {
+                return Err(value_error("mask shape does not match grid shape"));
+            }
+            let Data::Bool(v) = d else { unreachable!() };
+            Some(v.into_iter().map(|b| b != 0).collect())
+        }
+        None => None,
+    };
+    let g = RegularGrid::new(crs, transform, shape, mask, levels).py()?;
+    let attrs = parse_json(attrs, "attrs")?;
+    Ok(new_file(py.detach(|| File::create(&path, NewGrid::Regular(g), attrs, stream)).py()?))
+}
+
+/// Create a file on the grid of another file: embedded, referenced, or (with `cells`) a
+/// reference to some of its level-0 cells.
+#[pyfunction]
+#[pyo3(signature = (path, source, reference, cells, attrs, stream))]
+fn create_on_grid(
+    py: Python<'_>,
+    path: PathBuf,
+    source: &Bound<'_, PyAny>,
+    reference: bool,
+    cells: Option<PyReadonlyArray1<'_, i64>>,
+    attrs: &str,
+    stream: bool,
+) -> PyResult<PyFile> {
+    let cells = cells.map(|c| c.as_array().to_vec());
+    let attrs = parse_json(attrs, "attrs")?;
+    // the grid of an open file or collection (already resolved, even if the file references
+    // it) or a resolved grid, or that of the file at a path
+    let open = grid_of(source)?;
+    let grid_path: Option<PathBuf> = if open.is_none() { Some(source.extract()?) } else { None };
+    let f = py.detach(|| {
+        let grid = match open {
+            Some(g) => g,
+            None => File::open(grid_path.as_ref().unwrap(), &Grids::none()).py()?.grid.clone(),
+        };
+        let ng = match (cells, reference) {
+            (Some(ids), true) => NewGrid::Subset(grid, ids),
+            (Some(_), false) => return Err(value_error("a subset of cells must reference its grid")),
+            (None, true) => NewGrid::Reference(grid),
+            (None, false) => NewGrid::Embed(grid),
+        };
+        File::create(&path, ng, attrs, stream).py()
+    })?;
+    Ok(new_file(f))
+}
+
+/// Compact `src` in place or into `dst`; returns (size_before, size_after, rewritten).
+#[pyfunction]
+#[pyo3(signature = (src, dst, slack, merge, grids, workers=None))]
+fn compact(
+    py: Python<'_>,
+    src: PathBuf,
+    dst: Option<PathBuf>,
+    slack: f64,
+    merge: &str,
+    grids: Option<PyRef<'_, PyGrids>>,
+    workers: Option<usize>,
+) -> PyResult<(u64, u64, u64)> {
+    let merge = match merge {
+        "all" => Merge::All,
+        "full" => Merge::Full,
+        "none" => Merge::None,
+        m => return Err(value_error(format!("merge must be True, False or 'full', not {m:?}"))),
+    };
+    let g = resolver(grids);
+    let workers = workers.unwrap_or_else(gulfo::default_workers);
+    let st = py.detach(|| gulfo::compact_with(&src, dst.as_deref(), slack, merge, &g, workers)).py()?;
+    Ok((st.size_before, st.size_after, st.rewritten))
+}
+
+// --- collections ----------------------------------------------------------------------------
+
+/// A collection of files sharing a grid (SPEC §8), read through its index or its members.
+#[pyclass(module = "gulfo._gulfo", name = "Collection")]
+struct PyCollection {
+    inner: Collection,
+}
+
+impl PyCollection {
+    fn array(&self, name: &str) -> PyResult<&gulfo::collection::CollectionArray> {
+        self.inner.array(name).ok_or_else(|| no_array(name))
+    }
+}
+
+#[pymethods]
+impl PyCollection {
+    fn grid_info(&self) -> String {
+        grid_info(&self.inner.grid).to_string()
+    }
+
+    /// Valid cells of a regular grid at `level` (None: every cell is valid).
+    fn grid_mask<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
+        grid_mask(py, &self.inner.grid, level)
+    }
+
+    /// The cells table of an irregular grid at `level`.
+    #[pyo3(signature = (level, columns=None))]
+    fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
+        grid_cells_py(py, &self.inner.grid, level, columns)
+    }
+
+    fn array_names(&self) -> Vec<String> {
+        self.inner.arrays.iter().map(|a| a.name.clone()).collect()
+    }
+
+    fn member_paths(&self) -> Vec<std::ffi::OsString> {
+        self.inner.member_paths().into_iter().map(|p| p.as_os_str().to_owned()).collect()
+    }
+
+    fn array_meta(&self, name: &str) -> PyResult<String> {
+        let a = self.array(name)?;
+        let g = &self.inner.grid;
+        let mut dims = vec!["entry".to_string()];
+        dims.extend(a.axes.iter().map(|x| x.name.clone()));
+        dims.extend(g.spatial_dims().iter().map(|s| s.to_string()));
+        Ok(json!({
+            "dtype": a.dtype.name(),
+            "dims": dims,
+            "fill_value": a.fill_value.to_json(),
+            "levels": a.levels,
+            "n_entries": a.n_entries(),
+            "shapes": (0..=a.levels).map(|l| a.shape(g, l)).collect::<Vec<_>>(),
+            "axes": a.axes.iter().map(|x| json!({"name": x.name, "sorted": x.sorted})).collect::<Vec<_>>(),
+            "member": a.member,
+        })
+        .to_string())
+    }
+
+    fn axis<'py>(&self, py: Python<'py>, name: &str, axis: &str) -> PyResult<Bound<'py, PyDict>> {
+        let a = self.array(name)?;
+        let x =
+            a.axes.iter().find(|x| x.name == axis).ok_or_else(|| PyKeyError::new_err(format!("array {name:?} has no axis {axis:?}")))?;
+        column_to_py(py, &x.values)
+    }
+
+    fn catalog<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
+        table_to_py(py, &self.array(name)?.catalog)
+    }
+
+    fn read<'py>(&self, py: Python<'py>, name: &str, idx: Vec<PyReadonlyArray1<'py, i64>>, level: usize) -> PyResult<Bound<'py, PyAny>> {
+        let idx = positions(idx)?;
+        let out = py.detach(|| self.inner.read_positions(name, &idx, level)).py()?;
+        nd_to_numpy(py, out)
+    }
+}
+
+/// Open a collection index (`.gulfoc`).
+#[pyfunction]
+#[pyo3(signature = (path, grids=None))]
+fn open_collection(py: Python<'_>, path: PathBuf, grids: Option<PyRef<'_, PyGrids>>) -> PyResult<PyCollection> {
+    let g = resolver(grids);
+    Ok(PyCollection { inner: py.detach(|| Collection::open(&path, g)).py()? })
+}
+
+/// A collection over member files, without an index.
+#[pyfunction]
+#[pyo3(signature = (paths, grids=None))]
+fn collection_of(py: Python<'_>, paths: Vec<PathBuf>, grids: Option<PyRef<'_, PyGrids>>) -> PyResult<PyCollection> {
+    let g = resolver(grids);
+    Ok(PyCollection { inner: py.detach(|| Collection::from_members(&paths, g)).py()? })
+}
+
+// --- crosswalks -----------------------------------------------------------------------------
+
+/// A crosswalk between two grids: opened from a file, or derived between regular grids.
+#[pyclass(module = "gulfo._gulfo", name = "Crosswalk", frozen)]
+struct PyCrosswalk {
+    inner: Arc<gulfo::Crosswalk>,
+}
+
+#[pymethods]
+impl PyCrosswalk {
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.inner.kind.name()
+    }
+
+    #[getter]
+    fn source(&self) -> PyGrid {
+        PyGrid { inner: self.inner.source.clone() }
+    }
+
+    #[getter]
+    fn target(&self) -> PyGrid {
+        PyGrid { inner: self.inner.target.clone() }
+    }
+
+    /// zones: source pixels per target cell (None for other kinds).
+    fn pixels<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.inner.pixels().map(|p| to_numpy(py, p.to_vec(), &[p.len()])).transpose()
+    }
+
+    /// overlay: the pairs as cell ids with area and fractions, as a dict of NumPy arrays.
+    fn table<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let x = self.inner.clone();
+        let t = py.detach(|| x.table()).py()?;
+        let n = t.area.len();
+        let d = PyDict::new(py);
+        d.set_item("source_id", to_numpy(py, t.source_id, &[n])?)?;
+        d.set_item("target_id", to_numpy(py, t.target_id, &[n])?)?;
+        d.set_item("area", to_numpy(py, t.area, &[n])?)?;
+        d.set_item("source_fraction", to_numpy(py, t.source_fraction, &[n])?)?;
+        d.set_item("target_fraction", to_numpy(py, t.target_fraction, &[n])?)?;
+        Ok(d)
+    }
+
+    /// Project `values` (a NumPy array of `dtype`) with `method`; see `gulfo::Crosswalk::project`.
+    #[pyo3(signature = (values, dtype, method, fill=None, reverse=false))]
+    fn project<'py>(
+        &self,
+        py: Python<'py>,
+        values: &Bound<'py, PyAny>,
+        dtype: &str,
+        method: &str,
+        fill: Option<&Bound<'py, PyAny>>,
+        reverse: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let nd = nd_from_numpy(values, DType::parse(dtype).py()?)?;
+        let m = gulfo::ProjectMethod::parse(method).py()?;
+        let fill = fill.map(scalar).transpose()?;
+        let x = self.inner.clone();
+        nd_to_numpy(py, py.detach(|| x.project(&nd, m, fill, reverse)).py()?)
+    }
+}
+
+/// Open a crosswalk file.
+#[pyfunction]
+#[pyo3(signature = (path, grids=None, pair_block=None))]
+fn open_crosswalk(py: Python<'_>, path: PathBuf, grids: Option<PyRef<'_, PyGrids>>, pair_block: Option<usize>) -> PyResult<PyCrosswalk> {
+    let g = resolver(grids);
+    let mut x = py.detach(|| gulfo::Crosswalk::open(&path, &g)).py()?;
+    x.pair_block = pair_block.unwrap_or(x.pair_block);
+    Ok(PyCrosswalk { inner: Arc::new(x) })
+}
+
+/// The resample crosswalk between the regular grids of two open files or grids.
+/// `pair_block` (both functions) overrides the pairs projected at once, for tests.
+#[pyfunction]
+#[pyo3(signature = (source, target, check_crs, pair_block=None))]
+fn resample(source: &Bound<'_, PyAny>, target: &Bound<'_, PyAny>, check_crs: bool, pair_block: Option<usize>) -> PyResult<PyCrosswalk> {
+    let g = |o| grid_of(o)?.ok_or_else(|| value_error("resample takes open Files, Collections or Grids"));
+    let mut x = gulfo::Crosswalk::resample(g(source)?, g(target)?, check_crs).py()?;
+    x.pair_block = pair_block.unwrap_or(x.pair_block);
+    Ok(PyCrosswalk { inner: Arc::new(x) })
+}
+
+// --- libraries ------------------------------------------------------------------------------
+
+/// A library read from a `gulfo-library.json` file or URL.
+#[pyclass(module = "gulfo._gulfo", name = "Library", frozen)]
+struct PyLibrary {
+    inner: Arc<gulfo::Library>,
+}
+
+#[pymethods]
+impl PyLibrary {
+    #[getter]
+    fn location(&self) -> std::ffi::OsString {
+        self.inner.location.clone().into_os_string()
+    }
+
+    /// The library as JSON text.
+    fn data(&self) -> String {
+        self.inner.data.to_string()
+    }
+
+    fn href(&self, href: &str) -> std::ffi::OsString {
+        self.inner.href(href).into_os_string()
+    }
+
+    fn child(&self, py: Python<'_>, href: &str) -> PyResult<PyLibrary> {
+        let l = self.inner.clone();
+        Ok(PyLibrary { inner: py.detach(|| l.open_child(href)).py()? })
+    }
+
+    fn grid_href(&self, py: Python<'_>, fingerprint: &str) -> PyResult<Option<std::ffi::OsString>> {
+        let l = self.inner.clone();
+        Ok(py.detach(|| l.grid_href(fingerprint)).py()?.map(PathBuf::into_os_string))
+    }
+
+    /// Stale records as JSON text.
+    fn stale(&self, py: Python<'_>) -> String {
+        let l = self.inner.clone();
+        Value::Array(py.detach(|| l.stale())).to_string()
+    }
+}
+
+#[pyfunction]
+fn open_library(py: Python<'_>, location: PathBuf) -> PyResult<PyLibrary> {
+    Ok(PyLibrary { inner: Arc::new(py.detach(|| gulfo::Library::open(&location)).py()?) })
+}
+
+fn library_options(
+    title: Option<String>,
+    description: Option<String>,
+    attrs: Option<&str>,
+    max_distinct: usize,
+    bbox_wgs84: Option<Py<PyAny>>,
+) -> PyResult<gulfo::LibraryOptions> {
+    let attrs = match attrs.map(|a| parse_json(a, "attrs")).transpose()? {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return Err(value_error("attrs must be a dict")),
+    };
+    let bbox_wgs84: Option<gulfo::BboxFn> = bbox_wgs84.map(|f| -> gulfo::BboxFn {
+        Arc::new(move |crs: &str, b: [f64; 4]| {
+            Python::attach(|py| f.bind(py).call1((crs, b.to_vec())).ok().and_then(|r| r.extract::<Option<[f64; 4]>>().ok().flatten()))
+        })
+    });
+    Ok(gulfo::LibraryOptions { title, description, attrs, max_distinct, bbox_wgs84 })
+}
+
+/// The library record of `root` as JSON text. `bbox_wgs84(crs, bbox)` returns the WGS84 box
+/// of a grid record, or None.
+#[pyfunction]
+#[pyo3(signature = (root, title=None, description=None, attrs=None, max_distinct=64, bbox_wgs84=None))]
+fn build_library(
+    py: Python<'_>,
+    root: PathBuf,
+    title: Option<String>,
+    description: Option<String>,
+    attrs: Option<&str>,
+    max_distinct: usize,
+    bbox_wgs84: Option<Py<PyAny>>,
+) -> PyResult<String> {
+    let o = library_options(title, description, attrs, max_distinct, bbox_wgs84)?;
+    Ok(py.detach(|| gulfo::build_library(&root, &o)).py()?.to_string())
+}
+
+/// Write `root/gulfo-library.json`; returns its path.
+#[pyfunction]
+#[pyo3(signature = (root, title=None, description=None, attrs=None, max_distinct=64, bbox_wgs84=None))]
+fn write_library(
+    py: Python<'_>,
+    root: PathBuf,
+    title: Option<String>,
+    description: Option<String>,
+    attrs: Option<&str>,
+    max_distinct: usize,
+    bbox_wgs84: Option<Py<PyAny>>,
+) -> PyResult<std::ffi::OsString> {
+    let o = library_options(title, description, attrs, max_distinct, bbox_wgs84)?;
+    Ok(py.detach(|| gulfo::write_library(&root, &o)).py()?.into_os_string())
+}
+
+#[pymodule]
+fn _gulfo(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("FormatError", py.get_type::<FormatError>())?;
+    m.add("GridNotFound", py.get_type::<GridNotFound>())?;
+    m.add("CollectionError", py.get_type::<CollectionError>())?;
+    m.add_class::<PyFile>()?;
+    m.add_class::<PyCollection>()?;
+    m.add_class::<PyGrids>()?;
+    m.add_class::<PyGrid>()?;
+    m.add_function(wrap_pyfunction!(open, m)?)?;
+    m.add_function(wrap_pyfunction!(create_regular, m)?)?;
+    m.add_function(wrap_pyfunction!(create_on_grid, m)?)?;
+    m.add_function(wrap_pyfunction!(compact, m)?)?;
+    m.add_function(wrap_pyfunction!(open_collection, m)?)?;
+    m.add_function(wrap_pyfunction!(collection_of, m)?)?;
+    m.add_class::<PyCrosswalk>()?;
+    m.add_class::<PyLibrary>()?;
+    m.add_function(wrap_pyfunction!(open_crosswalk, m)?)?;
+    m.add_function(wrap_pyfunction!(resample, m)?)?;
+    m.add_function(wrap_pyfunction!(open_library, m)?)?;
+    m.add_function(wrap_pyfunction!(build_library, m)?)?;
+    m.add_function(wrap_pyfunction!(write_library, m)?)?;
+    Ok(())
+}

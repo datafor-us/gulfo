@@ -14,9 +14,9 @@ dist/
 /rust/target/
 
 # Data written by tests and benchmarks
-*.weft
-*.weftc
-*.weft-journal
+*.gulfo
+*.gulfoc
+*.gulfo-journal
 
 # Editors and OS
 .vscode/
@@ -25,9 +25,9 @@ dist/
 .DS_Store
 
 # ...except the conformance corpus
-!/conformance/files/*.weft
-!/conformance/files/*.weftc
-!/conformance/files/*.weft-journal
+!/conformance/files/*.gulfo
+!/conformance/files/*.gulfoc
+!/conformance/files/*.gulfo-journal
 
-# Native extension built by maturin in place (rust/weft-py)
+# Native extension built by maturin in place (rust/gulfo-py)
 *.so

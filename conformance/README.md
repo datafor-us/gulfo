@@ -1,9 +1,9 @@
-# weft conformance corpus
+# GULFo conformance corpus
 
-Files that exercise the weft 0.1 format (see [SPEC.md](../SPEC.md)), with the values a reader must decode from them and the files it must reject. Any implementation can run the corpus without the Python package. The expected values are JSON and NumPy `.npy` files, which most languages can read (in Rust, `serde_json` and `npyz`).
+Files that exercise the GULFo 0.1 format (see [SPEC.md](../SPEC.md)), with the values a reader must decode from them and the files it must reject. Any implementation can run the corpus without the Python package. The expected values are JSON and NumPy `.npy` files, which most languages can read (in Rust, `serde_json` and `npyz`).
 
 - `cases.json`: the list of cases.
-- `files/`: the weft files, grid files, collection indexes and journals.
+- `files/`: the GULFo files, grid files, collection indexes and journals.
 - `expected/`: what a reader must produce.
 - `generate.py`: rebuilds the corpus from seeded synthetic data with the reference writer (`uv run python conformance/generate.py`), or checks the reference reader against it (`--check`).
 
@@ -21,7 +21,7 @@ A case whose files reference their grid by fingerprint (§1.5) has `grids`: `{"<
 | `collection` | Open the collection index at `path` and read each array at each level; the union read must equal `arrays.<name>.data[level]` in `expect`. |
 | `collection_stale` | Open the index at `path`. Reading `readable.entries` of `array` at level 0 must give `readable.data`. Reading `rejected.entries` must fail, because the index is stale for that member (§8.2). |
 | `error` | Fail with an error. `stage` says when: `open`, or `read` (opening succeeds, reading `array` at `level` fails). |
-| `journal` | Copy `path` and `journal` (as `<copy>.weft-journal`), then open the copy. A reader must first replay the journal if `journal_valid` is true, or delete it if not (§4.3). Afterwards the journal must be gone, the file's SHA-256 must equal `sha256_after`, and array `v` at level 0 must equal `data`. A read-only reader that can't replay journals should report these cases as unsupported rather than read the file without replaying. |
+| `journal` | Copy `path` and `journal` (as `<copy>.gulfo-journal`), then open the copy. A reader must first replay the journal if `journal_valid` is true, or delete it if not (§4.3). Afterwards the journal must be gone, the file's SHA-256 must equal `sha256_after`, and array `v` at level 0 must equal `data`. A read-only reader that can't replay journals should report these cases as unsupported rather than read the file without replaying. |
 
 ## Expected values for `file` cases
 

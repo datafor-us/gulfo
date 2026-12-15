@@ -1,7 +1,7 @@
 [project]
-name = "weft"
+name = "gulfo-reference"
 version = "0.1.0.dev0"
-description = "Prototype reader/writer for the weft grid data format"
+description = "Reference implementation (Python prototype) of the GULFo grid data format"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-weft = "weft.cli:main"
+gulfo-reference = "gulfo_reference.cli:main"
 
 [project.optional-dependencies]
 convert = ["rasterio>=1.4"]

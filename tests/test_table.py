@@ -5,8 +5,8 @@ import polars as pl
 import pyarrow as pa
 import pytest
 
-from weft import container as C
-from weft import table as T
+from gulfo_reference import container as C
+from gulfo_reference import table as T
 
 
 def _sample():

@@ -1,4 +1,4 @@
-"""The conformance corpus (conformance/): weft must pass it, and rebuilding it must reproduce the
+"""The conformance corpus (conformance/): the reference implementation must pass it, and rebuilding it must reproduce the
 committed files byte for byte, so changes to the format or the writer show up here."""
 
 import filecmp
@@ -6,7 +6,7 @@ import importlib.util
 import pathlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "conformance"
-_spec = importlib.util.spec_from_file_location("weft_conformance", ROOT / "generate.py")
+_spec = importlib.util.spec_from_file_location("gulfo_conformance", ROOT / "generate.py")
 G = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(G)
 
@@ -16,7 +16,7 @@ def _tree(d: pathlib.Path) -> set:
             and p.suffix != ".py" and p.name != "README.md"}
 
 
-def test_weft_passes_the_corpus():
+def test_gulfo_passes_the_corpus():
     assert G.check(ROOT) == []
 
 

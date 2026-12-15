@@ -1,0 +1,17 @@
+[package]
+name = "gulfo-c"
+description = "C ABI and Fortran module for the GULFo geospatial array format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "gulfo_c"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+serde_json = "1.0"
+gulfo = { path = "../gulfo" }
+
+[dev-dependencies]
+sha2 = "0.10"

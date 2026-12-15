@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["weft", "weft-c", "weft-py"]
+members = ["gulfo", "gulfo-c", "gulfo-py"]
 
 [workspace.package]
 version = "0.1.0"

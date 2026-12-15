@@ -1,5 +1,5 @@
 {
- "format": "weft",
+ "format": "gulfo",
  "version": [
   0,
   1
@@ -8,30 +8,30 @@
   {
    "name": "regular",
    "kind": "file",
-   "path": "files/regular.weft",
+   "path": "files/regular.gulfo",
    "about": "embedded masked regular grid; int16/uint8/bool/float64 arrays (NaN and -0.0 under decimal's mask); slices from windowed writes over two sessions; a catalog with every table type",
    "expect": "expected/regular.json"
   },
   {
    "name": "regular_compacted",
    "kind": "file",
-   "path": "files/regular_compacted.weft",
-   "about": "regular.weft compacted: slices merged into chunks",
+   "path": "files/regular_compacted.gulfo",
+   "about": "regular.gulfo compacted: slices merged into chunks",
    "expect": "expected/regular_compacted.json"
   },
   {
    "name": "topology_grid",
    "kind": "file",
-   "path": "files/topo.grid.weft",
+   "path": "files/topo.grid.gulfo",
    "about": "grid-only file: irregular grid with arc-node topology, holes, islands, a cell without geometry, and overview levels; cells tables in row groups of 64 with a bbox index",
    "expect": "expected/topo.grid.json"
   },
   {
    "name": "topology_data",
    "kind": "file",
-   "path": "files/topo.weft",
+   "path": "files/topo.gulfo",
    "grids": {
-    "sha256:86ea1b329622d9660a52b8cb17ab10886361f3f45652ad792311241ef9b7312e": "files/topo.grid.weft"
+    "sha256:86ea1b329622d9660a52b8cb17ab10886361f3f45652ad792311241ef9b7312e": "files/topo.grid.gulfo"
    },
    "about": "float32 data on an external topology grid, referenced by fingerprint; date32 axis; one entry filled over three sessions (slices); NaN values, and days without data that split an entry's coverage",
    "expect": "expected/topo.json"
@@ -39,9 +39,9 @@
   {
    "name": "topology_subset",
    "kind": "file",
-   "path": "files/topo_subset.weft",
+   "path": "files/topo_subset.gulfo",
    "grids": {
-    "sha256:86ea1b329622d9660a52b8cb17ab10886361f3f45652ad792311241ef9b7312e": "files/topo.grid.weft"
+    "sha256:86ea1b329622d9660a52b8cb17ab10886361f3f45652ad792311241ef9b7312e": "files/topo.grid.gulfo"
    },
    "about": "float32 data on 25 cells of the external topology grid (a cell subset: level 0 only, spatial chunks over the subset's cells, the last one partial) (§1.5)",
    "expect": "expected/topo_subset.json"
@@ -49,77 +49,77 @@
   {
    "name": "polygons",
    "kind": "file",
-   "path": "files/polygons.weft",
+   "path": "files/polygons.gulfo",
    "about": "embedded irregular grid with overlapping cells stored as WKB, in row groups of 32 with a bbox index; int32 array without axes; sum overviews",
    "expect": "expected/polygons.json"
   },
   {
    "name": "small",
    "kind": "file",
-   "path": "files/small.weft",
+   "path": "files/small.gulfo",
    "about": "a small regular file",
    "expect": "expected/small.json"
   },
   {
    "name": "ignorable",
    "kind": "file",
-   "path": "files/ignorable.weft",
+   "path": "files/ignorable.gulfo",
    "expect": "expected/small.json",
-   "about": "small.weft plus an unknown record type, an unknown flag bit and nonzero reserved header bytes, all of which readers must ignore (§2.2, §6)"
+   "about": "small.gulfo plus an unknown record type, an unknown flag bit and nonzero reserved header bytes, all of which readers must ignore (§2.2, §6)"
   },
   {
    "name": "uncommitted_tail",
    "kind": "file",
-   "path": "files/uncommitted_tail.weft",
+   "path": "files/uncommitted_tail.gulfo",
    "expect": "expected/small.json",
-   "about": "small.weft followed by a partial record and no trailer, as left by a crashed append; the header's footer is still valid (§6)"
+   "about": "small.gulfo followed by a partial record and no trailer, as left by a crashed append; the header's footer is still valid (§6)"
   },
   {
    "name": "header_wins",
    "kind": "file",
-   "path": "files/header_wins.weft",
+   "path": "files/header_wins.gulfo",
    "expect": "expected/small.json",
    "about": "the trailer points at a newer footer than the header, as after a crash between writing the trailer and updating the header; the header wins (§2.1)"
   },
   {
    "name": "bad_magic",
    "kind": "error",
-   "path": "files/bad_magic.weft",
+   "path": "files/bad_magic.gulfo",
    "stage": "open",
    "about": "wrong magic bytes"
   },
   {
    "name": "bad_version",
    "kind": "error",
-   "path": "files/bad_version.weft",
+   "path": "files/bad_version.gulfo",
    "stage": "open",
    "about": "major version 1 (§6)"
   },
   {
    "name": "truncated",
    "kind": "error",
-   "path": "files/truncated.weft",
+   "path": "files/truncated.gulfo",
    "stage": "open",
    "about": "cut short: the footer lies past the end (§6)"
   },
   {
    "name": "not_a_footer",
    "kind": "error",
-   "path": "files/not_a_footer.weft",
+   "path": "files/not_a_footer.gulfo",
    "stage": "open",
    "about": "the header's footer pointer locates a record that isn't FOOT (§6)"
   },
   {
    "name": "bad_footer_crc",
    "kind": "error",
-   "path": "files/bad_footer_crc.weft",
+   "path": "files/bad_footer_crc.gulfo",
    "stage": "open",
    "about": "a FOOT payload whose CRC doesn't match (§6)"
   },
   {
    "name": "bad_chunk_crc",
    "kind": "error",
-   "path": "files/bad_chunk_crc.weft",
+   "path": "files/bad_chunk_crc.gulfo",
    "stage": "read",
    "about": "one level-0 CHNK payload whose CRC doesn't match: opening succeeds, reading level 0 must fail (§6)",
    "array": "v",
@@ -128,19 +128,19 @@
   {
    "name": "grid_mismatch",
    "kind": "error",
-   "path": "files/mismatch.weft",
+   "path": "files/mismatch.gulfo",
    "stage": "open",
    "grids": {
-    "sha256:d24375f9e115a36ed3cfcd42bfa9a304c60c35e46cb178dd893962cc09964a62": "files/mismatch.grid.weft"
+    "sha256:d24375f9e115a36ed3cfcd42bfa9a304c60c35e46cb178dd893962cc09964a62": "files/mismatch.grid.gulfo"
    },
    "about": "the grid file given for the fingerprint the data file references holds another grid (§1.5)"
   },
   {
    "name": "collection",
    "kind": "collection",
-   "path": "files/c.weftc",
+   "path": "files/c.gulfoc",
    "grids": {
-    "sha256:426081bee590ab2bcd6765f67229786f28248bfbc50e6828f98f704ba66e18a4": "files/cgrid.grid.weft"
+    "sha256:426081bee590ab2bcd6765f67229786f28248bfbc50e6828f98f704ba66e18a4": "files/cgrid.grid.gulfo"
    },
    "about": "collection index over three members sharing an external grid; one member's sorted axis is a prefix of the others' (§8)",
    "expect": "expected/c.json"
@@ -148,12 +148,12 @@
   {
    "name": "collection_stale",
    "kind": "collection_stale",
-   "path": "files/stale.weftc",
+   "path": "files/stale.gulfoc",
    "array": "elev",
    "grids": {
-    "sha256:426081bee590ab2bcd6765f67229786f28248bfbc50e6828f98f704ba66e18a4": "files/cgrid.grid.weft"
+    "sha256:426081bee590ab2bcd6765f67229786f28248bfbc50e6828f98f704ba66e18a4": "files/cgrid.grid.gulfo"
    },
-   "about": "after indexing, s0.weft had values rewritten (its footer moved but its entries and axes didn't, so the index still holds) and s1.weft gained an entry (the index is stale for it). Collection entries 0-1 must read s0's new values; reading entry 2 must fail (§8.2)",
+   "about": "after indexing, s0.gulfo had values rewritten (its footer moved but its entries and axes didn't, so the index still holds) and s1.gulfo gained an entry (the index is stale for it). Collection entries 0-1 must read s0's new values; reading entry 2 must fail (§8.2)",
    "readable": {
     "entries": [
      0,
@@ -170,50 +170,50 @@
   {
    "name": "journal_truncated",
    "kind": "journal",
-   "path": "files/journal_truncated.weft",
-   "journal": "files/journal_truncated.weft.weft-journal",
+   "path": "files/journal_truncated.gulfo",
+   "journal": "files/journal_truncated.gulfo.gulfo-journal",
    "about": "an in-place compaction that crashed after truncating the file, before copying the journal's tail back. A reader must replay the journal (work on a copy): afterwards the journal is gone and the file has the given SHA-256",
    "journal_valid": true,
-   "sha256_after": "eaad92c01fceb69400675c6d80cd79fa677ff02db533bd8805a3768de550c28f",
+   "sha256_after": "ae1d61cd593843ae9816c32293d38e14c2d54d8bd85c74433c1f3df60b98791e",
    "data": "expected/journal.v.L0.npy"
   },
   {
    "name": "journal_corrupt",
    "kind": "journal",
-   "path": "files/journal_corrupt.weft",
-   "journal": "files/journal_corrupt.weft.weft-journal",
+   "path": "files/journal_corrupt.gulfo",
+   "journal": "files/journal_corrupt.gulfo.gulfo-journal",
    "about": "a journal whose CRC doesn't check, so the compaction never modified the file. A reader must delete the journal (work on a copy) and read the file as it is",
    "journal_valid": false,
-   "sha256_after": "a4771463c18f6a83ece51a79e028c4390ff0e4346df2bbae53d9f964a665cc70",
+   "sha256_after": "1f39dfb30fab408e59ebcc1c365d7d4850c4f3e7bf5b5fa88da2d537a9002eba",
    "data": "expected/journal.v.L0.npy"
   },
   {
    "name": "stream",
    "kind": "file",
-   "path": "files/stream.weft",
+   "path": "files/stream.gulfo",
    "about": "written as a stream with three commits: the header's footer pointer is zero, so readers use the trailer (§2.1)",
    "expect": "expected/stream.json"
   },
   {
    "name": "stream_cut",
    "kind": "file",
-   "path": "files/stream_cut.weft",
+   "path": "files/stream_cut.gulfo",
    "expect": "expected/stream_cut.json",
-   "about": "stream.weft cut off inside its last trailer, so its third FOOT has no trailer: readers find the second commit point by walking the records (§7)"
+   "about": "stream.gulfo cut off inside its last trailer, so its third FOOT has no trailer: readers find the second commit point by walking the records (§7)"
   },
   {
    "name": "stream_pipelines",
    "kind": "file",
-   "path": "files/stream_pipelines.weft",
+   "path": "files/stream_pipelines.gulfo",
    "about": "catalog rows committed before any data, then float data: a second SCHM replaces the pipelines (adding decimal) before the array's first chunk, so stream readers must decode chunks with the latest SCHM (§7)",
    "expect": "expected/stream_pipelines.json"
   },
   {
    "name": "stream_uncommitted",
    "kind": "error",
-   "path": "files/stream_uncommitted.weft",
+   "path": "files/stream_uncommitted.gulfo",
    "stage": "open",
-   "about": "stream.weft cut off before its first FOOT: a zero footer pointer and no commit point, so there is nothing to read (§2.1)"
+   "about": "stream.gulfo cut off before its first FOOT: a zero footer pointer and no commit point, so there is nothing to read (§2.1)"
   }
  ]
 }

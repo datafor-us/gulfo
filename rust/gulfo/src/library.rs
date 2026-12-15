@@ -1,0 +1,746 @@
+//! Libraries (SPEC §8.3): a `gulfo-library.json` index of the datasets, grids and crosswalks
+//! under a directory or URL prefix. `write_library` builds one; `Library::open` reads one,
+//! which also serves as a grid source.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Map, Value, json};
+
+use crate::container::{Ref, Source, find_footer, read_manifest, read_record, zstd_decompress};
+use crate::coverage;
+use crate::data::Data;
+use crate::error::{Result, bail, format_err, value_err};
+use crate::file::GridSource;
+use crate::grid::Grid;
+use crate::remote::{is_url, join, open_source, read_all};
+use crate::table::{self, ColType, Column, Table, Values};
+
+pub const LIBRARY_NAME: &str = "gulfo-library.json";
+pub const VERSION: u64 = 1;
+
+pub struct Library {
+    pub location: PathBuf,
+    pub data: Value,
+    kids: Mutex<HashMap<String, Arc<Library>>>,
+}
+
+impl Library {
+    /// Read a library: a `gulfo-library.json` path or URL, or a directory or URL prefix
+    /// (ending in `/`) that holds one.
+    pub fn open(location: impl AsRef<Path>) -> Result<Library> {
+        let mut loc = location.as_ref().to_path_buf();
+        if is_url(&loc) {
+            if let Some(s) = loc.to_str().filter(|s| s.ends_with('/')) {
+                loc = PathBuf::from(format!("{s}{LIBRARY_NAME}"));
+            }
+        } else if loc.is_dir() {
+            loc.push(LIBRARY_NAME);
+        }
+        let data: Value = serde_json::from_slice(&read_all(&loc)?)?;
+        if data.get("gulfo_library").and_then(Value::as_u64) != Some(VERSION) {
+            bail!("{}: not a GULFo library (version {})", loc.display(), data.get("gulfo_library").unwrap_or(&Value::Null));
+        }
+        Ok(Library { location: loc, data, kids: Mutex::new(HashMap::new()) })
+    }
+
+    fn list(&self, key: &str) -> &[Value] {
+        self.data.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// `href` resolved against the library's location.
+    pub fn href(&self, href: &str) -> PathBuf {
+        join(&self.location, href)
+    }
+
+    fn child(&self, href: &str) -> Result<Arc<Library>> {
+        let mut kids = self.kids.lock().unwrap();
+        if let Some(k) = kids.get(href) {
+            return Ok(k.clone());
+        }
+        let k = Arc::new(Library::open(self.href(href))?);
+        kids.insert(href.to_string(), k.clone());
+        Ok(k)
+    }
+
+    /// A file holding the grid with `fingerprint`: this library's grid records first, then
+    /// the children that list it.
+    pub fn grid_href(&self, fingerprint: &str) -> Result<Option<PathBuf>> {
+        for g in self.list("grids") {
+            if g.get("fingerprint").and_then(Value::as_str) == Some(fingerprint) {
+                if let Some(h) = g.get("href").and_then(Value::as_str) {
+                    return Ok(Some(self.href(h)));
+                }
+            }
+        }
+        for c in self.list("children") {
+            let lists = c.get("grids").and_then(Value::as_array).is_some_and(|g| g.iter().any(|x| x.as_str() == Some(fingerprint)));
+            if let (true, Some(h)) = (lists, c.get("href").and_then(Value::as_str)) {
+                if let Some(p) = self.child(h)?.grid_href(fingerprint)? {
+                    return Ok(Some(p));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Library {
+    /// The library's `title`, if any.
+    pub fn title(&self) -> Option<&str> {
+        self.data.get("title").and_then(Value::as_str)
+    }
+
+    /// The library's `description`, if any.
+    pub fn description(&self) -> Option<&str> {
+        self.data.get("description").and_then(Value::as_str)
+    }
+
+    pub fn datasets(&self) -> &[Value] {
+        self.list("datasets")
+    }
+
+    pub fn grids(&self) -> &[Value] {
+        self.list("grids")
+    }
+
+    pub fn crosswalks(&self) -> &[Value] {
+        self.list("crosswalks")
+    }
+
+    pub fn children(&self) -> &[Value] {
+        self.list("children")
+    }
+
+    /// The child library with `href` (relative to this one), read once.
+    pub fn open_child(&self, href: &str) -> Result<Arc<Library>> {
+        self.child(href)
+    }
+
+    /// Call `f` with this library and every descendant, depth first (reading children as
+    /// needed).
+    pub fn walk(&self, f: &mut dyn FnMut(&Library) -> Result<()>) -> Result<()> {
+        f(self)?;
+        for c in self.children() {
+            if let Some(h) = c.get("href").and_then(Value::as_str) {
+                self.child(h)?.walk(f)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The dataset record with `href`.
+    pub fn dataset(&self, href: &str) -> Option<&Value> {
+        self.datasets().iter().find(|d| d.get("href").and_then(Value::as_str) == Some(href))
+    }
+
+    /// Crosswalk records with `fingerprint` as source or target; each serves both directions.
+    pub fn crosswalks_for(&self, fingerprint: &str) -> Vec<&Value> {
+        let is = |x: &Value, k: &str| x.get(k).and_then(Value::as_str) == Some(fingerprint);
+        self.crosswalks().iter().filter(|x| is(x, "source") || is(x, "target")).collect()
+    }
+
+    /// A grid source that finds grids through this library.
+    pub fn grid_source(&self) -> GridSource {
+        GridSource::Library(self.location.clone())
+    }
+
+    /// Records (datasets, grids, crosswalks) whose file is gone or has another committed
+    /// footer than recorded: appended to or compacted since the library was written.
+    pub fn stale(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        for rec in self.datasets().iter().chain(self.grids()).chain(self.crosswalks()) {
+            let Some(h) = rec.get("href").and_then(Value::as_str) else {
+                out.push(rec.clone());
+                continue;
+            };
+            let footer = open_source(self.href(h)).and_then(|s| find_footer(&*s));
+            let same = footer.is_ok_and(|r| rec.get("footer") == Some(&json!({"offset": r.offset, "length": r.length})));
+            if !same {
+                out.push(rec.clone());
+            }
+        }
+        out
+    }
+}
+
+// ------------------------------------------------------------------------------ building
+
+/// Catalog columns with at most this many distinct values list them.
+pub const MAX_DISTINCT: usize = 64;
+
+/// Maps a bounding box in a CRS to WGS84 (lon/lat), or None when it can't. Libraries are
+/// written without PROJ: callers that have it supply this for the grid records' `bbox_wgs84`.
+pub type BboxFn = Arc<dyn Fn(&str, [f64; 4]) -> Option<[f64; 4]> + Send + Sync>;
+
+/// What `build_library` adds besides the scan.
+#[derive(Clone)]
+pub struct LibraryOptions {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub attrs: Option<Map<String, Value>>,
+    pub max_distinct: usize,
+    /// Without one, `bbox_wgs84` is null.
+    pub bbox_wgs84: Option<BboxFn>,
+}
+
+impl Default for LibraryOptions {
+    fn default() -> Self {
+        LibraryOptions { title: None, description: None, attrs: None, max_distinct: MAX_DISTINCT, bbox_wgs84: None }
+    }
+}
+
+/// `YYYY-MM-DD` of days since 1970-01-01.
+fn civil(days: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
+}
+
+fn iso_date(days: i64) -> String {
+    let (y, m, d) = civil(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// ISO 8601 of a time `secs` + `nanos` after the epoch, as Python's `isoformat` writes it
+/// (fractional digits only when nonzero).
+fn iso_time(secs: i64, nanos: u32) -> String {
+    let (days, s) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let mut out = format!("{}T{:02}:{:02}:{:02}", iso_date(days), s / 3600, s / 60 % 60, s % 60);
+    if nanos % 1000 != 0 {
+        out.push_str(&format!(".{nanos:09}"));
+    } else if nanos != 0 {
+        out.push_str(&format!(".{:06}", nanos / 1000));
+    }
+    out
+}
+
+fn unit_per_second(unit: &str) -> i64 {
+    match unit {
+        "s" => 1,
+        "ms" => 1_000,
+        "us" => 1_000_000,
+        _ => 1_000_000_000,
+    }
+}
+
+fn float_json(x: f64) -> Value {
+    serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
+}
+
+/// Row `i` of `values` (of type `ty`) as JSON, as the reference implementation writes
+/// catalog and axis values: ISO dates and times (UTC with `Z` when `tz`), durations in
+/// seconds, non-finite floats as null, binary as hex.
+fn value_json(ty: &ColType, tz: bool, v: &Values, i: usize) -> Value {
+    match (ty, v) {
+        (ColType::Prim(_), Values::Prim(d)) => match d {
+            Data::Bool(x) => Value::Bool(x[i] != 0),
+            Data::Float32(_) | Data::Float64(_) => float_json(d.get_f64(i)),
+            Data::UInt64(x) => json!(x[i]),
+            _ => json!(d.get_f64(i) as i64),
+        },
+        (ColType::Date32, Values::Prim(d)) => Value::String(iso_date(d.get_f64(i) as i64)),
+        (ColType::Timestamp(u), Values::Prim(Data::Int64(x))) => {
+            let per = unit_per_second(u);
+            let nanos = (x[i].rem_euclid(per) * (1_000_000_000 / per)) as u32;
+            let s = iso_time(x[i].div_euclid(per), nanos);
+            Value::String(if tz { s + "Z" } else { s })
+        }
+        (ColType::Duration(u), Values::Prim(Data::Int64(x))) => float_json(match u.as_str() {
+            "s" => x[i] as f64,
+            "ms" => (x[i] * 1000) as f64 / 1e6,
+            "us" => x[i] as f64 / 1e6,
+            _ => x[i] as f64 / 1e9,
+        }),
+        (ColType::String, Values::Bytes { lens, data }) => {
+            let o = Values::offsets(lens);
+            Value::String(String::from_utf8_lossy(&data[o[i]..o[i + 1]]).into_owned())
+        }
+        (ColType::Binary, Values::Bytes { lens, data }) => {
+            let o = Values::offsets(lens);
+            Value::String(data[o[i]..o[i + 1]].iter().map(|b| format!("{b:02x}")).collect())
+        }
+        (ColType::List(t), Values::List { lens, child }) => {
+            let o = Values::offsets(lens);
+            Value::Array((o[i]..o[i + 1]).map(|j| value_json(t, tz, child, j)).collect())
+        }
+        _ => Value::Null,
+    }
+}
+
+fn cell_json(c: &Column, i: usize) -> Value {
+    if !c.is_valid(i) { Value::Null } else { value_json(&c.ty, c.tz.is_some(), &c.values, i) }
+}
+
+/// A key telling distinct values apart (as Arrow's `unique` does: one NaN, nulls apart).
+fn distinct_key(c: &Column, i: usize) -> String {
+    if !c.is_valid(i) {
+        return "null".into();
+    }
+    match &c.values {
+        Values::Prim(d @ (Data::Float32(_) | Data::Float64(_))) => {
+            let x = d.get_f64(i);
+            format!("f{}", if x.is_nan() { f64::NAN.to_bits() } else { x.to_bits() })
+        }
+        _ => format!("v{}", cell_json(c, i)),
+    }
+}
+
+/// Python's ordering of JSON scalars of one type, with nulls last.
+fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => Ordering::Greater,
+        (_, Value::Null) => Ordering::Less,
+        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
+            (Some(p), Some(q)) => p.cmp(&q),
+            _ => x.as_f64().unwrap_or(0.0).total_cmp(&y.as_f64().unwrap_or(0.0)),
+        },
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+
+fn catalog_record(cat: Option<&Table>, max_distinct: usize) -> Value {
+    let Some(cat) = cat else { return json!({"columns": [], "values": {}}) };
+    let mut values = Map::new();
+    for c in &cat.columns {
+        if matches!(c.ty, ColType::List(_)) {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut u = Vec::new();
+        for i in 0..c.len() {
+            if seen.insert(distinct_key(c, i)) {
+                u.push(cell_json(c, i));
+                if u.len() > max_distinct {
+                    break;
+                }
+            }
+        }
+        if u.len() <= max_distinct {
+            u.sort_by(cmp_json);
+            values.insert(c.name.clone(), Value::Array(u));
+        }
+    }
+    let columns: Vec<Value> = cat.columns.iter().map(|c| json!([c.name, c.ty.name()])).collect();
+    json!({"columns": columns, "values": values})
+}
+
+fn axis_record(def: &Value, vals: &Column, has: Option<&[bool]>, max_distinct: usize) -> Value {
+    let n = vals.len();
+    let mut rec = json!({"name": def["name"], "dtype": vals.ty.name(), "sorted": def["sorted"], "count": n});
+    if n > 0 {
+        rec["first"] = cell_json(vals, 0);
+        rec["last"] = cell_json(vals, n - 1);
+    }
+    if let Some(has) = has {
+        let pos: Vec<usize> = (0..n).filter(|&i| has[i]).collect();
+        let mut data = json!({"count": pos.len()});
+        if let (Some(&a), Some(&b)) = (pos.first(), pos.last()) {
+            data["first"] = cell_json(vals, a);
+            data["last"] = cell_json(vals, b);
+            if pos.len() < n && pos.len() <= max_distinct {
+                data["values"] = pos.iter().map(|&i| cell_json(vals, i)).collect();
+            }
+        }
+        rec["data"] = data;
+    }
+    rec
+}
+
+fn record_table(src: &dyn Source, r: &Value) -> Result<Table> {
+    table::decode(&read_record(src, Ref::from_json(r)?)?)
+}
+
+fn axis_column(src: &dyn Source, a: &Value) -> Result<Column> {
+    let t = record_table(src, &a["values"])?;
+    t.columns.into_iter().next().ok_or_else(|| format_err("axis values table has no column"))
+}
+
+fn truthy(v: Option<&Value>) -> Option<&Value> {
+    v.filter(|v| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Object(m) => !m.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::String(s) => !s.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+    })
+}
+
+fn array_record(src: &dyn Source, m: &Value, max_distinct: usize) -> Result<Value> {
+    let n = m.get("shape").and_then(|s| s.get(0)).and_then(Value::as_u64).ok_or_else(|| format_err("array has no shape"))? as usize;
+    let cat = truthy(m.get("catalog")).map(|r| record_table(src, r)).transpose()?;
+    let defs = m.get("axes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let axes = defs.iter().map(|a| axis_column(src, a)).collect::<Result<Vec<_>>>()?;
+    let lens: Vec<usize> = axes.iter().map(Column::len).collect();
+    let boxes = match truthy(m.get("coverage")) {
+        Some(r) => {
+            let b = zstd_decompress(&read_record(src, Ref::from_json(r)?)?)?;
+            let rows: Vec<i64> = b.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+            coverage::decode(&rows, n, &lens)?
+        }
+        None => vec![Vec::new(); n],
+    };
+    let mut has: Vec<Vec<bool>> = lens.iter().map(|&l| vec![false; l]).collect();
+    for b in boxes.iter().flatten() {
+        for (j, &(lo, hi)) in b.iter().enumerate() {
+            has[j][lo as usize..hi as usize].fill(true);
+        }
+    }
+    let mut rec = json!({
+        "dtype": m["dtype"], "fill_value": m["fill_value"], "dims": m["dims"], "entries": n,
+        "entries_with_data": boxes.iter().filter(|b| !b.is_empty()).count(),
+        "levels": m.get("overview").and_then(|o| o.get("levels")).cloned().unwrap_or(json!(0)),
+        "catalog": catalog_record(cat.as_ref(), max_distinct),
+    });
+    if !axes.is_empty() {
+        rec["axes"] = defs.iter().zip(&axes).zip(&has).map(|((d, v), h)| axis_record(d, v, Some(h), max_distinct)).collect();
+    }
+    if let Some(a) = truthy(m.get("attrs")) {
+        rec["attrs"] = a.clone();
+    }
+    Ok(rec)
+}
+
+fn collection_arrays(src: &dyn Source, coll: &Value, max_distinct: usize) -> Result<Value> {
+    let mut out = Map::new();
+    for (name, d) in coll.get("arrays").and_then(Value::as_object).into_iter().flatten() {
+        let sig = &d["signature"];
+        let mut cat = truthy(d.get("catalog")).map(|r| record_table(src, r)).transpose()?;
+        if let Some(c) = &mut cat {
+            c.columns.retain(|c| c.name != "__member" && c.name != "__entry");
+        }
+        let defs = d.get("axes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let fill = sig.get("fill_value").and_then(Value::as_str).ok_or_else(|| format_err("collection signature has no fill value"))?;
+        let mut rec = json!({
+            "dtype": sig["dtype"], "fill_value": serde_json::from_str::<Value>(fill)?,
+            "entries": cat.as_ref().map_or(0, |c| c.rows),
+            "levels": d.get("levels").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0)),
+            "catalog": catalog_record(cat.as_ref(), max_distinct),
+        });
+        if !defs.is_empty() {
+            rec["axes"] = defs.iter().map(|a| Ok(axis_record(a, &axis_column(src, a)?, None, MAX_DISTINCT))).collect::<Result<Value>>()?;
+        }
+        out.insert(name.clone(), rec);
+    }
+    Ok(Value::Object(out))
+}
+
+fn bbox(grid: &Grid) -> Result<Option<[f64; 4]>> {
+    match grid {
+        Grid::Regular(g) => {
+            let [a, b, c, d, e, f] = g.transform;
+            let (h, w) = (g.shape.0 as f64, g.shape.1 as f64);
+            let corners = [(0.0, 0.0), (0.0, w), (h, 0.0), (h, w)];
+            let xs = corners.map(|(i, j)| c + a * j + b * i);
+            let ys = corners.map(|(i, j)| f + d * j + e * i);
+            let min = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+            let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            Ok(Some([min(xs), min(ys), max(xs), max(ys)]))
+        }
+        Grid::Irregular(g) => {
+            // cells without geometry have NaN bounds; a grid with no geometry at all has no box
+            let t = g.cell_columns(0, Some(&["xmin", "ymin", "xmax", "ymax"]))?;
+            let col = |k: &str| {
+                t.column(k).and_then(|c| c.values.as_f64()).ok_or_else(|| format_err(format!("cells table has no numeric {k:?} column")))
+            };
+            let (x0, y0, x1, y1) = (col("xmin")?, col("ymin")?, col("xmax")?, col("ymax")?);
+            if x0.iter().all(|x| x.is_nan()) {
+                return Ok(None);
+            }
+            let lo = |v: &[f64]| v.iter().filter(|x| !x.is_nan()).fold(f64::INFINITY, |a, &b| a.min(b));
+            let hi = |v: &[f64]| v.iter().filter(|x| !x.is_nan()).fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+            Ok(Some([lo(&x0), lo(&y0), hi(&x1), hi(&y1)]))
+        }
+        Grid::Subset(_) => Err(value_err("a subset grid has no record")),
+    }
+}
+
+fn grid_record(href: &str, grid: &Grid, info: &Map<String, Value>, opts: &LibraryOptions) -> Result<Value> {
+    let b = bbox(grid)?;
+    let mut rec = json!({"href": href, "fingerprint": grid.fingerprint(), "type": grid.kind(), "crs": grid.crs(), "levels": grid.levels()});
+    match grid {
+        Grid::Regular(g) => rec["shape"] = json!([g.shape.0, g.shape.1]),
+        _ => rec["cells"] = json!(grid.spatial_shape(0)[0]),
+    }
+    let wgs84 = b.zip(opts.bbox_wgs84.as_ref()).and_then(|(b, f)| f(grid.crs(), b)).filter(|v| v.iter().all(|x| x.is_finite()));
+    rec["bbox"] = b.map_or(Value::Null, |b| b.iter().map(|&x| float_json(x)).collect());
+    rec["bbox_wgs84"] = wgs84.map_or(Value::Null, |b| b.iter().map(|&x| float_json(x)).collect());
+    extend(&mut rec, info);
+    Ok(rec)
+}
+
+fn extend(rec: &mut Value, info: &Map<String, Value>) {
+    if let Value::Object(m) = rec {
+        m.extend(info.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+}
+
+fn utc_seconds(t: std::time::SystemTime) -> String {
+    let secs = match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs_f64().ceil() as i64),
+    };
+    iso_time(secs, 0) + "Z"
+}
+
+/// `a/b/../c` → `a/c`, as `os.path.normpath` does for relative paths.
+fn normpath(p: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for part in p.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if out.last().is_some_and(|l| *l != "..") => {
+                out.pop();
+            }
+            _ => out.push(part),
+        }
+    }
+    if out.is_empty() { ".".into() } else { out.join("/") }
+}
+
+/// (files, children): GULFo files and collection indexes under `root`, as relative paths
+/// with `/`, depth first in name order; subdirectories with their own library are children,
+/// not scanned.
+fn scan(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    fn walk(root: &Path, rel: &str, files: &mut Vec<String>, children: &mut Vec<String>) -> Result<()> {
+        let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
+        let mut names: Vec<(String, std::fs::FileType)> = std::fs::read_dir(&dir)?
+            .filter_map(|e| e.ok())
+            .filter_map(|e| Some((e.file_name().into_string().ok()?, e.file_type().ok()?)))
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let sub = |n: &str| if rel.is_empty() { n.to_string() } else { format!("{rel}/{n}") };
+        if !rel.is_empty() && names.iter().any(|(n, t)| n == LIBRARY_NAME && !t.is_dir()) {
+            children.push(rel.to_string());
+            return Ok(());
+        }
+        for (n, t) in &names {
+            let is_dir = t.is_dir() || (t.is_symlink() && dir.join(n).is_dir());
+            if !is_dir && (n.ends_with(".gulfo") || n.ends_with(".gulfoc")) && dir.join(n).is_file() {
+                files.push(sub(n));
+            }
+        }
+        for (n, t) in &names {
+            if t.is_dir() {
+                walk(root, &sub(n), files, children)?;
+            }
+        }
+        Ok(())
+    }
+    let (mut files, mut children) = (Vec::new(), Vec::new());
+    walk(root, "", &mut files, &mut children)?;
+    Ok((files, children))
+}
+
+fn text(attrs: &Value, key: &str) -> Value {
+    attrs.get(key).filter(|v| v.is_string()).cloned().unwrap_or(Value::Null)
+}
+
+/// The library record for `root` (see `write_library`), without writing it.
+pub fn build_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Value> {
+    let root = root.as_ref();
+    if !root.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotADirectory, format!("{}: not a directory", root.display())).into());
+    }
+    let (files, children) = scan(root)?;
+    let (mut datasets, mut crosswalks, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    let mut grids: Vec<(String, Value)> = Vec::new();
+    let mut members: HashSet<String> = HashSet::new();
+    let set_grid = |grids: &mut Vec<(String, Value)>, fp: &str, rec: Value| match grids.iter_mut().find(|g| g.0 == fp) {
+        Some(g) => g.1 = rec,
+        None => grids.push((fp.to_string(), rec)),
+    };
+    for rel in &files {
+        let p = root.join(rel);
+        let mut one = || -> Result<()> {
+            let src = open_source(&p)?;
+            let (man, footer) = read_manifest(&*src)?;
+            let mut info = Map::new();
+            let meta = std::fs::metadata(&p)?;
+            info.insert("size".into(), json!(meta.len()));
+            info.insert("footer".into(), json!({"offset": footer.offset, "length": footer.length}));
+            info.insert("updated".into(), json!(utc_seconds(meta.modified()?)));
+            let gdef = man.get("grid").cloned().unwrap_or(json!({}));
+            let fattrs = man.get("attrs").filter(|a| !a.is_null()).cloned().unwrap_or(json!({}));
+            let embedded = gdef.get("type").is_some();
+            let grid = if embedded { Some(Grid::read(&gdef, src.clone())?) } else { None };
+            let fp = match &grid {
+                Some(g) => g.fingerprint().map(String::from),
+                None => gdef.get("fingerprint").and_then(Value::as_str).map(String::from),
+            };
+            let fpv = fp.clone().map_or(Value::Null, Value::String);
+            let has_arrays = truthy(man.get("arrays")).is_some();
+            if let Some(g) = &grid {
+                let key = fp.clone().unwrap_or_default();
+                if !has_arrays && man.get("collection").is_none() && man.get("crosswalk").is_none() {
+                    // a grid file is the preferred href
+                    set_grid(&mut grids, &key, grid_record(rel, g, &info, opts)?);
+                    return Ok(());
+                }
+                if !grids.iter().any(|x| x.0 == key) {
+                    set_grid(&mut grids, &key, grid_record(rel, g, &info, opts)?);
+                }
+            }
+            if let Some(xw) = man.get("crosswalk") {
+                let mut rec = json!({"href": rel, "kind": xw["kind"], "source": fpv, "target": xw["target"]});
+                if let t @ Value::String(_) = text(&fattrs, "title") {
+                    rec["title"] = t;
+                }
+                extend(&mut rec, &info);
+                crosswalks.push(rec);
+                return Ok(());
+            }
+            let coll = man.get("collection");
+            let mut rec = json!({"href": rel, "kind": if coll.is_some() { "collection" } else { "file" }});
+            for k in ["title", "description"] {
+                if let t @ Value::String(_) = text(&fattrs, k) {
+                    rec[k] = t;
+                }
+            }
+            rec["grid"] = fpv;
+            if gdef.get("cells").is_some() {
+                rec["subset_cells"] = gdef.get("count").cloned().unwrap_or(Value::Null);
+            }
+            if let Some(c) = coll {
+                let base = rel.rsplit_once('/').map_or("", |(b, _)| b);
+                let ms: Vec<String> = c
+                    .get("members")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|m| {
+                        let path = m.get("path").and_then(Value::as_str).ok_or_else(|| format_err("collection member has no path"))?;
+                        Ok(normpath(&if base.is_empty() { path.to_string() } else { format!("{base}/{path}") }))
+                    })
+                    .collect::<Result<_>>()?;
+                rec["arrays"] = collection_arrays(&*src, c, opts.max_distinct)?;
+                members.extend(ms.iter().cloned());
+                rec["members"] = json!(ms);
+                // keep the reference order: members before arrays
+                if let Value::Object(m) = &mut rec {
+                    let a = m.shift_remove("arrays").unwrap();
+                    m.insert("arrays".into(), a);
+                }
+            } else {
+                let mut arrays = Map::new();
+                for (name, m) in man.get("arrays").and_then(Value::as_object).into_iter().flatten() {
+                    arrays.insert(name.clone(), array_record(&*src, m, opts.max_distinct)?);
+                }
+                rec["arrays"] = Value::Object(arrays);
+            }
+            if truthy(Some(&fattrs)).is_some() {
+                rec["attrs"] = fattrs;
+            }
+            extend(&mut rec, &info);
+            datasets.push(rec);
+            Ok(())
+        };
+        if let Err(e) = one() {
+            skipped.push(json!({"href": rel, "error": e.to_string()}));
+        }
+    }
+    datasets.retain(|d| !d.get("href").and_then(Value::as_str).is_some_and(|h| members.contains(h)));
+    let mut kids = Vec::new();
+    for c in &children {
+        let sub: Value = serde_json::from_slice(&std::fs::read(root.join(c).join(LIBRARY_NAME))?)?;
+        let mut kid = json!({"href": format!("{c}/{LIBRARY_NAME}")});
+        for k in ["title", "description"] {
+            if let Some(v) = truthy(sub.get(k)) {
+                kid[k] = v.clone();
+            }
+        }
+        // every grid reachable through the child, so a client knows which branch to fetch
+        let mut fps: Vec<String> = Vec::new();
+        let list = |k: &str| sub.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+        fps.extend(list("grids").iter().filter_map(|g| g.get("fingerprint").and_then(Value::as_str).map(String::from)));
+        for k in list("children") {
+            fps.extend(k.get("grids").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(String::from)));
+        }
+        fps.sort();
+        fps.dedup();
+        kid["grids"] = json!(fps);
+        kids.push(kid);
+    }
+    let mut lib = json!({"gulfo_library": VERSION, "updated": utc_seconds(std::time::SystemTime::now())});
+    if let Some(t) = opts.title.as_ref().filter(|t| !t.is_empty()) {
+        lib["title"] = json!(t);
+    }
+    if let Some(d) = opts.description.as_ref().filter(|d| !d.is_empty()) {
+        lib["description"] = json!(d);
+    }
+    if let Some(a) = opts.attrs.as_ref().filter(|a| !a.is_empty()) {
+        lib["attrs"] = Value::Object(a.clone());
+    }
+    let mut gs: Vec<Value> = grids.into_iter().map(|g| g.1).collect();
+    gs.sort_by(|a, b| a["href"].as_str().cmp(&b["href"].as_str()));
+    lib["grids"] = Value::Array(gs);
+    lib["datasets"] = Value::Array(datasets);
+    lib["crosswalks"] = Value::Array(crosswalks);
+    lib["children"] = Value::Array(kids);
+    if !skipped.is_empty() {
+        lib["skipped"] = Value::Array(skipped);
+    }
+    Ok(lib)
+}
+
+/// Scan `root` and write `root/gulfo-library.json` (SPEC §8.3); returns its path.
+///
+/// Every `.gulfo` and `.gulfoc` file below `root` is listed as a dataset, grid file or
+/// crosswalk file, with hrefs relative to `root`. Members of a listed collection index
+/// appear under it, not separately. A subdirectory that already has a library is linked as
+/// a child instead of being scanned, so nested libraries are built from the leaves up.
+/// Files that aren't readable GULFo files are listed under `skipped`.
+pub fn write_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<PathBuf> {
+    let root = root.as_ref();
+    let lib = build_library(root, opts)?;
+    let path = root.join(LIBRARY_NAME);
+    let tmp = root.join(format!("{LIBRARY_NAME}.tmp"));
+    // indented by one space, as the reference implementation writes it (JSON strings hold
+    // no raw newlines, so leading spaces are all indentation)
+    let mut out = String::new();
+    for line in serde_json::to_string_pretty(&lib)?.lines() {
+        let body = line.trim_start_matches(' ');
+        out.extend(std::iter::repeat_n(' ', (line.len() - body.len()) / 2));
+        out.push_str(body);
+        out.push('\n');
+    }
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_and_times() {
+        assert_eq!(iso_date(0), "1970-01-01");
+        assert_eq!(iso_date(-1), "1969-12-31");
+        assert_eq!(iso_date(11_016), "2000-02-29");
+        assert_eq!(iso_time(-1, 0), "1969-12-31T23:59:59");
+        assert_eq!(iso_time(951_782_400 + 3_661, 500_000_000), "2000-02-29T01:01:01.500000");
+        assert_eq!(iso_time(0, 1), "1970-01-01T00:00:00.000000001");
+    }
+
+    #[test]
+    fn paths() {
+        assert_eq!(normpath("a/./b//c/../d"), "a/b/d");
+        assert_eq!(normpath("a/../.."), "..");
+        assert_eq!(normpath("../../x"), "../../x");
+        assert_eq!(normpath("a/.."), ".");
+    }
+}

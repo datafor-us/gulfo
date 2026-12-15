@@ -11,13 +11,13 @@ import time
 
 import numpy as np
 
-import weft
-from weft import codecs
+import gulfo_reference
+from gulfo_reference import codecs
 
 sys.path.insert(0, os.path.dirname(__file__))
 import synthetic as S
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/weft-bench"
+OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/gulfo-bench"
 os.makedirs(OUT, exist_ok=True)
 RUNS = 4
 
@@ -26,26 +26,26 @@ def mb(n):
     return f"{n / 1e6:.1f} MB"
 
 
-grid = f"{OUT}/daily.grid.weft"
+grid = f"{OUT}/daily.grid.gulfo"
 ids, geoms = S.coverage(2_000, seed=3)
-weft.write_grid(grid, weft.IrregularGrid.from_geometries(ids, geoms, S.CRS, quantum=S.QUANTUM)).close()
+gulfo_reference.write_grid(grid, gulfo_reference.IrregularGrid.from_geometries(ids, geoms, S.CRS, quantum=S.QUANTUM)).close()
 N = len(ids)
 
 # --- README: compaction cost with runs in their own or in a shared entry chunk
 days, data = S.daily(N, years=10, runs=RUNS)
 year_of = days.astype("datetime64[Y]").astype(int) + 1970
 for ec in (1, 4):
-    p = f"{OUT}/daily_e{ec}.weft"
-    with weft.create(p, grid_file=grid) as f:
+    p = f"{OUT}/daily_e{ec}.gulfo"
+    with gulfo_reference.create(p, grid_file=grid) as f:
         f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(ec, 366, 256),
                        overview="mean").append({"run": list(range(RUNS))})
     rewritten, t0 = [], time.perf_counter()
     for r in range(RUNS):
         for y in np.unique(year_of):
             sel = np.flatnonzero(year_of == y)
-            with weft.open(p, "a", grids=grid) as f:
+            with gulfo_reference.open(p, "a", grids=grid) as f:
                 f["temp"].write(data[r][sel][None], entry=r, calendar_day=int(sel[0]))
-        st = weft.compact(p, grids=grid)
+        st = gulfo_reference.compact(p, grids=grid)
         rewritten.append(st["rewritten"])
     print(f"{N:,} cells, 10 years, entry chunk {ec}: rewritten {', '.join(mb(b) for b in rewritten)}; "
           f"before the last compaction {mb(st['size_before'])}, final {mb(os.path.getsize(p))} "
@@ -74,12 +74,12 @@ def smallest(block, pipes):
 cube = np.stack(data)
 ov = {}
 for label, dec in (("exact", None), ("rounded", "auto")):
-    p = f"{OUT}/daily_overview_{label}.weft"
-    with weft.create(p, grid_file=grid) as f:
+    p = f"{OUT}/daily_overview_{label}.gulfo"
+    with gulfo_reference.create(p, grid_file=grid) as f:
         f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256), overview="mean",
                        overview_decimals=dec).append({"run": list(range(RUNS))}, cube)
-    weft.compact(p, grids=grid)
-    with weft.open(p, grids=grid) as f:
+    gulfo_reference.compact(p, grids=grid)
+    with gulfo_reference.open(p, grids=grid) as f:
         a = f["temp"]
         ov[label] = sum(int(pg.c[..., 1].sum()) for lv in range(1, a.levels + 1) for pg in a._level(lv).all().values())
         if label == "exact":
@@ -103,13 +103,13 @@ for masked in (True, False):
     pipes = codecs.default_pipelines("float32", 1, cube)
     if not masked:
         pipes = [[{k: v for k, v in s.items() if k != "mask"} for s in p] for p in pipes]
-    p = f"{OUT}/daily_mask_{masked}.weft"
-    with weft.create(p, grid_file=grid) as f:
+    p = f"{OUT}/daily_mask_{masked}.gulfo"
+    with gulfo_reference.create(p, grid_file=grid) as f:
         a = f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
                            overview="mean", pipelines=pipes)
         a.append({"run": list(range(RUNS))}, cube)
-    weft.compact(p, grids=grid)  # writes all the data at once, so there is nothing to merge; the last time chunk is padded with NaN
-    with weft.open(p, grids=grid) as f:
+    gulfo_reference.compact(p, grids=grid)  # writes all the data at once, so there is nothing to merge; the last time chunk is padded with NaN
+    with gulfo_reference.open(p, grids=grid) as f:
         a = f["temp"]
         lv0 = sum(int(pg.c[..., 1].sum()) for pg in a._level(0).all().values())
     print(f"{RUNS} runs x {len(days):,} days x {N:,} cells, decimal mask={masked}: level 0 {mb(lv0)}, "
@@ -124,12 +124,12 @@ n_neg = int(((cube == 0) & np.signbit(cube)).sum())
 pipes = codecs.default_pipelines("float32", 1, cube)
 for stem, label, ps in (("mask", "-0.0 masked", pipes),
                         ("nodecimal", "without decimal", [p for p in pipes if p[0]["name"] != "decimal"])):
-    p = f"{OUT}/daily_negzero_{stem}.weft"
-    with weft.create(p, grid_file=grid) as f:
+    p = f"{OUT}/daily_negzero_{stem}.gulfo"
+    with gulfo_reference.create(p, grid_file=grid) as f:
         f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
                        overview="mean", pipelines=ps).append({"run": list(range(RUNS))}, cube)
-    weft.compact(p, grids=grid)
-    with weft.open(p, grids=grid) as f:
+    gulfo_reference.compact(p, grids=grid)
+    with gulfo_reference.open(p, grids=grid) as f:
         lv0 = sum(int(pg.c[..., 1].sum()) for pg in f["temp"]._level(0).all().values())
     print(f"{RUNS} runs x {len(days):,} days x {N:,} cells around 5 C ({n_neg:,} -0.0 values), {label}: "
           f"level 0 {mb(lv0)}")

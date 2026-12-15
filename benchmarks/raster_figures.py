@@ -20,16 +20,16 @@ import numcodecs
 import numpy as np
 import zstandard
 
-import weft
-from weft import codecs
-from weft import container as C
-from weft import file as F
+import gulfo_reference
+from gulfo_reference import codecs
+from gulfo_reference import container as C
+from gulfo_reference import file as F
 
 sys.path.insert(0, os.path.dirname(__file__))
 import synthetic as S
 
 ap = argparse.ArgumentParser()
-ap.add_argument("out", nargs="?", default="/tmp/weft-bench")
+ap.add_argument("out", nargs="?", default="/tmp/gulfo-bench")
 ap.add_argument("--height", type=int, default=3072)
 ap.add_argument("--width", type=int, default=4096)
 ap.add_argument("--years", type=int, default=45)
@@ -47,7 +47,7 @@ def gb(n):
 
 yy, xx = np.mgrid[0:H, 0:W]
 mask = np.sin(xx / 900) + np.cos(yy / 700) + 0.4 * np.sin((xx + yy) / 230) > -0.6
-grid = weft.RegularGrid(S.CRS, [10.0, 0, S.X0, 0, -10.0, S.Y0 + H * 10], (H, W), mask=mask)
+grid = gulfo_reference.RegularGrid(S.CRS, [10.0, 0, S.X0, 0, -10.0, S.Y0 + H * 10], (H, W), mask=mask)
 del yy, xx
 years = np.arange(2030, 2030 + YEARS)
 
@@ -55,13 +55,13 @@ years = np.arange(2030, 2030 + YEARS)
 def session_writes(path, after=None):
     """Write one year per session; ``after(year index)`` runs after each session. Returns the
     largest size the file reached."""
-    with weft.create(path, grid) as f:
+    with gulfo_reference.create(path, grid) as f:
         f.create_array("v", "int32", axes={"calendar_year": years}, chunks=CHUNKS, fill_value=FILL,
                        overview="mean").append({"run": [1]})
     peak = 0
     for y, data in S.annual_raster((H, W), YEARS):
         data[~mask] = FILL
-        with weft.open(path, "a") as f:
+        with gulfo_reference.open(path, "a") as f:
             f["v"].write(data[None, None], entry=0, calendar_year=y)
         peak = max(peak, os.path.getsize(path))
         if after:
@@ -71,7 +71,7 @@ def session_writes(path, after=None):
 
 
 def compact(path, **override):
-    """weft.compact, with the array's pipelines or codec_selection replaced if asked."""
+    """gulfo_reference.compact, with the array's pipelines or codec_selection replaced if asked."""
     real = F.open_file
 
     def opened(*a, **k):
@@ -83,11 +83,11 @@ def compact(path, **override):
 
     t0 = time.perf_counter()
     with mock.patch.object(F, "open_file", opened):
-        weft.compact(path)
+        gulfo_reference.compact(path)
     return time.perf_counter() - t0
 
 
-raw = f"{OUT}/raster_slices.weft"
+raw = f"{OUT}/raster_slices.gulfo"
 t0 = time.perf_counter()
 peak = session_writes(raw)
 print(f"{H}x{W} int32, {YEARS} years, chunks {CHUNKS}, {mask.mean():.0%} unmasked: written one year per session "
@@ -96,7 +96,7 @@ print(f"{H}x{W} int32, {YEARS} years, chunks {CHUNKS}, {mask.mean():.0%} unmaske
 results = {}
 for label, over in (("ranked", {}), ("smallest", {"codec_selection": "smallest"}), ("first", {"codec_selection": "first"}),
                     ("single pipeline", {"pipelines": [DELTA_PCODEC]})):
-    p = f"{OUT}/raster_{label.replace(' ', '_')}.weft"
+    p = f"{OUT}/raster_{label.replace(' ', '_')}.gulfo"
     shutil.copyfile(raw, p)
     results[label] = (compact(p, **over), os.path.getsize(p))
     print(f"compaction, {label}: {results[label][0]:.0f} s, {gb(results[label][1])}")
@@ -107,19 +107,19 @@ for label in ("smallest", "first", "single pipeline"):
 
 
 def merge_full_run(label, hints=True):
-    p = f"{OUT}/raster_mf_{label}.weft"
+    p = f"{OUT}/raster_mf_{label}.gulfo"
     times = []
 
     def after(y):
         if (y + 1) % CHUNKS[1] == 0 and y + 1 < YEARS:  # a time block is complete
             t0 = time.perf_counter()
-            weft.compact(p, merge="full")
+            gulfo_reference.compact(p, merge="full")
             times.append(time.perf_counter() - t0)
 
     with mock.patch.object(F, "_hint", F._hint if hints else (lambda *a: None)):
         peak = session_writes(p, after)
         t0 = time.perf_counter()
-        weft.compact(p)
+        gulfo_reference.compact(p)
         final = time.perf_counter() - t0
     print(f"merge_full ({label}): mid-run compactions {', '.join(f'{t:.0f}' for t in times)} s, final {final:.0f} s; "
           f"peak {gb(peak)}, final {gb(os.path.getsize(p))}")
@@ -132,7 +132,7 @@ without = merge_full_run("rank every chunk", hints=False)
 print(f"  pipeline reuse: {with_hints / without - 1:+.3%} in size")
 
 # --- how often a chunk's ranked pipeline equals the one of the time block before it
-with weft.open(f"{OUT}/raster_ranked.weft") as f:
+with gulfo_reference.open(f"{OUT}/raster_ranked.gulfo") as f:
     a = f["v"]
     same = total = 0
     counts = []
@@ -156,7 +156,7 @@ with weft.open(f"{OUT}/raster_ranked.weft") as f:
     # --- SPEC §4.6: index sizes for this raster, and for 300 such runs in one file
     d = [a._level(lv).directory() for lv in range(a.levels + 1)]
     chunk_pages = sum(int(x[:, 1].sum()) for x in d)
-with weft.open(raw) as f:
+with gulfo_reference.open(raw) as f:
     a = f["v"]
     d = [a._level(lv).directory() for lv in range(a.levels + 1)]
     slice_pages = sum(int(x[:, 3].sum()) for x in d)
@@ -166,12 +166,12 @@ print(f"index: {levels + 1} levels, {sum(counts):,} chunks per entry ({counts[0]
       f"{chunk_pages / 1e3:.1f} KB of chunk index pages; {sum(n_slices):,} slices before compaction "
       f"({n_slices[0]:,} at level 0), {slice_pages / 1e3:.1f} KB of slice index pages")
 RUNS = 300
-run_bytes = os.path.getsize(f"{OUT}/raster_ranked.weft")
+run_bytes = os.path.getsize(f"{OUT}/raster_ranked.gulfo")
 zc = zstandard.ZstdCompressor(level=3)
 dirs = sum(len(zc.compress(np.c_[np.arange(RUNS) * run_bytes, np.full(RUNS, chunk_pages // (levels + 1)),
                                   np.arange(RUNS) * run_bytes + 1000, np.full(RUNS, 0)].astype("<i8").tobytes()))
            for _ in range(levels + 1))
-with weft.open(f"{OUT}/raster_ranked.weft") as f:
+with gulfo_reference.open(f"{OUT}/raster_ranked.gulfo") as f:
     idx = [np.concatenate([pg.c.reshape(-1, 2) for pg in f["v"]._level(lv).all().values()]) for lv in range(levels + 1)]
 single = sum(len(zc.compress(np.concatenate([i + [r * run_bytes, 0] * (i[:, 1:] > 0) for r in range(RUNS)])
                              .astype("<u8").tobytes())) for i in idx)
@@ -180,7 +180,7 @@ print(f"{RUNS} runs in one file, one year of one run per session: commits {(chun
       f"index if no run were compacted)")
 
 # --- SPEC §5: Blosc, on level-0-sized chunks of this raster, a class map and a float field.
-# Blosc gets the whole chunk as one block, like weft's zstd step; ints are delta-coded first.
+# Blosc gets the whole chunk as one block, like GULFo's zstd step; ints are delta-coded first.
 # Blosc maps clevel c to zstd level 2c - 1, so clevel 3 matches the zstd level 5 used here.
 blocks = np.stack([d for _, d in S.annual_raster((H, W), CHUNKS[1])])
 chunks = [blocks[:, y:y + 512, x:x + 512].copy() for y in range(0, H, 1024) for x in range(0, W, 1024)]

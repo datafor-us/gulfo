@@ -16,14 +16,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import shapely
 
-import weft
-from weft import grid as G
-from weft import table as WT
+import gulfo_reference
+from gulfo_reference import grid as G
+from gulfo_reference import table as WT
 
 sys.path.insert(0, os.path.dirname(__file__))
 import synthetic as S
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/weft-bench"
+OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/gulfo-bench"
 os.makedirs(OUT, exist_ok=True)
 
 
@@ -47,8 +47,8 @@ def timed(fn, reps=5):
 
 
 def build(ids, geoms, path, encoding):
-    g = weft.IrregularGrid.from_geometries(ids, geoms, S.CRS, geometry_encoding=encoding, quantum=S.QUANTUM)
-    weft.write_grid(path, g).close()
+    g = gulfo_reference.IrregularGrid.from_geometries(ids, geoms, S.CRS, geometry_encoding=encoding, quantum=S.QUANTUM)
+    gulfo_reference.write_grid(path, g).close()
     return g
 
 
@@ -71,15 +71,15 @@ print(f"cleaning: {bad.sum()} of {len(dgeoms):,} cells have mismatched edges; me
       f"(areas {area.min():.2f}–{area.max():.2f} m²) ({time.perf_counter() - t0:.0f} s)")
 
 # --- §3.5 sizes, §3.4 overviews
-topo_path, poly_path = f"{OUT}/synthetic_topo.grid.weft", f"{OUT}/synthetic_poly.grid.weft"
+topo_path, poly_path = f"{OUT}/synthetic_topo.grid.gulfo", f"{OUT}/synthetic_poly.grid.gulfo"
 t0 = time.perf_counter()
 gt = build(ids, geoms, topo_path, "topology")
 print(f"topology grid: {gt.levels} overview levels, counts {gt.counts} ({time.perf_counter() - t0:.0f} s)")
 gp = build(ids, geoms, poly_path, "polygons")
 with mock.patch.object(G.shapely, "buffer", lambda g, *a, **k: g):  # overviews without the closing
-    gn = build(ids, geoms, f"{OUT}/synthetic_poly_noclose.grid.weft", "polygons")
+    gn = build(ids, geoms, f"{OUT}/synthetic_poly_noclose.grid.gulfo", "polygons")
 
-ft, fp, fn = weft.open(topo_path).grid, weft.open(poly_path).grid, weft.open(f"{OUT}/synthetic_poly_noclose.grid.weft").grid
+ft, fp, fn = gulfo_reference.open(topo_path).grid, gulfo_reference.open(poly_path).grid, gulfo_reference.open(f"{OUT}/synthetic_poly_noclose.grid.gulfo").grid
 
 
 def rec(g, lv, key="cells"):
@@ -92,14 +92,14 @@ poly_vertices = int(shapely.get_num_coordinates(geoms).sum())
 print(f"sizes: polygons {mb(os.path.getsize(poly_path))}, topology {mb(os.path.getsize(topo_path))}; "
       f"level-0 arcs {mb(len(arcs0))} for {n_vertices:,} vertices ({len(arcs0) / n_vertices:.1f} B/vertex; "
       f"independent polygons have {poly_vertices:,})")
-t = timed(lambda: weft.open(topo_path).grid.geometries(0), reps=3)
+t = timed(lambda: gulfo_reference.open(topo_path).grid.geometries(0), reps=3)
 print(f"decoding level 0 of the topology grid to shapely: {t:.2f} s")
 
 small_ids, small = S.coverage(2_000, seed=3)
-build(small_ids, small, f"{OUT}/small_poly.grid.weft", "polygons")
-build(small_ids, small, f"{OUT}/small_topo.grid.weft", "topology")
-print(f"{len(small):,}-cell grid: polygons {mb(os.path.getsize(f'{OUT}/small_poly.grid.weft'))}, "
-      f"topology {mb(os.path.getsize(f'{OUT}/small_topo.grid.weft'))}")
+build(small_ids, small, f"{OUT}/small_poly.grid.gulfo", "polygons")
+build(small_ids, small, f"{OUT}/small_topo.grid.gulfo", "topology")
+print(f"{len(small):,}-cell grid: polygons {mb(os.path.getsize(f'{OUT}/small_poly.grid.gulfo'))}, "
+      f"topology {mb(os.path.getsize(f'{OUT}/small_topo.grid.gulfo'))}")
 
 top = ft.levels
 tg = ft.geometries(top)
@@ -178,10 +178,10 @@ print(f"bounds and points, all levels: {mb(as_float)} as float64, {mb(as_int)} a
 x0, y0 = S.X0 + S.W * 0.4, S.Y0 + S.H * 0.4
 box = (x0, y0, x0 + 2000, y0 + 2000)
 for gr in (None, 4096, G.GROUP_ROWS, 16384):
-    path = f"{OUT}/groups_{gr}.grid.weft"
+    path = f"{OUT}/groups_{gr}.grid.gulfo"
     gt.group_rows = gr or 10**9
-    weft.write_grid(path, gt).close()
-    with weft.open(path) as f:
+    gulfo_reference.write_grid(path, gt).close()
+    with gulfo_reference.open(path) as f:
         g = f.grid
         tables = sum(len(rec(g, lv)) for lv in range(g.levels + 1))
         r = g._reader

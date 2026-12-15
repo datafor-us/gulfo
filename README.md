@@ -1,24 +1,24 @@
-# weft
+# GULFo
 
-A single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
+GULFo (Geospatial Unified Lattice Format) is a single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
 
 - [SPEC.md](SPEC.md): format specification, draft 0.1
-- [src/weft](src/weft): Python prototype (reference reader/writer)
+- [src/gulfo_reference](src/gulfo_reference): Python prototype (reference reader/writer)
 - [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
 
 ## Usage
 
 ```python
-import numpy as np, weft
+import numpy as np, gulfo_reference
 
 # irregular grid as a shared grid file (Hilbert storage order + quadtree overview cells).
 # Clean once into a valid coverage (the result is the canonical grid), then store it as a topology.
-from weft.grid import clean_coverage
+from gulfo_reference.grid import clean_coverage
 geoms = clean_coverage(shapely_geoms, quantum=1e-4)       # 0.1 mm
-grid = weft.IrregularGrid.from_geometries(ids, geoms, "EPSG:32615")   # -> topology encoding
-weft.write_grid("grids/zones_v001.weft", grid).close()
+grid = gulfo_reference.IrregularGrid.from_geometries(ids, geoms, "EPSG:32615")   # -> topology encoding
+gulfo_reference.write_grid("grids/zones_v001.gulfo", grid).close()
 
-with weft.create("temp_daily.weft", grid_file="grids/zones_v001.weft") as f:
+with gulfo_reference.create("temp_daily.gulfo", grid_file="grids/zones_v001.gulfo") as f:
     # dims (entry, calendar_day, cell): the catalog identifies runs, axes are shared by all runs
     a = f.create_array("temp", "float32", axes={"calendar_day": days},
                        chunks=(1, 366, 256), overview="mean")
@@ -26,15 +26,15 @@ with weft.create("temp_daily.weft", grid_file="grids/zones_v001.weft") as f:
 
 # the data file references the grid by fingerprint only; the reader says where grids are
 # (a grid file, a directory of them, a {fingerprint: path or URL} mapping, a grid object, ...)
-grids = weft.Grids("grids/")
+grids = gulfo_reference.Grids("grids/")
 
-with weft.open("temp_daily.weft", "a", grids=grids) as f:  # later: more runs, or later years
+with gulfo_reference.open("temp_daily.gulfo", "a", grids=grids) as f:  # later: more runs, or later years
     f["temp"].append(more_catalog)                           # rows only; data comes later
     f["temp"].write(one_year, entry=4, calendar_day=366)     # region write at axis positions
     f["temp"].coverage()                    # catalog + runs of days with data, per entry
-weft.compact("temp_daily.weft", grids=grids)  # once the run is complete: rewrites only the tail
+gulfo_reference.compact("temp_daily.gulfo", grids=grids)  # once the run is complete: rewrites only the tail
 
-with weft.open("temp_daily.weft", grids=grids) as f:
+with gulfo_reference.open("temp_daily.gulfo", grids=grids) as f:
     a = f["temp"]
     m = a.read(run_id=500, calendar_day=np.datetime64("2020-07-01"))   # map
     s = a.read(cells=[350])                                                     # ensemble series
@@ -49,24 +49,24 @@ An array can have any number of axes, including none. Here a categorical axis an
 
 ```python
 a = f.create_array("damage", "float64",
-                   axes={"asset_type": weft.Axis([1, 2, 3, 4, 5], sorted=False), "calendar_year": years},
+                   axes={"asset_type": gulfo_reference.Axis([1, 2, 3, 4, 5], sorted=False), "calendar_year": years},
                    chunks=(1, 5, 6, 8192), overview="sum")      # dims (entry, asset_type, calendar_year, cell)
 a.read(scenario_id=7, asset_type=[1, 3], calendar_year=2050)   # catalog columns and axes select alike
 a.extend_axis("asset_type", [6])                               # append values; existing chunks stay valid
 ```
 
-A file can also hold arrays over some cells of a grid only, such as the answer to a query for a few hundred cells: `weft.create(path, grid_file=grid, cells=ids)` with the cell ids in the grid's storage order (sort them by `grid.index_of(ids)`). It references the whole grid's fingerprint, lists its cells, and has no overview levels; `f.grid` is then a `weft.SubsetGrid`.
+A file can also hold arrays over some cells of a grid only, such as the answer to a query for a few hundred cells: `gulfo_reference.create(path, grid_file=grid, cells=ids)` with the cell ids in the grid's storage order (sort them by `grid.index_of(ids)`). It references the whole grid's fingerprint, lists its cells, and has no overview levels; `f.grid` is then a `gulfo_reference.SubsetGrid`.
 
-For regular grids, use `weft.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. `weft.create(path, grid, stream=True)` writes a file that can be sent while it is written (an HTTP response, say): it only ever appends, and each `flush()` is a commit point that a cut-off copy still opens at. Streams are read with `weft.stream.iter_stream(fileobj)`.
+For regular grids, use `gulfo_reference.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. `gulfo_reference.create(path, grid, stream=True)` writes a file that can be sent while it is written (an HTTP response, say): it only ever appends, and each `flush()` is a commit point that a cut-off copy still opens at. Streams are read with `gulfo_reference.stream.iter_stream(fileobj)`.
 
 ### Compaction
 
-Chunks, slices, overview tiles and compaction merges are encoded, and chunks read are decoded, on a thread pool (`workers=` on `weft.create`, `weft.open` and `weft.compact`; default up to 8). The records are written in the same order as with one thread, so the file is byte-identical.
+Chunks, slices, overview tiles and compaction merges are encoded, and chunks read are decoded, on a thread pool (`workers=` on `gulfo_reference.create`, `gulfo_reference.open` and `gulfo_reference.compact`; default up to 8). The records are written in the same order as with one thread, so the file is byte-identical.
 
-Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `weft.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`), that spread most of the merging over the run: the final compaction took 2 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
+Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `gulfo_reference.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`), that spread most of the merging over the run: the final compaction took 2 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
 
-- `weft.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
-- `weft.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.
+- `gulfo_reference.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
+- `gulfo_reference.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.
 
 Compaction rewrites the tail from the first chunk that changed, so its cost depends on whether runs share chunks. With a synthetic 4-run dataset (ten years of daily float32 values on 2,000 polygons, chunks `(entry, 366, 256)`; `benchmarks/daily_figures.py`), written one year per session and compacted after each run:
 
@@ -83,12 +83,12 @@ Compact before publishing a file. Until then, each partly written chunk is a set
 
 ### Memory
 
-`max_memory=` (bytes, on `weft.create`, `weft.open`, `weft.compact` and `weft.open_collection`) trades speed for a lower peak. It caps the chunks being worked on at once: decoded, encoded, merged, or aggregated into an overview. It also caps the bytes fetched per read batch and, for URLs, the cache and request size (unless set in `reader_options`). The cost of each chunk is estimated from the chunk shape. One chunk at a time is the floor, so a budget smaller than about 8 chunks runs serially. Smaller chunks lower that floor.
+`max_memory=` (bytes, on `gulfo_reference.create`, `gulfo_reference.open`, `gulfo_reference.compact` and `gulfo_reference.open_collection`) trades speed for a lower peak. It caps the chunks being worked on at once: decoded, encoded, merged, or aggregated into an overview. It also caps the bytes fetched per read batch and, for URLs, the cache and request size (unless set in `reader_options`). The cost of each chunk is estimated from the chunk shape. One chunk at a time is the floor, so a budget smaller than about 8 chunks runs serially. Smaller chunks lower that floor.
 
 The budget doesn't cover arrays you hold yourself. Write large regions in windows (`write(..., window_origin=...)`), and read large selections in parts or into an array you provide, such as a memory map:
 
 ```python
-f = weft.open("big.weft", max_memory=256 << 20)
+f = gulfo_reference.open("big.gulfo", max_memory=256 << 20)
 out = np.lib.format.open_memmap("year.npy", "w+", dtype="int32", shape=(1, 1, 8000, 8000))
 f["depth"].read(run=3, year=2040, out=out)
 ```
@@ -111,13 +111,13 @@ The budget doesn't cover the catalog or the index pages read so far either. They
 When a single file would grow too large, or several writers produce data independently, write one file per run (or per scenario) on a shared grid file and read them as one:
 
 ```python
-c = weft.open_collection("depth/depth_*.weft", grids="grids/")   # or a list of paths, or an index file / URL
+c = gulfo_reference.open_collection("depth/depth_*.gulfo", grids="grids/")   # or a list of paths, or an index file / URL
 a = c["depth"]                                      # same select/read API as a single file
 a.read(run_id=501, window=(0, 512, 0, 512))         # reads only the member file holding run 501
 a.read(window=(4500, 4501, 9500, 9501))             # point series across every member, one array
 a.members()                                         # entry -> member path and member entry
-weft.write_collection_index("depth/depth.weftc", sorted(glob.glob("depth/depth_*.weft")), grids="grids/")
-c = weft.open_collection("depth/depth.weftc", grids="grids/")   # combined catalog + axes, opens in one read
+gulfo_reference.write_collection_index("depth/depth.gulfoc", sorted(glob.glob("depth/depth_*.gulfo")), grids="grids/")
+c = gulfo_reference.open_collection("depth/depth.gulfoc", grids="grids/")   # combined catalog + axes, opens in one read
 ```
 
 Splitting lets runs be written concurrently and compacted on their own. It isn't needed to keep opens or commits fast: the chunk index is paged by entry chunk, so a commit rewrites only the pages it changed and a read loads only the pages it needs (SPEC.md §4.6).
@@ -126,26 +126,26 @@ Members must share the grid, dtype, fill value, catalog schema and axes. A sorte
 
 ### Libraries
 
-A library is a `weft-library.json` listing the weft files under a directory: datasets with their arrays, catalog values, axes and coverage; grids with bounding boxes; and crosswalks. It is written from the files' footers alone, and serving the directory over HTTP makes it a browsable catalog (SPEC.md §8.3):
+A library is a `gulfo-library.json` listing the GULFo files under a directory: datasets with their arrays, catalog values, axes and coverage; grids with bounding boxes; and crosswalks. It is written from the files' footers alone, and serving the directory over HTTP makes it a browsable catalog (SPEC.md §8.3):
 
 ```python
-weft.write_library("outputs/", title="Model outputs")   # or: weft library outputs/ --title "Model outputs"
-lib = weft.open_library("https://example.org/outputs/")  # a path, a directory, or a URL prefix
+gulfo_reference.write_library("outputs/", title="Model outputs")   # or: gulfo-reference library outputs/ --title "Model outputs"
+lib = gulfo_reference.open_library("https://example.org/outputs/")  # a path, a directory, or a URL prefix
 [d["href"] for d in lib.datasets]
-f = lib.open("stage/annual.weft")                        # grids are found through the library
-f = weft.open(url, grids=lib)                            # or pass a library (or its path / URL) as grids=
-lib.stale()                                              # records whose file changed since (`weft stale`)
+f = lib.open("stage/annual.gulfo")                        # grids are found through the library
+f = gulfo_reference.open(url, grids=lib)                            # or pass a library (or its path / URL) as grids=
+lib.stale()                                              # records whose file changed since (`gulfo-reference stale`)
 ```
 
-A subdirectory with its own `weft-library.json` is linked as a child rather than scanned, so build nested libraries from the leaves up.
+A subdirectory with its own `gulfo-library.json` is linked as a child rather than scanned, so build nested libraries from the leaves up.
 
 ### Remote reading
 
-`weft.open` and `weft.open_collection` accept `http(s)://` URLs and read them with HTTP range requests:
+`gulfo_reference.open` and `gulfo_reference.open_collection` accept `http(s)://` URLs and read them with HTTP range requests:
 
 ```python
-f = weft.open("https://example.org/depth/depth_000.weft",
-              grids={fingerprint: "https://example.org/grids/dem_grid.weft"},
+f = gulfo_reference.open("https://example.org/depth/depth_000.gulfo",
+              grids={fingerprint: "https://example.org/grids/dem_grid.gulfo"},
               reader_options={"tail": 1 << 20, "gap": 1 << 16, "workers": 8,
                               "max_request": 8 << 20, "cache": 128 << 20})
 ```
@@ -163,4 +163,4 @@ Remote files are read-only. Don't compact a file in place while it is being serv
 uv run pytest
 ```
 
-`conformance/` holds a corpus of weft files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that weft passes it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run python conformance/generate.py`.
+`conformance/` holds a corpus of GULFo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that GULFo passes it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run python conformance/generate.py`.
