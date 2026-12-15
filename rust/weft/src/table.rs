@@ -615,6 +615,12 @@ fn decode_values(p: &mut Parts, ty: &ColType, n: usize) -> Result<Values> {
 
 /// Decode a table BLOB payload.
 pub fn decode(b: &[u8]) -> Result<Table> {
+    decode_columns(b, None)
+}
+
+/// Decode only the columns named in `names` (all of them with None), in table order; the
+/// others are skipped without decompressing them. Names the table lacks are ignored.
+pub fn decode_columns(b: &[u8], names: Option<&[&str]>) -> Result<Table> {
     if b.len() < 4 {
         bail!("truncated table header");
     }
@@ -643,6 +649,14 @@ pub fn decode(b: &[u8]) -> Result<Table> {
         }
         if parts.len() % ng != 0 {
             bail!("column {name:?}: {} parts in {ng} groups", parts.len());
+        }
+        if names.is_some_and(|n| !n.contains(&name.as_str())) {
+            let size: usize = parts.iter().map(|p| p.0).sum();
+            if pos + size > b.len() {
+                bail!("truncated table column {name:?}");
+            }
+            pos += size;
+            continue;
         }
         let k = parts.len() / ng;
         let mut validity: Vec<bool> = Vec::new();
@@ -681,6 +695,32 @@ mod tests {
             assert_eq!(ColType::parse(s).unwrap().name(), s);
         }
         assert!(ColType::parse("timestamp[h]").is_err());
+    }
+
+    #[test]
+    fn decode_some_columns() {
+        let n = 10;
+        let t = Table {
+            rows: n,
+            columns: vec![
+                Column::new("a", ColType::Prim(DType::Int64), Values::Prim(Data::Int64((0..n as i64).collect()))),
+                Column::new("g", ColType::Binary, Values::Bytes { lens: vec![3; n], data: (0..3 * n as u8).collect() }),
+                Column::new(
+                    "l",
+                    ColType::List(Box::new(ColType::Prim(DType::Int32))),
+                    Values::List { lens: vec![1; n], child: Box::new(Values::Prim(Data::Int32((0..n as i32).collect()))) },
+                ),
+                Column::new("f", ColType::Prim(DType::Float64), Values::Prim(Data::Float64((0..n).map(|i| i as f64 / 2.0).collect()))),
+            ],
+        };
+        for group_rows in [None, Some(3)] {
+            let b = encode(&t, group_rows).unwrap();
+            assert_eq!(decode_columns(&b, None).unwrap(), t);
+            let got = decode_columns(&b, Some(&["f", "a", "missing"])).unwrap();
+            assert_eq!(got.rows, n);
+            assert_eq!(got.columns, vec![t.columns[0].clone(), t.columns[3].clone()]);
+            assert!(decode_columns(&b[..b.len() - 1], Some(&["a"])).is_err());
+        }
     }
 
     #[test]

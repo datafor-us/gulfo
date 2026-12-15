@@ -304,6 +304,23 @@ def test_collection(tmp_path, grid_file):
         _same(ca["v"].read(entries=[3, 0], level=1).data, cb["v"].read(entries=[3, 0], level=1).data)
 
 
+def test_cell_lookups_read_few_columns(tmp_path, grid_file):
+    """Reads by cell ids or bbox decode only the cells-table columns they need, and agree
+    with the reference implementation and with the whole table."""
+    _build_irregular(weft_rs, tmp_path / "i.weft", grid_file, "reference")
+    with weft.open(tmp_path / "i.weft", grids=grid_file) as fa, weft_rs.open(tmp_path / "i.weft", grids=grid_file) as fb:
+        ids = fa.grid.ids()[[5, 1, 77]]
+        for kw in [{"cells": ids}, {"bbox": (1000, 1000, 3000, 2500)}, {"bbox": (0, 0, 2000, 2000), "level": 1}]:
+            _same(fa["v"].read(**kw).data, fb["v"].read(**kw).data)
+        g = fb.grid
+        assert not g._cells  # the whole table (with the geometry) was never decoded
+        assert set(g._cols[0]) == {"id", "xmin", "ymin", "xmax", "ymax"}
+        for lv in (0, 1):
+            full = g.cells(lv)
+            for name in ("id", "xmin", "area"):
+                np.testing.assert_array_equal(g.column(name, lv), full[name].to_numpy())
+
+
 def test_grids(tmp_path, grid_file):
     """``Grids`` takes the reference implementation's sources, reads each grid once, and is
     shared by opens, collections and compaction."""

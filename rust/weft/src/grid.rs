@@ -89,7 +89,9 @@ pub struct RegularGrid {
     pub levels: usize,
     pub fingerprint: Option<String>,
     pub def: Value,
+    /// Masks decoded so far, by level; level 0 is read from `mask_src` on first use.
     masks: Mutex<BTreeMap<usize, Option<Arc<Vec<bool>>>>>,
+    mask_src: Option<Box<(Arc<dyn Source>, Ref)>>,
 }
 
 impl RegularGrid {
@@ -116,6 +118,7 @@ impl RegularGrid {
             fingerprint: None,
             def: Value::Null,
             masks: Mutex::new(BTreeMap::from([(0, mask)])),
+            mask_src: None,
         };
         g.levels = levels.unwrap_or_else(|| {
             let mut lv = 0;
@@ -135,7 +138,7 @@ impl RegularGrid {
         let mut d = json!({"type": "regular", "crs": self.crs, "transform": self.transform.to_vec(),
                            "shape": [self.shape.0, self.shape.1], "levels": self.levels, "mask": null});
         let mut payload = Vec::new();
-        if let Some(m) = self.mask(0) {
+        if let Some(m) = self.mask(0)? {
             payload = crate::codecs::zstd_compress(&crate::codecs::pack_bits(&m), 9);
             d["mask"] = w.write_record(b"BLOB", &payload)?.to_json();
         }
@@ -146,7 +149,7 @@ impl RegularGrid {
         Ok(d)
     }
 
-    fn read(d: &Value, src: &dyn Source) -> Result<RegularGrid> {
+    fn read(d: &Value, src: Arc<dyn Source>) -> Result<RegularGrid> {
         let crs = d.get("crs").and_then(Value::as_str).unwrap_or_default().to_string();
         let t = d.get("transform").and_then(Value::as_array).ok_or_else(|| format_err("regular grid has no transform"))?;
         if t.len() != 6 {
@@ -160,13 +163,9 @@ impl RegularGrid {
         let dim = |i: usize| s.get(i).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| format_err("bad grid shape"));
         let shape = (dim(0)?, dim(1)?);
         let levels = u64_of(d, "levels")?;
-        let mask0 = match Ref::opt(d, "mask")? {
-            Some(r) => {
-                let bits = zstd_decompress(&read_record(src, r)?)?;
-                Some(Arc::new(unpack_bits(&bits, shape.0 * shape.1)?))
-            }
-            None => None,
-        };
+        // the mask is read on first use: readers rarely need it
+        let mask_src = Ref::opt(d, "mask")?.map(|r| Box::new((src, r)));
+        let masks = if mask_src.is_some() { BTreeMap::new() } else { BTreeMap::from([(0, None)]) };
         Ok(RegularGrid {
             crs,
             transform,
@@ -174,7 +173,8 @@ impl RegularGrid {
             levels,
             fingerprint: d.get("fingerprint").and_then(Value::as_str).map(String::from),
             def: d.clone(),
-            masks: Mutex::new(BTreeMap::from([(0, mask0)])),
+            masks: Mutex::new(masks),
+            mask_src,
         })
     }
 
@@ -185,8 +185,13 @@ impl RegularGrid {
 
     /// Valid cells at `level`, row-major; `None` when every cell is valid. A cell of level k
     /// is valid when any of its children is.
-    pub fn mask(&self, level: usize) -> Option<Arc<Vec<bool>>> {
+    pub fn mask(&self, level: usize) -> Result<Option<Arc<Vec<bool>>>> {
         let mut m = self.masks.lock().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(e) = m.entry(0) {
+            let (src, r) = &**self.mask_src.as_ref().expect("level 0 is missing only while the mask is unread");
+            let bits = zstd_decompress(&read_record(&**src, *r)?)?;
+            e.insert(Some(Arc::new(unpack_bits(&bits, self.shape.0 * self.shape.1)?)));
+        }
         for lv in 1..=level {
             if m.contains_key(&lv) {
                 continue;
@@ -207,7 +212,7 @@ impl RegularGrid {
             });
             m.insert(lv, next);
         }
-        m[&level].clone()
+        Ok(m[&level].clone())
     }
 
     pub fn level_transform(&self, level: usize) -> [f64; 6] {
@@ -264,7 +269,13 @@ impl IrregularGrid {
 
     /// The level's cells table.
     pub fn cells(&self, level: usize) -> Result<Table> {
-        let t = table::decode(&read_record(&*self.src, ref_of(self.entry(level)?, "cells")?)?)?;
+        self.cell_columns(level, None)
+    }
+
+    /// Some columns of the level's cells table (all of them with None): the others, such as
+    /// the geometry, are not decoded. Names the table lacks are left out.
+    pub fn cell_columns(&self, level: usize, names: Option<&[&str]>) -> Result<Table> {
+        let t = table::decode_columns(&read_record(&*self.src, ref_of(self.entry(level)?, "cells")?)?, names)?;
         if t.rows != self.counts[level] {
             bail!("level {level} cells table has {} rows, count is {}", t.rows, self.counts[level]);
         }
@@ -273,7 +284,7 @@ impl IrregularGrid {
 
     /// Cell areas (the aggregation weights of overviews).
     pub fn area(&self, level: usize) -> Result<Vec<f64>> {
-        self.cells(level)?
+        self.cell_columns(level, Some(&["area"]))?
             .column("area")
             .and_then(|c| c.values.as_f64())
             .ok_or_else(|| format_err("cells table has no numeric area column"))
@@ -281,7 +292,10 @@ impl IrregularGrid {
 
     /// Cell ids (level 0) or cell indexes (overview levels).
     pub fn ids(&self, level: usize) -> Result<Vec<i64>> {
-        self.cells(level)?.column("id").and_then(|c| c.values.as_i64()).ok_or_else(|| format_err("cells table has no integer id column"))
+        self.cell_columns(level, Some(&["id"]))?
+            .column("id")
+            .and_then(|c| c.values.as_i64())
+            .ok_or_else(|| format_err("cells table has no integer id column"))
     }
 
     /// Cell of `level` that each cell of `level - 1` belongs to.
@@ -314,7 +328,7 @@ impl IrregularGrid {
         let quantum = t.get("quantum").and_then(Value::as_f64).ok_or_else(|| format_err("topology has no quantum"))?;
         let o = t.get("origin").and_then(Value::as_array).ok_or_else(|| format_err("topology has no origin"))?;
         let origin = [o.first().and_then(Value::as_f64).unwrap_or(f64::NAN), o.get(1).and_then(Value::as_f64).unwrap_or(f64::NAN)];
-        let cells = self.cells(level)?;
+        let cells = self.cell_columns(level, Some(&["faces"]))?;
         let faces = cells.column("faces").ok_or_else(|| format_err("cells table has no faces column"))?;
         let arcs = read_record(&*self.src, ref_of(self.entry(level)?, "arcs")?)?;
         topology::decode_faces(faces, &arcs, origin, quantum)
@@ -343,7 +357,7 @@ impl Grid {
     /// Read an embedded grid definition (`type` regular or irregular).
     pub fn read(d: &Value, src: Arc<dyn Source>) -> Result<Grid> {
         match d.get("type").and_then(Value::as_str) {
-            Some("regular") => Ok(Grid::Regular(RegularGrid::read(d, &*src)?)),
+            Some("regular") => Ok(Grid::Regular(RegularGrid::read(d, src)?)),
             Some("irregular") => Ok(Grid::Irregular(IrregularGrid::read(d, src)?)),
             t => bail!("unknown grid type {t:?}"),
         }

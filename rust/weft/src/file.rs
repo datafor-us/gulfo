@@ -403,7 +403,7 @@ impl File {
             }
             NewGrid::Embed(g) => match &*g {
                 Grid::Regular(r) => {
-                    let mut n = RegularGrid::new(&r.crs, r.transform, r.shape, r.mask(0).map(|m| m.to_vec()), Some(r.levels))?;
+                    let mut n = RegularGrid::new(&r.crs, r.transform, r.shape, r.mask(0)?.map(|m| m.to_vec()), Some(r.levels))?;
                     let d = n.write(&w)?;
                     (Arc::new(Grid::Regular(n)), d)
                 }

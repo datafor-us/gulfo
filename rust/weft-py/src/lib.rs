@@ -336,8 +336,9 @@ impl PyGrid {
         grid_mask(py, &self.inner, level)
     }
 
-    fn grid_cells<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Bound<'py, PyList>> {
-        grid_cells_py(py, &self.inner, level)
+    #[pyo3(signature = (level, columns=None))]
+    fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
+        grid_cells_py(py, &self.inner, level, columns)
     }
 }
 
@@ -357,15 +358,16 @@ fn grid_info(g: &Grid) -> Value {
     v
 }
 
-/// The cells table of an irregular grid (or the rows of a subset's cells) at `level`.
-fn grid_cells(g: &Grid, level: usize) -> weft::Result<Table> {
+/// The cells table of an irregular grid (or the rows of a subset's cells) at `level`: only
+/// the named columns, if given.
+fn grid_cells(g: &Grid, level: usize, columns: Option<&[&str]>) -> weft::Result<Table> {
     match g {
-        Grid::Irregular(ig) => ig.cells(level),
+        Grid::Irregular(ig) => ig.cell_columns(level, columns),
         Grid::Subset(sg) => {
             if level > 0 {
                 return Err(weft::Error::Value("a subset grid has no overview levels".into()));
             }
-            Ok(grid_cells(&sg.grid, 0)?.take(&sg.indexes))
+            Ok(grid_cells(&sg.grid, 0, columns)?.take(&sg.indexes))
         }
         Grid::Regular(_) => Err(weft::Error::Value("a regular grid has no cells table".into())),
     }
@@ -380,11 +382,12 @@ fn grid_mask<'py>(py: Python<'py>, g: &Grid, level: usize) -> PyResult<Option<Bo
         return Err(value_error(format!("the grid has {} overview levels", r.levels)));
     }
     let (h, w) = r.spatial_shape(level);
-    r.mask(level).map(|m| to_numpy(py, m.to_vec(), &[h, w])).transpose()
+    r.mask(level).py()?.map(|m| to_numpy(py, m.to_vec(), &[h, w])).transpose()
 }
 
-fn grid_cells_py<'py>(py: Python<'py>, g: &Grid, level: usize) -> PyResult<Bound<'py, PyList>> {
-    let t = py.detach(|| grid_cells(g, level)).py()?;
+fn grid_cells_py<'py>(py: Python<'py>, g: &Grid, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
+    let names: Option<Vec<&str>> = columns.as_ref().map(|c| c.iter().map(String::as_str).collect());
+    let t = py.detach(|| grid_cells(g, level, names.as_deref())).py()?;
     table_to_py(py, &t)
 }
 
@@ -508,9 +511,10 @@ impl PyFile {
     }
 
     /// The cells table of an irregular grid (or subset) at `level`.
-    fn grid_cells<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Bound<'py, PyList>> {
+    #[pyo3(signature = (level, columns=None))]
+    fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
         let g = self.lock()?.as_ref().unwrap().grid.clone();
-        grid_cells_py(py, &g, level)
+        grid_cells_py(py, &g, level, columns)
     }
 
     /// File attributes as JSON.
@@ -813,8 +817,9 @@ impl PyCollection {
     }
 
     /// The cells table of an irregular grid at `level`.
-    fn grid_cells<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Bound<'py, PyList>> {
-        grid_cells_py(py, &self.inner.grid, level)
+    #[pyo3(signature = (level, columns=None))]
+    fn grid_cells<'py>(&self, py: Python<'py>, level: usize, columns: Option<Vec<String>>) -> PyResult<Bound<'py, PyList>> {
+        grid_cells_py(py, &self.inner.grid, level, columns)
     }
 
     fn array_names(&self) -> Vec<String> {

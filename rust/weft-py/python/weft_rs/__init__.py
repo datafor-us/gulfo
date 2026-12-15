@@ -95,6 +95,7 @@ class Grid:
         self.levels = info["levels"]
         self.spatial_dims = tuple(info["spatial_dims"])
         self._cells: dict[int, pl.DataFrame] = {}
+        self._cols: dict[int, dict[str, np.ndarray]] = {}  # single columns, without the geometry
 
     def __repr__(self):
         return f"Grid({self.type}, shape={self.spatial_shape(0)}, levels={self.levels})"
@@ -138,7 +139,20 @@ class Grid:
         return self._cells[level]
 
     def column(self, name, level=0) -> np.ndarray:
-        return self.cells(level)[name].to_numpy()
+        return self._columns([name], level)[name]
+
+    def _columns(self, names, level=0) -> dict[str, np.ndarray]:
+        """Columns of the cells table, decoding only those (not the geometry) unless the
+        whole table is loaded already."""
+        if level in self._cells:
+            return {n: self._cells[level][n].to_numpy() for n in names}
+        have = self._cols.setdefault(level, {})
+        missing = [n for n in names if n not in have]
+        if missing:
+            t = _table.to_polars(self._native.grid_cells(level, missing))
+            for n in missing:
+                have[n] = t[n].to_numpy()
+        return {n: have[n] for n in names}
 
     def ids(self, level=0) -> np.ndarray:
         return self.column("id", level)
@@ -160,7 +174,7 @@ class Grid:
     def cells_in_bbox(self, bbox, level=0) -> np.ndarray:
         """Storage indexes of the cells whose bounding boxes intersect ``bbox``."""
         xmin, ymin, xmax, ymax = bbox
-        b = [self.column(c, level) for c in ("xmin", "ymin", "xmax", "ymax")]
+        b = list(self._columns(["xmin", "ymin", "xmax", "ymax"], level).values())
         return np.flatnonzero((b[0] <= xmax) & (b[2] >= xmin) & (b[1] <= ymax) & (b[3] >= ymin))
 
 

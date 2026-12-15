@@ -167,7 +167,7 @@ fn grid_json(src: &FileSource, gdef: &Value, grid: &Grid, masks: &mut Vec<Option
         Grid::Regular(g) => {
             for lv in 0..=g.levels {
                 let (h, w) = g.spatial_shape(lv);
-                let m = g.mask(lv).map(|m| NdArray::new(vec![h, w], Data::Bool(m.iter().map(|&b| b as u8).collect())).unwrap());
+                let m = g.mask(lv).unwrap().map(|m| NdArray::new(vec![h, w], Data::Bool(m.iter().map(|&b| b as u8).collect())).unwrap());
                 levels.push(json!({"shape": [h, w], "mask": m.as_ref().map(|_| masks.len())}));
                 masks.push(m);
             }

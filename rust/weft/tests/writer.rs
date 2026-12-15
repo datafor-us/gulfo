@@ -308,3 +308,30 @@ fn grids_are_resolved_once() {
     assert!(matches!(File::open(&other, &failing), Err(Error::External(e)) if e.to_string() == "offline"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn regular_mask_is_read_on_first_use() {
+    use weft::Grid;
+    use weft::container::{FileSource, Ref, read_manifest};
+
+    let dir = scratch("lazy-mask");
+    let p = dir.join("regular.weft");
+    std::fs::copy(repo().join("conformance/files/regular.weft"), &p).unwrap();
+    let (man, _) = read_manifest(&FileSource::open(&p).unwrap()).unwrap();
+    let r = Ref::from_json(&man["grid"]["mask"]).unwrap();
+    // corrupt the mask record: opening and reading values don't need it, the mask does
+    let mut b = std::fs::read(&p).unwrap();
+    b[(r.offset + r.length / 2) as usize] ^= 0xff;
+    std::fs::write(&p, b).unwrap();
+    let f = File::open(&p, &Grids::none()).unwrap();
+    for a in &f.arrays {
+        a.read(0).unwrap();
+    }
+    let Grid::Regular(g) = &*f.grid else { panic!("not a regular grid") };
+    assert!(g.mask(0).is_err());
+    assert!(File::open(repo().join("conformance/files/regular.weft"), &Grids::none()).is_ok_and(|f| match &*f.grid {
+        Grid::Regular(g) => g.mask(1).unwrap().is_some(),
+        _ => false,
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}

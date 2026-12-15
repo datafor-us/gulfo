@@ -1190,35 +1190,37 @@ impl Array {
 
     /// The grid's valid cells for a block of `shape` at `start` (spatial dims last), as a
     /// (rows × cols) mask; None when every cell is valid.
-    fn spatial_mask(&self, shape: &[usize], start: &[usize], level: usize) -> Option<Vec<bool>> {
-        let Grid::Regular(g) = &*self.grid else { return None };
-        let m = g.mask(level)?;
+    fn spatial_mask(&self, shape: &[usize], start: &[usize], level: usize) -> Result<Option<Vec<bool>>> {
+        let Grid::Regular(g) = &*self.grid else { return Ok(None) };
+        let Some(m) = g.mask(level)? else { return Ok(None) };
         let n = shape.len();
         let (r0, c0, h, w) = (start[n - 2], start[n - 1], shape[n - 2], shape[n - 1]);
         let (_, gw) = g.spatial_shape(level);
-        Some((0..h).flat_map(|r| (0..w).map(move |c| (r, c))).map(|(r, c)| m[(r0 + r) * gw + c0 + c]).collect())
+        Ok(Some((0..h).flat_map(|r| (0..w).map(move |c| (r, c))).map(|(r, c)| m[(r0 + r) * gw + c0 + c]).collect()))
     }
 
     /// Validity per value: not fill, not NaN, and on a valid cell.
-    fn valid_mask(&self, block: &NdArray, start: &[usize], level: usize) -> Vec<bool> {
+    fn valid_mask(&self, block: &NdArray, start: &[usize], level: usize) -> Result<Vec<bool>> {
         let mut v = block.data.valid(self.fill());
-        if let Some(m) = self.spatial_mask(&block.shape, start, level) {
+        if let Some(m) = self.spatial_mask(&block.shape, start, level)? {
             if !m.is_empty() {
                 for (i, x) in v.iter_mut().enumerate() {
                     *x &= m[i % m.len()];
                 }
             }
         }
-        v
+        Ok(v)
     }
 
-    fn apply_mask(&self, block: &mut NdArray, start: &[usize], level: usize) {
-        let (Some(fill), Some(m)) = (self.fill(), self.spatial_mask(&block.shape, start, level)) else { return };
+    fn apply_mask(&self, block: &mut NdArray, start: &[usize], level: usize) -> Result<()> {
+        let Some(fill) = self.fill() else { return Ok(()) };
+        let Some(m) = self.spatial_mask(&block.shape, start, level)? else { return Ok(()) };
         if m.iter().all(|&b| b) {
-            return;
+            return Ok(());
         }
         let keep: Vec<bool> = (0..block.len()).map(|i| m[i % m.len()]).collect();
         block.data.mask_with(&keep, fill);
+        Ok(())
     }
 
     pub(crate) fn is_all_fill(&self, block: &NdArray) -> bool {
@@ -1280,7 +1282,7 @@ impl Array {
         let Block { coords, start: box_start, data: mut block } = b;
         let bounds = self.chunk_bounds(&coords, level);
         let origin: Vec<usize> = bounds.iter().enumerate().map(|(i, (a, _))| a + box_start.as_ref().map_or(0, |s| s[i])).collect();
-        self.apply_mask(&mut block, &origin, level);
+        self.apply_mask(&mut block, &origin, level)?;
         let fill = self.is_all_fill(&block);
         let pipelines = self.pipelines.as_deref().ok_or_else(|| format_err("no pipelines chosen"))?;
         let enc = match &box_start {
@@ -1345,7 +1347,7 @@ impl Array {
     /// of the positions it wrote; a partial write can only add to it.
     fn update_coverage(&mut self, data: &NdArray, start: &[usize], a0: &[usize]) -> Result<bool> {
         let k = self.k();
-        let valid = self.valid_mask(data, start, 0);
+        let valid = self.valid_mask(data, start, 0)?;
         let inner: usize = data.shape[1 + k..].iter().product();
         let has: Vec<bool> = valid.chunks(inner.max(1)).map(|c| c.iter().any(|&b| b)).collect();
         let whole = start[1 + k..].iter().all(|&s| s == 0) && data.shape[1 + k..] == self.shape(0)[1 + k..];
@@ -1437,7 +1439,7 @@ impl Array {
                             Grid::Regular(_) => {
                                 let mut vs = starts.clone();
                                 vs.extend(origin.iter().map(|o| 2 * o));
-                                let valid = self.valid_mask(&prev, &vs, level - 1);
+                                let valid = self.valid_mask(&prev, &vs, level - 1)?;
                                 aggregate_regular(&prev, &valid, method, self.fill(), (size[0], size[1]), self.decimals())?
                             }
                             _ => {
