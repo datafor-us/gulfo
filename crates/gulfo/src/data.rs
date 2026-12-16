@@ -212,6 +212,7 @@ pub trait Element: Copy + Default + Send + Sync + 'static {
     fn from_scalar(s: Scalar) -> Self;
     /// The bits of the value, widened to 64 bits (exact comparison, NaN included).
     fn bits(self) -> u64;
+    fn to_f64(self) -> f64;
 }
 
 macro_rules! element {
@@ -239,6 +240,9 @@ macro_rules! element {
             }
             fn bits(self) -> u64 {
                 ($bits)(self)
+            }
+            fn to_f64(self) -> f64 {
+                self as f64
             }
         }
     };
@@ -308,6 +312,24 @@ impl Data {
         }
     }
 
+    /// `n` elements with all bits zero, allocated without writing them (the pages are mapped
+    /// on first use).
+    pub fn zeroed(dtype: DType, n: usize) -> Data {
+        match dtype {
+            DType::Bool => Data::Bool(vec![0; n]),
+            DType::Int8 => Data::Int8(vec![0; n]),
+            DType::Int16 => Data::Int16(vec![0; n]),
+            DType::Int32 => Data::Int32(vec![0; n]),
+            DType::Int64 => Data::Int64(vec![0; n]),
+            DType::UInt8 => Data::UInt8(vec![0; n]),
+            DType::UInt16 => Data::UInt16(vec![0; n]),
+            DType::UInt32 => Data::UInt32(vec![0; n]),
+            DType::UInt64 => Data::UInt64(vec![0; n]),
+            DType::Float32 => Data::Float32(vec![0.0; n]),
+            DType::Float64 => Data::Float64(vec![0.0; n]),
+        }
+    }
+
     /// Elements from little-endian bytes. Bool bytes other than 0 read as true.
     pub fn from_le_bytes(dtype: DType, b: &[u8]) -> Result<Data> {
         if !b.len().is_multiple_of(dtype.size()) {
@@ -328,6 +350,28 @@ impl Data {
         })
     }
 
+    /// The values as little-endian bytes: a view of the buffer on little-endian targets.
+    pub fn le_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: every variant holds plain numbers (bool as u8) with no padding, so
+            // their memory is a valid byte slice of the same total size.
+            with_data!(self, v => std::borrow::Cow::Borrowed(unsafe {
+                std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v.as_slice()))
+            }))
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            std::borrow::Cow::Owned(self.to_le_bytes())
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        self.le_bytes().into_owned()
+    }
+
+    #[cfg(not(target_endian = "little"))]
     pub fn to_le_bytes(&self) -> Vec<u8> {
         match self {
             Data::Bool(v) | Data::UInt8(v) => v.clone(),
@@ -383,6 +427,11 @@ impl NdArray {
         NdArray { shape: shape.to_vec(), data: Data::filled(dtype, shape.iter().product(), fill) }
     }
 
+    /// An array of zero bits (see `Data::zeroed`).
+    pub(crate) fn zeroed(dtype: DType, shape: &[usize]) -> NdArray {
+        NdArray { shape: shape.to_vec(), data: Data::zeroed(dtype, shape.iter().product()) }
+    }
+
     pub fn new(shape: Vec<usize>, data: Data) -> Result<NdArray> {
         let n: usize = shape.iter().product();
         if data.len() != n {
@@ -422,12 +471,37 @@ pub(crate) fn scatter<T: Copy>(
     dst_shape: &[usize],
     dpos: &[Vec<usize>],
 ) {
+    check_scatter(src.len(), src_shape, spos, dst.len(), dst_shape, dpos);
+    // SAFETY: every position is checked against its shape, and the shapes against the lengths
+    unsafe { scatter_raw(src, src_shape, spos, dst.as_mut_ptr(), dst_shape, dpos) }
+}
+
+/// Panic unless every position of a scatter is inside its array.
+fn check_scatter(src_len: usize, src_shape: &[usize], spos: &[Vec<usize>], dst_len: usize, dst_shape: &[usize], dpos: &[Vec<usize>]) {
+    let nd = src_shape.len();
+    assert!(spos.len() == nd && dpos.len() == nd && dst_shape.len() == nd, "scatter: dimensions differ");
+    assert!(
+        src_len == src_shape.iter().product::<usize>() && dst_len == dst_shape.iter().product::<usize>(),
+        "scatter: shape and length differ"
+    );
+    for a in 0..nd {
+        assert!(spos[a].len() == dpos[a].len(), "scatter: position counts differ");
+        assert!(spos[a].iter().all(|&p| p < src_shape[a]) && dpos[a].iter().all(|&p| p < dst_shape[a]), "scatter: position out of range");
+    }
+}
+
+/// `scatter` into memory that other threads may be writing elsewhere.
+///
+/// # Safety
+/// The positions must have passed `check_scatter`, with `dst` pointing at `dst_len` elements,
+/// and no other thread may access the elements written here at the same time.
+unsafe fn scatter_raw<T: Copy>(src: &[T], src_shape: &[usize], spos: &[Vec<usize>], dst: *mut T, dst_shape: &[usize], dpos: &[Vec<usize>]) {
     let nd = src_shape.len();
     if spos.iter().any(|p| p.is_empty()) {
         return;
     }
     if nd == 0 {
-        dst[0] = src[0];
+        unsafe { *dst = src[0] };
         return;
     }
     let ss = strides(src_shape);
@@ -445,10 +519,13 @@ pub(crate) fn scatter<T: Copy>(
             d_o += dpos[a][idx[a]] * ds[a];
         }
         match run {
-            Some((s, d, n)) => dst[d_o + d..d_o + d + n].copy_from_slice(&src[so + s..so + s + n]),
+            Some((s, d, n)) => {
+                let from = &src[so + s..so + s + n];
+                unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), dst.add(d_o + d), n) }
+            }
             None => {
                 for (s, d) in spos[last].iter().zip(dpos[last].iter()) {
-                    dst[d_o + d] = src[so + s];
+                    unsafe { *dst.add(d_o + d) = src[so + s] };
                 }
             }
         }
@@ -465,6 +542,41 @@ pub(crate) fn scatter<T: Copy>(
             }
             idx[a] = 0;
         }
+    }
+}
+
+/// An array that worker threads fill in parts: each part goes to positions no other part
+/// writes (see `Array::gather`).
+pub(crate) struct SharedOut<'a> {
+    ptr: *mut u8,
+    dtype: DType,
+    shape: Vec<usize>,
+    len: usize,
+    _out: std::marker::PhantomData<&'a mut NdArray>,
+}
+
+// SAFETY: threads write through the pointer only at disjoint positions (`scatter`'s contract)
+unsafe impl Send for SharedOut<'_> {}
+unsafe impl Sync for SharedOut<'_> {}
+
+impl<'a> SharedOut<'a> {
+    pub(crate) fn new(out: &'a mut NdArray) -> SharedOut<'a> {
+        let ptr = with_data!(&mut out.data, v => v.as_mut_ptr().cast::<u8>());
+        SharedOut { ptr, dtype: out.dtype(), shape: out.shape.clone(), len: out.len(), _out: std::marker::PhantomData }
+    }
+
+    /// Copy positions `spos` of `src` to positions `dpos` of the output.
+    ///
+    /// # Safety
+    /// No other thread may write any of the positions `dpos` while the output is shared.
+    pub(crate) unsafe fn scatter(&self, src: &NdArray, spos: &[Vec<usize>], dpos: &[Vec<usize>]) -> Result<()> {
+        if src.dtype() != self.dtype {
+            return Err(value_err("dtype mismatch"));
+        }
+        check_scatter(src.len(), &src.shape, spos, self.len, &self.shape, dpos);
+        // SAFETY: the dtypes match, so the pointer has the element type of `v`
+        with_data!(&src.data, v => unsafe { scatter_raw(v, &src.shape, spos, self.ptr.cast(), &self.shape, dpos) });
+        Ok(())
     }
 }
 

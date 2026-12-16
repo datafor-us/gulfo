@@ -2,7 +2,7 @@
 //! level below. The arithmetic follows the reference implementation exactly, so both write
 //! the same overview values.
 
-use crate::data::{DType, Data, NdArray, Scalar};
+use crate::data::{DType, Data, Element, NdArray, Scalar, with_data};
 use crate::error::{Result, value_err};
 
 /// An overview aggregation method.
@@ -148,10 +148,27 @@ pub fn aggregate_regular(
         return Err(value_err("values larger than twice the output"));
     }
     let lead: usize = values.shape[..nd - 2].iter().product();
-    let vf = values.data.to_f64();
     let n_out = lead * h2 * w2;
     let mut out = vec![0.0; n_out];
     let mut has = vec![false; n_out];
+    // read the typed values directly: no f64 copy of the input
+    with_data!(&values.data, v => reduce(v, valid, method, (lead, h, w), (h2, w2), &mut out, &mut has));
+    let mut shape = values.shape[..nd - 2].to_vec();
+    shape.extend([h2, w2]);
+    let decimals = if method.rounds() { decimals } else { None };
+    NdArray::new(shape, finish(out, &has, fill, values.dtype(), decimals))
+}
+
+/// The 2×2 reduction of `aggregate_regular` into `out` and `has`.
+fn reduce<T: Element>(
+    vf: &[T],
+    valid: &[bool],
+    method: Method,
+    (lead, h, w): (usize, usize, usize),
+    (h2, w2): (usize, usize),
+    out: &mut [f64],
+    has: &mut [bool],
+) {
     let mut kv = [0.0; 4];
     let mut ok = [false; 4];
     for l in 0..lead {
@@ -162,7 +179,7 @@ pub fn aggregate_regular(
                     let (rr, cc) = (2 * r + i, 2 * c + j);
                     if rr < h && cc < w {
                         let p = (l * h + rr) * w + cc;
-                        kv[k] = vf[p];
+                        kv[k] = vf[p].to_f64();
                         ok[k] = valid[p];
                     } else {
                         kv[k] = 0.0;
@@ -213,10 +230,6 @@ pub fn aggregate_regular(
             }
         }
     }
-    let mut shape = values.shape[..nd - 2].to_vec();
-    shape.extend([h2, w2]);
-    let decimals = if method.rounds() { decimals } else { None };
-    NdArray::new(shape, finish(out, &has, fill, values.dtype(), decimals))
 }
 
 /// Aggregate the last axis of `values` from child cells to `n_out` parent cells; `parent`

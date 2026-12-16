@@ -184,17 +184,17 @@ Remote files are read-only. Don't compact a file in place while it is being serv
 
 | Operation | Local: `gulfo` | Local: reference | HTTP: `gulfo` | HTTP: reference |
 |---|---|---|---|---|
-| raster: write, with overviews | 2.1 s | 1.9 s | | |
-| raster: write one year per session, then compact | 1.3 + 1.4 s | 1.4 + 1.3 s | | |
-| raster: read the whole array | 0.24 s | 0.17 s | 0.34 s | 0.26 s |
-| raster: read one year | 0.07 s | 0.06 s | 0.18 s | 0.16 s |
-| daily: build and write the grid | 5.4 s | 9.1 s | | |
-| daily: write, with overviews | 2.7 s | 4.6 s | | |
-| daily: one cell, all runs and days | <0.01 s | 0.01 s | 0.14 s | 0.18 s |
-| daily: one day, all cells and runs | 0.01 s | 0.05 s | 0.09 s | 0.20 s |
-| daily: overview level 2, all days | 0.01 s | 0.04 s | 0.08 s | 0.12 s |
+| raster: write, with overviews | 1.5 s | 2.1 s | | |
+| raster: write one year per session, then compact | 1.4 + 1.3 s | 1.5 + 1.4 s | | |
+| raster: read the whole array | 0.12 s | 0.42 s | 0.21 s | 0.53 s |
+| raster: read one year | 0.03 s | 0.06 s | 0.14 s | 0.16 s |
+| daily: build and write the grid | 5.4 s | 9.3 s | | |
+| daily: write, with overviews | 3.1 s | 5.0 s | | |
+| daily: one cell, all runs and days | <0.01 s | 0.02 s | 0.14 s | 0.18 s |
+| daily: one day, all cells and runs | 0.01 s | 0.05 s | 0.08 s | 0.20 s |
+| daily: overview level 2, all days | 0.01 s | 0.04 s | 0.07 s | 0.11 s |
 
-Most of the raster's time goes into the codecs, which are the same native libraries in both (pcodec, zstd), and there `gulfo` is still 0.7–1.1× the reference: reading the raster whole is the largest gap. The Python overhead of the reference shows on the irregular grid and on small reads of many chunks, where `gulfo` is 1.3–5.6× faster.
+Most of the raster's time goes into the codecs, which are the same native libraries in both (pcodec, zstd). There `gulfo` writes 1.0–1.4× faster and reads a year or the whole array 1.2–3.5× faster; the reference's whole read varies most between runs (0.17–0.42 s locally). Small raster reads (a window, a pixel, an overview level) take the same few milliseconds in both. The Python overhead of the reference shows on the irregular grid and on small reads of many chunks, where `gulfo` is 1.3–5.4× faster.
 
 ## Tests
 

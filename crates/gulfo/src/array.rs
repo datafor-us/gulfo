@@ -11,7 +11,7 @@ use crate::container::{
     Ref, Source, Writer, chunk_payload, parse_chunk_payload, parse_slice_payload, read_record, slice_payload, zstd_decompress,
 };
 use crate::coverage::{self, CovBox};
-use crate::data::{DType, Data, NdArray, Scalar, strides, vec_from_le, vec_to_le};
+use crate::data::{DType, Data, NdArray, Scalar, SharedOut, strides, vec_from_le, vec_to_le};
 use crate::error::{Result, bail, format_err, value_err};
 use crate::grid::Grid;
 use crate::overview::{Method, aggregate_irregular, aggregate_regular};
@@ -453,6 +453,18 @@ struct Block {
     /// Chunk-local start of the box, or None for the whole chunk.
     start: Option<Vec<usize>>,
     data: NdArray,
+}
+
+/// Where a chunk's block lies in a region: the region's part `src`..`src + len` goes to
+/// `dst` in the chunk; `full` when it covers the chunk, and `padded` the chunk's shape when
+/// it must be padded with fill to the whole chunk.
+struct Cut {
+    coords: Vec<usize>,
+    src: Vec<usize>,
+    len: Vec<usize>,
+    dst: Vec<usize>,
+    full: bool,
+    padded: Option<Vec<usize>>,
 }
 
 /// A block, masked and encoded: (pipeline, bytes), or None for a whole chunk of fill.
@@ -975,14 +987,23 @@ impl Array {
     /// Read the cross product of per-dimension positions.
     pub fn read_positions(&self, idx: &[Vec<usize>], level: usize) -> Result<NdArray> {
         let shape: Vec<usize> = idx.iter().map(Vec::len).collect();
-        let mut out = NdArray::full(self.dtype, &shape, self.fill_value);
-        self.gather(idx, level, &mut out, &vec![None; idx.len()])?;
+        // zero pages cost nothing until written, and the workers write them in parallel;
+        // fill goes only where no chunk has records, unless it is zero already
+        let zero_fill = Data::filled(self.dtype, 1, self.fill_value).to_le_bytes().iter().all(|&b| b == 0);
+        let mut out = NdArray::zeroed(self.dtype, &shape);
+        self.gather_into(idx, level, &mut out, &vec![None; idx.len()], zero_fill)?;
         Ok(out)
     }
 
     /// Copy the cross product of per-dimension positions `idx` into `out`, which holds fill.
-    /// `dest` maps each dimension's positions to positions in `out` (None: 0, 1, ...).
+    /// `dest` maps each dimension's positions to distinct positions in `out` (None: 0, 1, ...).
     pub fn gather(&self, idx: &[Vec<usize>], level: usize, out: &mut NdArray, dest: &[Option<Vec<usize>>]) -> Result<()> {
+        self.gather_into(idx, level, out, dest, true)
+    }
+
+    /// `gather`; when `out` does not hold fill (`prefilled` false), the parts of chunks without
+    /// records are filled too.
+    fn gather_into(&self, idx: &[Vec<usize>], level: usize, out: &mut NdArray, dest: &[Option<Vec<usize>>], prefilled: bool) -> Result<()> {
         if level > self.levels {
             return Err(value_err(format!("array {:?} has {} overview levels", self.name, self.levels)));
         }
@@ -1007,6 +1028,18 @@ impl Array {
                 e.0.push(to.as_ref().map_or(j, |t| t[j]));
                 e.1.push(p - c * self.chunks[ax]);
             }
+            if let Some(t) = to {
+                // chunks are written in parallel, so they must not share positions in `out`
+                let mut seen = vec![false; out.shape.get(ax).copied().unwrap_or(0)];
+                if t.len() != pos.len() {
+                    return Err(value_err(format!("{} destination positions for {} positions in dimension {ax}", t.len(), pos.len())));
+                }
+                for &d in t {
+                    if d >= seen.len() || std::mem::replace(&mut seen[d], true) {
+                        return Err(value_err(format!("destination positions for dimension {ax} repeat or are out of range")));
+                    }
+                }
+            }
             per_axis.push(
                 m.into_iter()
                     .map(|(c, (o, l))| {
@@ -1017,8 +1050,12 @@ impl Array {
             );
         }
         let nd = per_axis.len();
-        // the box around the positions asked for in each chunk is decoded on the workers and
-        // copied into `out` in order
+        if out.shape.len() != nd {
+            return Err(value_err(format!("output has {} dimensions, expected {nd}", out.shape.len())));
+        }
+        // the box around the positions asked for in each chunk is decoded and copied into `out`
+        // on the workers; chunks write disjoint positions, as positions in `out` are distinct
+        let shared = SharedOut::new(out);
         // records read ahead (remote sources): the chunk's, then its slices'
         type Item = (Vec<usize>, Option<Ref>, Vec<SliceRef>, Vec<usize>, Option<Vec<Vec<u8>>>);
         let decode = |(coords, base, slices, at, pre): Item| {
@@ -1030,12 +1067,10 @@ impl Array {
                 }
                 None => self.assemble_box(&*self.src, &coords, level, base, &slices, &region)?,
             };
-            Ok((part, at))
-        };
-        let place = |(part, at): (NdArray, Vec<usize>)| {
             let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].2.clone()).collect();
             let outpos: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].1.clone()).collect();
-            part.scatter_into(&local, out, &outpos)
+            // SAFETY: each chunk is one item, and chunks' positions in `out` are disjoint
+            unsafe { shared.scatter(&part, &local, &outpos) }
         };
         // a remote source reads the records of a batch of chunks in a few merged requests
         let remote = self.src.remote();
@@ -1048,38 +1083,44 @@ impl Array {
             }
             Ok(())
         };
-        crate::pool::ordered(self.workers, decode, place, |push| {
-            let mut odo = vec![0usize; nd];
-            let (mut batch, mut bytes) = (Vec::new(), 0u64);
-            loop {
-                let coords: Vec<usize> = (0..nd).map(|a| per_axis[a][odo[a]].0).collect();
-                let (base, slices) = self.chunk_records(&coords, level)?;
-                if base.is_some() || !slices.is_empty() {
-                    if remote {
+        // no more threads than chunks: starting them costs more than a small read
+        let chunks = per_axis.iter().map(Vec::len).fold(1usize, usize::saturating_mul);
+        crate::pool::ordered(
+            self.workers.min(chunks),
+            decode,
+            |()| Ok(()),
+            |push| {
+                let mut odo = vec![0usize; nd];
+                let (mut batch, mut bytes) = (Vec::new(), 0u64);
+                loop {
+                    let coords: Vec<usize> = (0..nd).map(|a| per_axis[a][odo[a]].0).collect();
+                    let (base, slices) = self.chunk_records(&coords, level)?;
+                    let empty = base.is_none() && slices.is_empty();
+                    if remote && !empty {
                         bytes += item_refs(base, &slices).map(|r| r.length).sum::<u64>();
                         batch.push((coords, base, slices, odo.clone(), None));
                         if bytes >= READ_BATCH {
                             flush(&mut batch, push)?;
                             bytes = 0;
                         }
-                    } else {
+                    } else if !empty || !prefilled {
                         push((coords, base, slices, odo.clone(), None))?;
                     }
-                }
-                let mut a = nd;
-                loop {
-                    if a == 0 {
-                        return flush(&mut batch, push);
+                    let mut a = nd;
+                    loop {
+                        if a == 0 {
+                            return flush(&mut batch, push);
+                        }
+                        a -= 1;
+                        odo[a] += 1;
+                        if odo[a] < per_axis[a].len() {
+                            break;
+                        }
+                        odo[a] = 0;
                     }
-                    a -= 1;
-                    odo[a] += 1;
-                    if odo[a] < per_axis[a].len() {
-                        break;
-                    }
-                    odo[a] = 0;
                 }
-            }
-        })
+            },
+        )
     }
 
     // --- writing ----------------------------------------------------------------------
@@ -1290,12 +1331,11 @@ impl Array {
     /// the entry axis or a named axis covers the chunk there: positions past the end can
     /// only read as fill, so the block is padded with fill to the full chunk and written
     /// whole, as compaction would merge it.
-    fn blocks(&self, data: &NdArray, start: &[usize], level: usize, mut each: impl FnMut(&Self, Block) -> Result<()>) -> Result<()> {
+    fn blocks(&self, data: &NdArray, start: &[usize], level: usize, mut each: impl FnMut(&Self, Cut) -> Result<()>) -> Result<()> {
         let nd = start.len();
         let ranges: Vec<(usize, usize)> =
             (0..nd).map(|i| (start[i] / self.chunks[i], (start[i] + data.shape[i] - 1) / self.chunks[i] + 1)).collect();
         let ends = self.shape(level);
-        let fill = self.fill().unwrap_or(Scalar::Int(0));
         let k = self.k();
         let mut coords: Vec<usize> = ranges.iter().map(|r| r.0).collect();
         loop {
@@ -1312,14 +1352,8 @@ impl Array {
                 full &= lo == a && hi == end;
                 padded |= end < b;
             }
-            let mut block = data.extract(&src, &len)?;
-            if full && padded {
-                let shape: Vec<usize> = bounds.iter().map(|(a, b)| b - a).collect();
-                let mut whole = NdArray::full(self.dtype, &shape, fill);
-                whole.paste(&block, &dst)?;
-                block = whole;
-            }
-            each(self, Block { coords: coords.clone(), start: (!full).then_some(dst), data: block })?;
+            let shape = (full && padded).then(|| bounds.iter().map(|(a, b)| b - a).collect());
+            each(self, Cut { coords: coords.clone(), src, len, dst, full, padded: shape })?;
             let mut i = nd;
             loop {
                 if i == 0 {
@@ -1333,6 +1367,17 @@ impl Array {
                 coords[i] = ranges[i].0;
             }
         }
+    }
+
+    /// The block of `data` that `c` describes.
+    fn cut(&self, data: &NdArray, c: Cut) -> Result<Block> {
+        let mut block = data.extract(&c.src, &c.len)?;
+        if let Some(shape) = c.padded {
+            let mut whole = NdArray::full(self.dtype, &shape, self.fill().unwrap_or(Scalar::Int(0)));
+            whole.paste(&block, &c.dst)?;
+            block = whole;
+        }
+        Ok(Block { coords: c.coords, start: (!c.full).then_some(c.dst), data: block })
     }
 
     /// Mask and encode one block: a whole chunk with every pipeline (nothing if it is all
@@ -1382,7 +1427,7 @@ impl Array {
         let mut sliced = Vec::new();
         crate::pool::ordered(
             self.workers,
-            |b| self.encode_block(level, b),
+            |c| self.encode_block(level, self.cut(data, c)?),
             |e: Encoded| {
                 let coords = e.coords.clone();
                 if self.store_encoded(level, e)? {
@@ -1512,8 +1557,8 @@ impl Array {
                         }
                     };
                     let mut out = Vec::new();
-                    self.blocks(&agg, &tstart, level, |a, b| {
-                        out.push(a.encode_block(level, b)?);
+                    self.blocks(&agg, &tstart, level, |a, c| {
+                        out.push(a.encode_block(level, a.cut(&agg, c)?)?);
                         Ok(())
                     })?;
                     Ok(out)

@@ -14,6 +14,11 @@
 //! - Definitions that are JSON in the file (attributes, array metadata, grid information)
 //!   cross as JSON text.
 
+// glibc returns freed chunk-sized buffers to the OS, so every write and read faulted them
+// back in; mimalloc keeps them for reuse.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
