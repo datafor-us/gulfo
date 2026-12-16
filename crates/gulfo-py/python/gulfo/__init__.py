@@ -17,6 +17,7 @@ geometries and crosswalk writing need shapely (the ``geo`` extra, which also bri
 
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
@@ -31,7 +32,7 @@ from ._gulfo import CollectionError, FormatError, GridNotFound, __version__
 __all__ = ["Array", "Axis", "Collection", "CollectionError", "Crosswalk", "File", "FormatError", "Grid", "GridNotFound", "Grids",
            "IrregularGrid", "Library", "RegularGrid", "Selection", "__version__", "build_library", "clean_coverage", "compact",
            "create", "detect_quantum", "open", "open_collection", "open_crosswalk", "open_file", "open_library", "snap",
-           "write_crosswalk", "write_grid", "write_library"]
+           "write_collection_index", "write_crosswalk", "write_grid", "write_library"]
 
 _GEO = ("IrregularGrid", "clean_coverage", "detect_quantum", "snap")
 
@@ -203,6 +204,23 @@ class Grid:
         Needs shapely."""
         import shapely
         return shapely.from_wkb(np.array(self._native.grid_geometries(level), dtype=object))
+
+    def parent(self, level) -> np.ndarray:
+        """For each cell of level ``level - 1``, the index of the level-``level`` cell it
+        belongs to (irregular grids, ``level >= 1``)."""
+        if level < 1:
+            raise ValueError("level 0 has no parent")
+        return self._native.grid_parent(level)
+
+    def cell_at(self, x, y, level=0) -> int | None:
+        """Storage index of the cell containing the point (x, y), or None. Needs shapely."""
+        import shapely
+        cand = self.cells_in_bbox((x, y, x, y), level)
+        if len(cand) == 0:
+            return None
+        wkb = self._native.grid_geometries(level)
+        hit = shapely.contains_xy(shapely.from_wkb(np.array([wkb[i] for i in cand], dtype=object)), x, y)
+        return int(cand[np.argmax(hit)]) if hit.any() else None
 
 
 class Grids:
@@ -465,12 +483,17 @@ class _Reads:
         a_idx = [a.positions(sel.get(a.name)) for a in axes]
         s_idx, win, cell_ids = _spatial_selection(self.grid, level, cells, bbox, window)
         idx = [np.ascontiguousarray(i, np.int64) for i in (e_idx, *a_idx, *s_idx)]
-        data = self._native.read(self.name, idx, level)
         if out is not None:
-            if out.shape != data.shape or out.dtype != data.dtype:
-                raise ValueError(f"out must have shape {data.shape} and dtype {data.dtype}, not {out.shape} {out.dtype}")
-            out[...] = data
+            shape = tuple(len(i) for i in idx)
+            if out.shape != shape or out.dtype != self.dtype:
+                raise ValueError(f"out must have shape {shape} and dtype {self.dtype}, not {out.shape} {out.dtype}")
+            # into out's own memory when it is a C-contiguous array (no copy of the result)
+            if not (isinstance(out, np.ndarray) and hasattr(self._native, "read_into")
+                    and self._native.read_into(self.name, idx, level, out)):
+                out[...] = self._native.read(self.name, idx, level)
             data = out
+        else:
+            data = self._native.read(self.name, idx, level)
         cat = self.catalog
         return Selection(data, cat[e_idx] if len(cat) else cat, {a.name: a.values[i] for a, i in zip(axes, a_idx)}, level,
                          cells=cell_ids, window=win, fill_value=self.fill_value, entries=e_idx)
@@ -650,6 +673,24 @@ class File:
         return os.fspath(self._native.path)
 
     @property
+    def workers(self) -> int:
+        """Threads that decode and encode chunks (see ``open``)."""
+        return self._native.workers
+
+    @workers.setter
+    def workers(self, n):
+        self._native.workers = int(n)
+
+    @property
+    def max_memory(self) -> int | None:
+        """Bytes of working memory for chunk work to aim for (None: no limit; see ``open``)."""
+        return self._native.max_memory
+
+    @max_memory.setter
+    def max_memory(self, n):
+        self._native.max_memory = None if n is None else int(n)
+
+    @property
     def arrays(self) -> dict[str, Array]:
         for n in self._native.array_names():
             if n not in self._arrays:
@@ -721,14 +762,25 @@ class File:
         self._native.close()
 
 
-def _workers(f: File, workers) -> File:
+def _workers(f: File, workers, max_memory=None) -> File:
     if workers is not None:
         f._native.workers = int(workers)
+    if max_memory is not None:
+        f._native.max_memory = int(max_memory)
     return f
 
 
+def _remote_options(path, max_memory, reader_options):
+    """``reader_options`` for ``path``: for a URL with ``max_memory``, a smaller cache and
+    requests unless given (leaving half of the budget for chunk work)."""
+    if max_memory and isinstance(path, str) and path.startswith(("http://", "https://")):
+        m = int(max_memory)
+        return {"cache": min(128 << 20, m // 4), "max_request": min(8 << 20, max(1 << 20, m // 16)), **(reader_options or {})}
+    return reader_options
+
+
 def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False, workers=None,
-         reader_options=None) -> File:
+         max_memory=None, reader_options=None) -> File:
     """Open a file for reading ("r") or appending ("a"). A file that references its grid by
     fingerprint needs ``grids``: a ``Grids``, or what its constructor takes (a grid file, a
     directory of them, a library ``.json``, a mapping, a callable, or a list of those). An append session compacts in
@@ -737,13 +789,21 @@ def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False
     into is now full). ``workers`` is the number of threads that decode and encode chunks
     (default: the number of cores, at most 8); files are the same whatever the number.
 
+    ``max_memory`` (bytes) trades speed for a lower peak: fewer threads and items in flight,
+    smaller read batches and, for URLs, a smaller cache and requests (unless set in
+    ``reader_options``). It covers the work on chunks, estimated from the chunk size; the
+    arrays passed to ``write`` and returned by ``read`` come on top (write in windows, read
+    into ``out=``), as do the catalog and index pages. One chunk's work is the floor.
+
     ``path`` may be an http(s) URL, read with range requests (read-only). ``reader_options``
     tunes that reader: ``tail`` (bytes read from the end on open, default 1 MiB), ``gap``
     (ranges closer than this are merged, 64 KiB), ``max_request`` (8 MiB), ``workers``
     (parallel requests, 8), ``cache`` (bytes of ranges kept, 128 MiB) and ``timeout``
     (seconds, 30). Grid sources, collection indexes and libraries may be URLs too."""
-    native = _gulfo.open(os.fspath(path), mode, _resolver(grids), compact_threshold, merge_full, reader_options)
-    return _workers(File(native), workers)
+    path = os.fspath(path)
+    native = _gulfo.open(path, mode, _resolver(grids), compact_threshold, merge_full,
+                         _remote_options(path, max_memory, reader_options))
+    return _workers(File(native), workers, max_memory)
 
 
 open_file = open
@@ -755,14 +815,15 @@ def _grid_source(g):
     return _native_target(g) if isinstance(g, (File, Collection, Grid, str, os.PathLike)) else None
 
 
-def create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False, workers=None) -> File:
+def create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False, workers=None,
+           max_memory=None) -> File:
     """Create a file. ``grid`` is embedded: a ``RegularGrid`` (or any object with ``crs``,
     ``transform``, ``shape``, ``levels`` and ``mask(0)``), an ``IrregularGrid``, or the grid
     of an existing file (a path, ``File`` or ``Grid``). ``grid_file`` instead references the grid of an existing
     file by fingerprint; with ``cells`` (level-0 cell ids of an irregular grid, in storage
     order) the file covers only those cells and has no overview levels. With ``stream``, the
-    file is written as a stream (SPEC §7). ``workers`` as in ``open``."""
-    return _workers(_create(path, grid, grid_file=grid_file, cells=cells, attrs=attrs, stream=stream), workers)
+    file is written as a stream (SPEC §7). ``workers`` and ``max_memory`` as in ``open``."""
+    return _workers(_create(path, grid, grid_file=grid_file, cells=cells, attrs=attrs, stream=stream), workers, max_memory)
 
 
 def _create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False) -> File:
@@ -797,15 +858,17 @@ def write_grid(path, grid) -> File:
     return open(path)
 
 
-def compact(src, dst=None, *, slack=0.01, merge=True, grids=None, workers=None) -> dict:
+def compact(src, dst=None, *, slack=0.01, merge=True, grids=None, workers=None, max_memory=None) -> dict:
     """Reclaim dead space and merge pending slices: ``merge=True`` merges every chunk with
     slices, ``merge="full"`` only full ones, ``merge=False`` none. In place, or into ``dst``.
-    Merged chunks are rebuilt on ``workers`` threads (as in ``open``)."""
+    Merged chunks are rebuilt on ``workers`` threads, fewer at a time if needed to stay
+    within ``max_memory`` (as in ``open``)."""
     m = {True: "all", False: "none", "full": "full"}.get(merge)
     if m is None:
         raise ValueError(f"merge must be True, False or 'full', not {merge!r}")
     before, after, rewritten = _gulfo.compact(os.fspath(src), None if dst is None else os.fspath(dst), float(slack), m,
-                                             _resolver(grids), None if workers is None else int(workers))
+                                             _resolver(grids), None if workers is None else int(workers),
+                                             None if max_memory is None else int(max_memory))
     return {"size_before": before, "size_after": after, "rewritten": rewritten}
 
 
@@ -823,7 +886,8 @@ class _CollectionArray(_Reads):
         self.fill_value = _fill(self.meta["fill_value"])
         self.levels = self.meta["levels"]
         self.n_entries = self.meta["n_entries"]
-        self.member = np.asarray(self.meta["member"], np.int64)
+        self.member = np.asarray(self.meta["member"], np.int64)  # member index of each entry
+        self.local = np.asarray(self.meta["local"], np.int64)  # entry index within that member
         self.catalog = _table.to_polars(coll._native.catalog(name))
         self._ax = [_AxisView(a["name"], _table.values_from_native(coll._native.axis(name, a["name"])), a["sorted"])
                     for a in self.meta["axes"]]
@@ -841,6 +905,13 @@ class _CollectionArray(_Reads):
 
     def __repr__(self):
         return f"CollectionArray({self.name!r}, {self.dtype}, shape={self.shape()}, dims={self.dims})"
+
+    def members(self, entries=None, **filters) -> pl.DataFrame:
+        """Which member file holds each selected entry: columns ``entry``, ``path`` and
+        ``member_entry`` (the entry within that member)."""
+        e = self.select(entries, **filters)
+        paths = self.collection.members
+        return pl.DataFrame({"entry": e, "path": [paths[i] for i in self.member[e]], "member_entry": self.local[e]})
 
 
 class Collection:
@@ -878,15 +949,36 @@ class Collection:
         return dict(zip(("files_open", "reads", "requests", "bytes"), self._native.io_stats(), strict=True))
 
 
-def open_collection(path_or_members, *, grids=None, reader_options=None) -> Collection:
-    """A collection from its index (a ``.gulfoc`` path) or from a list of member files. Its
-    grid, and the grids its members reference, are resolved through ``grids`` (as in ``open``);
-    a ``Grids`` given here keeps the collection's grid. ``reader_options`` apply to the index
-    and members that are URLs, as in ``open``."""
-    if isinstance(path_or_members, (str, os.PathLike)):
-        native = _gulfo.open_collection(os.fspath(path_or_members), _resolver(grids), reader_options)
-        return Collection(native, os.fspath(path_or_members))
-    return Collection(_gulfo.collection_of([os.fspath(p) for p in path_or_members], _resolver(grids), reader_options))
+def open_collection(source, *, grids=None, workers=None, max_memory=None, reader_options=None) -> Collection:
+    """A collection from its index (written by ``write_collection_index``; a path or URL
+    without glob characters), a glob pattern of member files, or a list of member paths or
+    URLs. Its grid, and the grids its members reference, are resolved through ``grids`` (as in
+    ``open``); a ``Grids`` given here keeps the collection's grid. ``workers``, ``max_memory``
+    and ``reader_options`` apply to each member as in ``open`` (``reader_options`` to the
+    index too)."""
+    if isinstance(source, (str, os.PathLike)):
+        s = os.fspath(source)
+        if s.startswith(("http://", "https://")) or not glob.has_magic(s):
+            opts = _remote_options(s, max_memory, reader_options)
+            return Collection(_gulfo.open_collection(s, _resolver(grids), opts, workers, max_memory), s)
+        paths = sorted(glob.glob(s))
+    else:
+        paths = [os.fspath(p) for p in source]
+    if not paths:
+        raise FileNotFoundError(f"no member files for {source!r}")
+    url = next((p for p in paths if p.startswith(("http://", "https://"))), None)
+    opts = _remote_options(url, max_memory, reader_options)
+    return Collection(_gulfo.collection_of(paths, _resolver(grids), opts, workers, max_memory))
+
+
+def write_collection_index(path, members, *, grids=None) -> dict:
+    """Write a collection index: a small Gulfo file without arrays of its own. Its manifest
+    lists the members (paths relative to the index, footer pointers, entry counts) and, per
+    array, the signature, axes and overview levels; BLOBs hold the axis values and the union
+    catalog (with ``__member`` and ``__entry`` columns). The grid is referenced by
+    fingerprint; ``grids`` is needed if the members reference it too. Returns the manifest."""
+    paths = [os.fspath(p) for p in members]
+    return json.loads(_gulfo.write_collection_index(os.fspath(path), paths, _resolver(grids)))
 
 
 # --------------------------------------------------------------------------------------

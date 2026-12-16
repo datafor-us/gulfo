@@ -11,7 +11,7 @@ use crate::container::{
     Ref, Source, Writer, chunk_payload, parse_chunk_payload, parse_slice_payload, read_record, slice_payload, zstd_decompress,
 };
 use crate::coverage::{self, CovBox};
-use crate::data::{DType, Data, NdArray, Scalar, SharedOut, strides, vec_from_le, vec_to_le};
+use crate::data::{DType, Data, DataMut, NdArray, NdRef, Scalar, SharedOut, strides, vec_from_le, vec_to_le};
 use crate::error::{Result, bail, format_err, value_err};
 use crate::grid::Grid;
 use crate::overview::{Method, aggregate_irregular, aggregate_regular};
@@ -89,7 +89,7 @@ impl Axis {
     }
 
     /// The axis values as a table BLOB payload.
-    fn bytes(&self) -> Result<Vec<u8>> {
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
         table::encode(&Table { rows: self.len(), columns: vec![self.values.clone()] }, None)
     }
 }
@@ -168,6 +168,13 @@ pub(crate) struct Page {
 /// Bytes of chunk records a remote read asks for at once (SPEC §6.1: merged and issued in
 /// parallel by the source).
 const READ_BATCH: u64 = 64 << 20;
+
+/// Working memory per item, in chunk sizes, as in the reference implementation (measured with
+/// 15 MB chunks): decoding a chunk and copying out the part asked for; encoding a block with
+/// every candidate pipeline; aggregating and encoding an overview tile.
+const MEM_DECODE: u64 = 3;
+const MEM_ENCODE: u64 = 8;
+const MEM_TILE: u64 = 8;
 
 /// The records of a chunk: its CHNK record, then its SLCE records.
 fn item_refs(base: Option<Ref>, slices: &[SliceRef]) -> impl Iterator<Item = Ref> + '_ {
@@ -504,6 +511,9 @@ pub struct Array {
     /// Threads that decode and encode this array's chunks (1: none); `File::set_workers`
     /// sets it for every array of a file.
     pub workers: usize,
+    /// Bytes of working memory for chunk work to aim for (None: no limit); `File::set_max_memory`
+    /// sets it for every array of a file.
+    pub max_memory: Option<u64>,
     src: Arc<dyn Source>,
     writer: Option<Arc<Writer>>,
     catalog_ref: Option<Ref>,
@@ -590,6 +600,7 @@ impl Array {
             writer: None,
             lv: Mutex::new(lv),
             workers: crate::pool::default_workers(),
+            max_memory: None,
             catalog: None,
             cov: None,
             schema_written: true,
@@ -670,6 +681,7 @@ impl Array {
             coverage_ref: None,
             lv: Mutex::new((0..=levels).map(|_| Level::default()).collect()),
             workers: crate::pool::default_workers(),
+            max_memory: None,
             catalog: Some(Table::default()),
             cov: Some(Vec::new()),
             schema_written: false,
@@ -716,6 +728,11 @@ impl Array {
         d.extend(self.axes.iter().map(|a| a.name.clone()));
         d.extend(self.grid.spatial_dims().iter().map(|s| s.to_string()));
         d
+    }
+
+    /// Bytes of one decoded chunk.
+    pub(crate) fn chunk_bytes(&self) -> u64 {
+        self.chunks.iter().product::<usize>() as u64 * self.dtype.size() as u64
     }
 
     pub fn shape(&self, level: usize) -> Vec<usize> {
@@ -994,8 +1011,21 @@ impl Array {
         // fill goes only where no chunk has records, unless it is zero already
         let zero_fill = Data::filled(self.dtype, 1, self.fill_value).to_le_bytes().iter().all(|&b| b == 0);
         let mut out = NdArray::zeroed(self.dtype, &shape);
-        self.gather_into(idx, level, &mut out, &vec![None; idx.len()], zero_fill)?;
+        self.gather_into(idx, level, &shape, out.data.as_mut(), &vec![None; idx.len()], zero_fill)?;
         Ok(out)
+    }
+
+    /// `read_positions` into `out` (C order, the selection's shape), which the read
+    /// overwrites, so the result is never held twice.
+    pub fn read_positions_into(&self, idx: &[Vec<usize>], level: usize, mut out: DataMut<'_>) -> Result<()> {
+        let shape: Vec<usize> = idx.iter().map(Vec::len).collect();
+        if out.dtype() != self.dtype || out.len() != shape.iter().product::<usize>() {
+            return Err(value_err(format!("output must be {} with shape {shape:?}", self.dtype.name())));
+        }
+        if let Some(b) = self.read_box(idx, level)? {
+            return out.copy_from(&b.data);
+        }
+        self.gather_into(idx, level, &shape, out, &vec![None; idx.len()], false)
     }
 
     /// `read_positions` when the positions are a box inside one chunk (a pixel, a small
@@ -1032,12 +1062,20 @@ impl Array {
     /// Copy the cross product of per-dimension positions `idx` into `out`, which holds fill.
     /// `dest` maps each dimension's positions to distinct positions in `out` (None: 0, 1, ...).
     pub fn gather(&self, idx: &[Vec<usize>], level: usize, out: &mut NdArray, dest: &[Option<Vec<usize>>]) -> Result<()> {
-        self.gather_into(idx, level, out, dest, true)
+        self.gather_into(idx, level, &out.shape.clone(), out.data.as_mut(), dest, true)
     }
 
     /// `gather`; when `out` does not hold fill (`prefilled` false), the parts of chunks without
     /// records are filled too.
-    fn gather_into(&self, idx: &[Vec<usize>], level: usize, out: &mut NdArray, dest: &[Option<Vec<usize>>], prefilled: bool) -> Result<()> {
+    fn gather_into(
+        &self,
+        idx: &[Vec<usize>],
+        level: usize,
+        out_shape: &[usize],
+        out: DataMut<'_>,
+        dest: &[Option<Vec<usize>>],
+        prefilled: bool,
+    ) -> Result<()> {
         if level > self.levels {
             return Err(value_err(format!("array {:?} has {} overview levels", self.name, self.levels)));
         }
@@ -1064,7 +1102,7 @@ impl Array {
             }
             if let Some(t) = to {
                 // chunks are written in parallel, so they must not share positions in `out`
-                let mut seen = vec![false; out.shape.get(ax).copied().unwrap_or(0)];
+                let mut seen = vec![false; out_shape.get(ax).copied().unwrap_or(0)];
                 if t.len() != pos.len() {
                     return Err(value_err(format!("{} destination positions for {} positions in dimension {ax}", t.len(), pos.len())));
                 }
@@ -1084,12 +1122,12 @@ impl Array {
             );
         }
         let nd = per_axis.len();
-        if out.shape.len() != nd {
-            return Err(value_err(format!("output has {} dimensions, expected {nd}", out.shape.len())));
+        if out_shape.len() != nd || out.len() != out_shape.iter().product::<usize>() {
+            return Err(value_err(format!("output has {} dimensions, expected {nd}", out_shape.len())));
         }
         // the box around the positions asked for in each chunk is decoded and copied into `out`
         // on the workers; chunks write disjoint positions, as positions in `out` are distinct
-        let shared = SharedOut::new(out);
+        let shared = SharedOut::new(out_shape, out);
         // records read ahead (remote sources): the chunk's, then its slices'
         type Item = (Vec<usize>, Option<Ref>, Vec<SliceRef>, Vec<usize>, Option<Vec<Vec<u8>>>);
         let decode = |(coords, base, slices, at, pre): Item| {
@@ -1119,8 +1157,11 @@ impl Array {
         };
         // no more threads than chunks: starting them costs more than a small read
         let chunks = per_axis.iter().map(Vec::len).fold(1usize, usize::saturating_mul);
+        // with a memory budget: half of it for chunk work, an eighth for fetched records
+        let (threads, ahead) = crate::pool::lanes(self.workers, self.max_memory.map(|m| m / 2), MEM_DECODE * self.chunk_bytes());
+        let cap = self.max_memory.map_or(READ_BATCH, |m| (m / 8).min(READ_BATCH));
         crate::pool::ordered(
-            self.workers.min(chunks),
+            (threads.min(chunks), ahead),
             decode,
             |()| Ok(()),
             |push| {
@@ -1133,7 +1174,7 @@ impl Array {
                     if remote && !empty {
                         bytes += item_refs(base, &slices).map(|r| r.length).sum::<u64>();
                         batch.push((coords, base, slices, odo.clone(), None));
-                        if bytes >= READ_BATCH {
+                        if bytes >= cap {
                             flush(&mut batch, push)?;
                             bytes = 0;
                         }
@@ -1168,6 +1209,11 @@ impl Array {
     /// Append entries: `catalog` rows and optionally their data, of shape (n, *axes,
     /// *spatial). Without data, write regions later with `write`. Returns the first new entry.
     pub fn append(&mut self, catalog: &Table, data: Option<&NdArray>) -> Result<usize> {
+        self.append_view(catalog, data.map(NdArray::view))
+    }
+
+    /// `append` from borrowed data.
+    pub fn append_view(&mut self, catalog: &Table, data: Option<NdRef<'_>>) -> Result<usize> {
         self.writer()?;
         let n = catalog.rows;
         let cur = self.catalog()?;
@@ -1197,7 +1243,7 @@ impl Array {
         self.n_entries += n;
         self.cov.as_mut().unwrap().extend((0..n).map(|_| Vec::new()));
         if let Some(d) = data {
-            self.write(d, start, &[], (0, 0))?;
+            self.write_view(d, start, &[], (0, 0))?;
         }
         Ok(start)
     }
@@ -1206,6 +1252,17 @@ impl Array {
     /// (default 0); `window_origin` the first (row, col) of a regular grid (irregular grids
     /// are written whole).
     pub fn write(&mut self, data: &NdArray, entry: usize, axis_starts: &[(&str, usize)], window_origin: (usize, usize)) -> Result<()> {
+        self.write_view(data.view(), entry, axis_starts, window_origin)
+    }
+
+    /// `write` from borrowed data.
+    pub fn write_view(
+        &mut self,
+        data: NdRef<'_>,
+        entry: usize,
+        axis_starts: &[(&str, usize)],
+        window_origin: (usize, usize),
+    ) -> Result<()> {
         self.writer()?;
         let dims = self.dims();
         if data.shape.len() != dims.len() {
@@ -1228,7 +1285,7 @@ impl Array {
             _ => start.push(0),
         }
         let shape = self.shape(0);
-        if start.iter().zip(&data.shape).zip(&shape).any(|((s, n), m)| s + n > *m) {
+        if start.iter().zip(data.shape).zip(&shape).any(|((s, n), m)| s + n > *m) {
             return Err(value_err("region exceeds array bounds (append catalog rows or extend the axis first)"));
         }
         if data.is_empty() {
@@ -1279,7 +1336,7 @@ impl Array {
     /// Choose the pipelines (and overview decimals) from the first data, and write a SCHM
     /// record when the schema changes. Defaults chosen without a sample are re-chosen from
     /// the first data, which SPEC §7 allows until the array has chunks.
-    fn ensure_schema(&mut self, sample: Option<&NdArray>) -> Result<()> {
+    fn ensure_schema(&mut self, sample: Option<NdRef<'_>>) -> Result<()> {
         let fresh = sample.is_some_and(|s| !s.is_empty()) && !self.has_data()?;
         let repick = self.provisional && fresh;
         let redecimals = self.auto_decimals && fresh;
@@ -1365,10 +1422,10 @@ impl Array {
     /// the entry axis or a named axis covers the chunk there: positions past the end can
     /// only read as fill, so the block is padded with fill to the full chunk and written
     /// whole, as compaction would merge it.
-    fn blocks(&self, data: &NdArray, start: &[usize], level: usize, mut each: impl FnMut(&Self, Cut) -> Result<()>) -> Result<()> {
+    fn blocks(&self, data_shape: &[usize], start: &[usize], level: usize, mut each: impl FnMut(&Self, Cut) -> Result<()>) -> Result<()> {
         let nd = start.len();
         let ranges: Vec<(usize, usize)> =
-            (0..nd).map(|i| (start[i] / self.chunks[i], (start[i] + data.shape[i] - 1) / self.chunks[i] + 1)).collect();
+            (0..nd).map(|i| (start[i] / self.chunks[i], (start[i] + data_shape[i] - 1) / self.chunks[i] + 1)).collect();
         let ends = self.shape(level);
         let k = self.k();
         let mut coords: Vec<usize> = ranges.iter().map(|r| r.0).collect();
@@ -1377,7 +1434,7 @@ impl Array {
             let (mut src, mut len, mut dst) = (Vec::new(), Vec::new(), Vec::new());
             let (mut full, mut padded) = (true, false);
             for (i, &(a, b)) in bounds.iter().enumerate() {
-                let (s, n) = (start[i], data.shape[i]);
+                let (s, n) = (start[i], data_shape[i]);
                 let (lo, hi) = (a.max(s), b.min(s + n));
                 src.push(lo - s);
                 len.push(hi - lo);
@@ -1404,7 +1461,7 @@ impl Array {
     }
 
     /// The block of `data` that `c` describes.
-    fn cut(&self, data: &NdArray, c: Cut) -> Result<Block> {
+    fn cut(&self, data: NdRef<'_>, c: Cut) -> Result<Block> {
         let mut block = data.extract(&c.src, &c.len)?;
         if let Some(shape) = c.padded {
             let mut whole = NdArray::full(self.dtype, &shape, self.fill().unwrap_or(Scalar::Int(0)));
@@ -1457,10 +1514,10 @@ impl Array {
 
     /// Encode the blocks of a region on the workers and store them in chunk order; returns
     /// the chunks given slices.
-    fn store_region(&self, data: &NdArray, start: &[usize], level: usize) -> Result<Vec<Vec<usize>>> {
+    fn store_region(&self, data: NdRef<'_>, start: &[usize], level: usize) -> Result<Vec<Vec<usize>>> {
         let mut sliced = Vec::new();
         crate::pool::ordered(
-            self.workers,
+            crate::pool::lanes(self.workers, self.max_memory, MEM_ENCODE * self.chunk_bytes()),
             |c| self.encode_block(level, self.cut(data, c)?),
             |e: Encoded| {
                 let coords = e.coords.clone();
@@ -1469,12 +1526,12 @@ impl Array {
                 }
                 Ok(())
             },
-            |push| self.blocks(data, start, level, |_, b| push(b)),
+            |push| self.blocks(data.shape, start, level, |_, b| push(b)),
         )?;
         Ok(sliced)
     }
 
-    fn write_region(&mut self, data: &NdArray, start: &[usize], level: usize) -> Result<()> {
+    fn write_region(&mut self, data: NdRef<'_>, start: &[usize], level: usize) -> Result<()> {
         let sliced = self.store_region(data, start, level)?;
         self.sliced.extend(sliced.into_iter().map(|c| (level, c)));
         Ok(())
@@ -1483,11 +1540,11 @@ impl Array {
     /// A position (entry and axis positions) holds data if any of its cells has a value
     /// other than fill or NaN on a valid cell. A write of every cell replaces the coverage
     /// of the positions it wrote; a partial write can only add to it.
-    fn update_coverage(&mut self, data: &NdArray, start: &[usize], a0: &[usize]) -> Result<bool> {
+    fn update_coverage(&mut self, data: NdRef<'_>, start: &[usize], a0: &[usize]) -> Result<bool> {
         let k = self.k();
-        let valid = self.valid_mask(data, start, 0)?;
         let inner: usize = data.shape[1 + k..].iter().product();
-        let has: Vec<bool> = valid.chunks(inner.max(1)).map(|c| c.iter().any(|&b| b)).collect();
+        let mask = self.spatial_mask(data.shape, start, 0)?.filter(|m| !m.is_empty());
+        let has = data.data.any_valid_runs(self.fill(), inner, mask.as_deref());
         let whole = start[1 + k..].iter().all(|&s| s == 0) && data.shape[1 + k..] == self.shape(0)[1 + k..];
         let region: CovBox = a0.iter().zip(&data.shape[1..1 + k]).map(|(&s, &n)| (s as i64, (s + n) as i64)).collect();
         let per: usize = data.shape[1..1 + k].iter().product();
@@ -1591,8 +1648,8 @@ impl Array {
                         }
                     };
                     let mut out = Vec::new();
-                    self.blocks(&agg, &tstart, level, |a, c| {
-                        out.push(a.encode_block(level, a.cut(&agg, c)?)?);
+                    self.blocks(&agg.shape, &tstart, level, |a, c| {
+                        out.push(a.encode_block(level, a.cut(agg.view(), c)?)?);
                         Ok(())
                     })?;
                     Ok(out)
@@ -1606,7 +1663,8 @@ impl Array {
                     }
                     Ok(())
                 };
-                crate::pool::ordered(self.workers, tile, store, |push| tiles.into_iter().try_for_each(push))?;
+                let lanes = crate::pool::lanes(self.workers, self.max_memory, MEM_TILE * self.chunk_bytes());
+                crate::pool::ordered(lanes, tile, store, |push| tiles.into_iter().try_for_each(push))?;
                 self.sliced.extend(sliced.into_iter().map(|c| (level, c)));
             }
         }

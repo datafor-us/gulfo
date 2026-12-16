@@ -16,11 +16,12 @@ pub mod library;
 pub mod overview;
 pub mod pool;
 pub mod remote;
+pub mod stream;
 pub mod table;
 pub mod topology;
 
 pub use array::{Array, ArraySpec, Decimals};
-pub use collection::Collection;
+pub use collection::{Collection, ReadOptions, write_index as write_collection_index};
 pub use compact::{CompactStats, Merge, compact, compact_with};
 pub use container::IoStats;
 pub use crosswalk::{Crosswalk, Kind as CrosswalkKind, Method as ProjectMethod, open_crosswalk};
@@ -30,3 +31,4 @@ pub use grid::{Grid, NewCells, NewIrregular, NewLevel, RegularGrid};
 pub use library::{BboxFn, Library, LibraryOptions, build_library, write_library};
 pub use pool::default_workers;
 pub use remote::{HttpOptions, HttpSource, is_url};
+pub use stream::{Event as StreamEvent, StreamReader};

@@ -552,7 +552,7 @@ pub(crate) struct SharedOut<'a> {
     dtype: DType,
     shape: Vec<usize>,
     len: usize,
-    _out: std::marker::PhantomData<&'a mut NdArray>,
+    _out: std::marker::PhantomData<DataMut<'a>>,
 }
 
 // SAFETY: threads write through the pointer only at disjoint positions (`scatter`'s contract)
@@ -560,9 +560,21 @@ unsafe impl Send for SharedOut<'_> {}
 unsafe impl Sync for SharedOut<'_> {}
 
 impl<'a> SharedOut<'a> {
-    pub(crate) fn new(out: &'a mut NdArray) -> SharedOut<'a> {
-        let ptr = with_data!(&mut out.data, v => v.as_mut_ptr().cast::<u8>());
-        SharedOut { ptr, dtype: out.dtype(), shape: out.shape.clone(), len: out.len(), _out: std::marker::PhantomData }
+    pub(crate) fn new(shape: &[usize], out: DataMut<'a>) -> SharedOut<'a> {
+        let (dtype, len) = (out.dtype(), out.len());
+        let ptr = match out {
+            DataMut::Bool(v) | DataMut::UInt8(v) => v.as_mut_ptr().cast::<u8>(),
+            DataMut::Int8(v) => v.as_mut_ptr().cast(),
+            DataMut::Int16(v) => v.as_mut_ptr().cast(),
+            DataMut::Int32(v) => v.as_mut_ptr().cast(),
+            DataMut::Int64(v) => v.as_mut_ptr().cast(),
+            DataMut::UInt16(v) => v.as_mut_ptr().cast(),
+            DataMut::UInt32(v) => v.as_mut_ptr().cast(),
+            DataMut::UInt64(v) => v.as_mut_ptr().cast(),
+            DataMut::Float32(v) => v.as_mut_ptr().cast(),
+            DataMut::Float64(v) => v.as_mut_ptr().cast(),
+        };
+        SharedOut { ptr, dtype, shape: shape.to_vec(), len, _out: std::marker::PhantomData }
     }
 
     /// Copy positions `spos` of `src` to positions `dpos` of the output.
@@ -588,15 +600,6 @@ pub(crate) fn paste<T: Copy>(src: &[T], box_shape: &[usize], dst: &mut [T], dst_
 }
 
 impl NdArray {
-    /// Copy the cross product of positions `spos` of `self` to positions `dpos` of `dst`.
-    pub(crate) fn scatter_into(&self, spos: &[Vec<usize>], dst: &mut NdArray, dpos: &[Vec<usize>]) -> Result<()> {
-        let dshape = dst.shape.clone();
-        with_data2!(&self.data, &mut dst.data, a, b => {
-            scatter(a, &self.shape, spos, b, &dshape, dpos);
-            Ok(())
-        }, Err(value_err("dtype mismatch")))
-    }
-
     /// Write `src` into `self` at `start`.
     pub(crate) fn paste(&mut self, src: &NdArray, start: &[usize]) -> Result<()> {
         if src.shape.len() != self.shape.len() || src.shape.iter().zip(start).zip(&self.shape).any(|((n, s), m)| s + n > *m) {
@@ -760,6 +763,261 @@ impl Data {
 impl NdArray {
     /// The box of `shape` at `start`.
     pub fn extract(&self, start: &[usize], shape: &[usize]) -> Result<NdArray> {
+        self.view().extract(start, shape)
+    }
+
+    /// A borrowed view of the array.
+    pub fn view(&self) -> NdRef<'_> {
+        NdRef { shape: &self.shape, data: self.data.as_ref() }
+    }
+}
+
+/// A borrowed typed buffer: the slice inside a `Data`, or memory the caller owns (a NumPy
+/// array, say), so that writes need not copy their input.
+#[derive(Clone, Copy, Debug)]
+pub enum DataRef<'a> {
+    Bool(&'a [u8]),
+    Int8(&'a [i8]),
+    Int16(&'a [i16]),
+    Int32(&'a [i32]),
+    Int64(&'a [i64]),
+    UInt8(&'a [u8]),
+    UInt16(&'a [u16]),
+    UInt32(&'a [u32]),
+    UInt64(&'a [u64]),
+    Float32(&'a [f32]),
+    Float64(&'a [f64]),
+}
+
+/// Run `$body` with `$v` bound to the slice inside a `DataRef`, and wrap the vector it
+/// returns in the `Data` variant of the same type.
+macro_rules! map_ref {
+    ($r:expr, $v:ident => $body:expr) => {
+        match $r {
+            DataRef::Bool($v) => Data::Bool($body),
+            DataRef::Int8($v) => Data::Int8($body),
+            DataRef::Int16($v) => Data::Int16($body),
+            DataRef::Int32($v) => Data::Int32($body),
+            DataRef::Int64($v) => Data::Int64($body),
+            DataRef::UInt8($v) => Data::UInt8($body),
+            DataRef::UInt16($v) => Data::UInt16($body),
+            DataRef::UInt32($v) => Data::UInt32($body),
+            DataRef::UInt64($v) => Data::UInt64($body),
+            DataRef::Float32($v) => Data::Float32($body),
+            DataRef::Float64($v) => Data::Float64($body),
+        }
+    };
+}
+
+impl Data {
+    pub fn as_ref(&self) -> DataRef<'_> {
+        match self {
+            Data::Bool(v) => DataRef::Bool(v),
+            Data::Int8(v) => DataRef::Int8(v),
+            Data::Int16(v) => DataRef::Int16(v),
+            Data::Int32(v) => DataRef::Int32(v),
+            Data::Int64(v) => DataRef::Int64(v),
+            Data::UInt8(v) => DataRef::UInt8(v),
+            Data::UInt16(v) => DataRef::UInt16(v),
+            Data::UInt32(v) => DataRef::UInt32(v),
+            Data::UInt64(v) => DataRef::UInt64(v),
+            Data::Float32(v) => DataRef::Float32(v),
+            Data::Float64(v) => DataRef::Float64(v),
+        }
+    }
+}
+
+impl DataRef<'_> {
+    pub fn dtype(&self) -> DType {
+        match self {
+            DataRef::Bool(_) => DType::Bool,
+            DataRef::Int8(_) => DType::Int8,
+            DataRef::Int16(_) => DType::Int16,
+            DataRef::Int32(_) => DType::Int32,
+            DataRef::Int64(_) => DType::Int64,
+            DataRef::UInt8(_) => DType::UInt8,
+            DataRef::UInt16(_) => DType::UInt16,
+            DataRef::UInt32(_) => DType::UInt32,
+            DataRef::UInt64(_) => DType::UInt64,
+            DataRef::Float32(_) => DType::Float32,
+            DataRef::Float64(_) => DType::Float64,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match *self {
+            DataRef::Bool(v) | DataRef::UInt8(v) => v.len(),
+            DataRef::Int8(v) => v.len(),
+            DataRef::Int16(v) => v.len(),
+            DataRef::Int32(v) => v.len(),
+            DataRef::Int64(v) => v.len(),
+            DataRef::UInt16(v) => v.len(),
+            DataRef::UInt32(v) => v.len(),
+            DataRef::UInt64(v) => v.len(),
+            DataRef::Float32(v) => v.len(),
+            DataRef::Float64(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The elements at `idx`.
+    pub fn take(&self, idx: &[usize]) -> Data {
+        map_ref!(*self, v => idx.iter().map(|&i| v[i]).collect())
+    }
+
+    /// Per run of `inner` elements: whether any is valid (as in `Data::valid`) where `mask`
+    /// (of `inner` values, when given) is true.
+    pub(crate) fn any_valid_runs(&self, fill: Option<Scalar>, inner: usize, mask: Option<&[bool]>) -> Vec<bool> {
+        let fill = fill.filter(|f| !matches!(f, Scalar::Float(x) if x.is_nan()));
+        fn runs<T: Copy>(v: &[T], inner: usize, mask: Option<&[bool]>, ok: impl Fn(T) -> bool) -> Vec<bool> {
+            v.chunks(inner.max(1))
+                .map(|c| match mask {
+                    Some(m) => c.iter().zip(m).any(|(&x, &k)| k && ok(x)),
+                    None => c.iter().any(|&x| ok(x)),
+                })
+                .collect()
+        }
+        fn go<T: Element + PartialEq>(v: &[T], inner: usize, mask: Option<&[bool]>, fill: Option<Scalar>, nan: fn(T) -> bool) -> Vec<bool> {
+            let f = fill.map(T::from_scalar);
+            runs(v, inner, mask, |x| !nan(x) && f.is_none_or(|f| x != f))
+        }
+        match *self {
+            DataRef::Bool(v) => {
+                let f = fill.map(|f| (f.as_f64() != 0.0) as u8);
+                runs(v, inner, mask, |x| f.is_none_or(|f| x != f))
+            }
+            DataRef::Int8(v) => go(v, inner, mask, fill, |_| false),
+            DataRef::Int16(v) => go(v, inner, mask, fill, |_| false),
+            DataRef::Int32(v) => go(v, inner, mask, fill, |_| false),
+            DataRef::Int64(v) => go(v, inner, mask, fill, |_| false),
+            DataRef::UInt8(v) => go(v, inner, mask, fill, |_| false),
+            DataRef::UInt16(v) => go(v, inner, mask, fill, |_| false),
+            DataRef::UInt32(v) => go(v, inner, mask, fill, |_| false),
+            DataRef::UInt64(v) => go(v, inner, mask, fill, |_| false),
+            DataRef::Float32(v) => go(v, inner, mask, fill, f32::is_nan),
+            DataRef::Float64(v) => go(v, inner, mask, fill, f64::is_nan),
+        }
+    }
+}
+
+/// A mutable borrowed typed buffer, for reads into memory the caller owns.
+#[derive(Debug)]
+pub enum DataMut<'a> {
+    Bool(&'a mut [u8]),
+    Int8(&'a mut [i8]),
+    Int16(&'a mut [i16]),
+    Int32(&'a mut [i32]),
+    Int64(&'a mut [i64]),
+    UInt8(&'a mut [u8]),
+    UInt16(&'a mut [u16]),
+    UInt32(&'a mut [u32]),
+    UInt64(&'a mut [u64]),
+    Float32(&'a mut [f32]),
+    Float64(&'a mut [f64]),
+}
+
+impl Data {
+    pub fn as_mut(&mut self) -> DataMut<'_> {
+        match self {
+            Data::Bool(v) => DataMut::Bool(v),
+            Data::Int8(v) => DataMut::Int8(v),
+            Data::Int16(v) => DataMut::Int16(v),
+            Data::Int32(v) => DataMut::Int32(v),
+            Data::Int64(v) => DataMut::Int64(v),
+            Data::UInt8(v) => DataMut::UInt8(v),
+            Data::UInt16(v) => DataMut::UInt16(v),
+            Data::UInt32(v) => DataMut::UInt32(v),
+            Data::UInt64(v) => DataMut::UInt64(v),
+            Data::Float32(v) => DataMut::Float32(v),
+            Data::Float64(v) => DataMut::Float64(v),
+        }
+    }
+}
+
+impl DataMut<'_> {
+    pub fn dtype(&self) -> DType {
+        match self {
+            DataMut::Bool(_) => DType::Bool,
+            DataMut::Int8(_) => DType::Int8,
+            DataMut::Int16(_) => DType::Int16,
+            DataMut::Int32(_) => DType::Int32,
+            DataMut::Int64(_) => DType::Int64,
+            DataMut::UInt8(_) => DType::UInt8,
+            DataMut::UInt16(_) => DType::UInt16,
+            DataMut::UInt32(_) => DType::UInt32,
+            DataMut::UInt64(_) => DType::UInt64,
+            DataMut::Float32(_) => DType::Float32,
+            DataMut::Float64(_) => DType::Float64,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            DataMut::Bool(v) | DataMut::UInt8(v) => v.len(),
+            DataMut::Int8(v) => v.len(),
+            DataMut::Int16(v) => v.len(),
+            DataMut::Int32(v) => v.len(),
+            DataMut::Int64(v) => v.len(),
+            DataMut::UInt16(v) => v.len(),
+            DataMut::UInt32(v) => v.len(),
+            DataMut::UInt64(v) => v.len(),
+            DataMut::Float32(v) => v.len(),
+            DataMut::Float64(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Copy `src` (same type and length) in.
+    pub(crate) fn copy_from(&mut self, src: &Data) -> Result<()> {
+        macro_rules! go {
+            ($($v:ident),*) => {
+                match (self, src) {
+                    $((DataMut::$v(d), Data::$v(s)) if d.len() == s.len() => d.copy_from_slice(s),)*
+                    _ => return Err(value_err("output has another dtype or size")),
+                }
+            };
+        }
+        go!(Bool, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64);
+        Ok(())
+    }
+}
+
+/// A borrowed n-dimensional array in C order.
+#[derive(Clone, Copy, Debug)]
+pub struct NdRef<'a> {
+    pub shape: &'a [usize],
+    pub data: DataRef<'a>,
+}
+
+impl<'a> NdRef<'a> {
+    pub fn new(shape: &'a [usize], data: DataRef<'a>) -> Result<NdRef<'a>> {
+        let n: usize = shape.iter().product();
+        if data.len() != n {
+            return Err(value_err(format!("{} values for shape {:?}", data.len(), shape)));
+        }
+        Ok(NdRef { shape, data })
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.data.dtype()
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// A copy of the box of `shape` at `start`.
+    pub fn extract(&self, start: &[usize], shape: &[usize]) -> Result<NdArray> {
         if start.len() != self.shape.len()
             || shape.len() != self.shape.len()
             || (0..shape.len()).any(|i| start[i] + shape[i] > self.shape[i])
@@ -768,8 +1026,12 @@ impl NdArray {
         }
         let spos: Vec<Vec<usize>> = start.iter().zip(shape).map(|(&s, &n)| (s..s + n).collect()).collect();
         let dpos: Vec<Vec<usize>> = shape.iter().map(|&n| (0..n).collect()).collect();
-        let mut out = NdArray::full(self.dtype(), shape, Scalar::Int(0));
-        self.scatter_into(&spos, &mut out, &dpos)?;
-        Ok(out)
+        let n: usize = shape.iter().product();
+        let data = map_ref!(self.data, v => {
+            let mut out = vec![Default::default(); n];
+            scatter(v, self.shape, &spos, &mut out, shape, &dpos);
+            out
+        });
+        Ok(NdArray { shape: shape.to_vec(), data })
     }
 }

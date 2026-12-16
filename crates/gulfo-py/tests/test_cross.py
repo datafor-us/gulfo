@@ -2,11 +2,14 @@
 the same with both, and the Python API must behave the same."""
 
 import datetime as dt
+import io
 import json
 import math
+import os
 import shutil
 
 import gulfo
+import gulfo.stream
 import gulfo_reference
 import numpy as np
 import polars as pl
@@ -152,6 +155,14 @@ def test_selections(tmp_path):
         _frames(x.to_polars(drop_fill=False), y.to_polars(drop_fill=False))
         out = np.empty_like(y.data)
         assert fb["cls"].read(kind="a", out=out).data is out
+        # into out's memory, overwriting what it held, fill included (entry 3 has no chunks)
+        for kw in [{}, {"entries": [2, 0], "year": (2035, 2060)}, {"window": (3, 4, 5, 7)}, {"level": 1}]:
+            want = fa["depth"].read(**kw).data
+            for out in (np.full(want.shape, 7, np.float32), np.full(want.shape[::-1], 7, np.float32).T):
+                assert fb["depth"].read(**kw, out=out).data is out
+                _same(want, out)
+        with pytest.raises(ValueError, match="out must have"):
+            fb["depth"].read(out=np.empty(3, np.float32))
         _same(fa["depth"].read_chunk((0, 1, 1, 2), level=0), fb["depth"].read_chunk((0, 1, 1, 2), level=0))
         assert fa["depth"].coverage(expand=True).equals(fb["depth"].coverage(expand=True))
         assert fa.grid.window((1000, 2000, 4000, 5000), 1) == fb.grid.window((1000, 2000, 4000, 5000), 1)
@@ -304,6 +315,42 @@ def test_collection(tmp_path, grid_file):
         _same(x.data, y.data)
         assert x.catalog.equals(y.catalog)
         _same(ca["v"].read(entries=[3, 0], level=1).data, cb["v"].read(entries=[3, 0], level=1).data)
+        _frames(ca["v"].members(), cb["v"].members())
+        _frames(ca["v"].members([3, 0]), cb["v"].members([3, 0]))
+
+
+@pytest.mark.parametrize("build", ["regular", "irregular"])
+def test_collection_index(tmp_path, grid_file, build):
+    """Both write the same collection index, from a member list or glob pattern."""
+    (tmp_path / "m").mkdir()
+    (tmp_path / "i").mkdir()
+    paths = [tmp_path / "m" / f"m{i}.gulfo" for i in range(3)]
+    for p in paths:
+        if build == "regular":
+            _build_regular(gulfo, p)
+        else:
+            _build_irregular(gulfo, p, grid_file, "reference")
+    grids = None if build == "regular" else [grid_file]
+    pattern = str(tmp_path / "m" / "m*.gulfo")
+    for k, mod in MODS.items():
+        man = mod.write_collection_index(tmp_path / "i" / f"{k}.gulfoc", paths, grids=grids)
+        assert man["collection"]["members"][0]["path"] == "../m/m0.gulfo"
+    assert gulfo.write_collection_index(tmp_path / "i" / "x.gulfoc", paths, grids=grids) == \
+        gulfo_reference.write_collection_index(tmp_path / "i" / "y.gulfoc", paths, grids=grids)
+    _identical(tmp_path / "i" / "py.gulfoc", tmp_path / "i" / "rs.gulfoc")
+    for src in [tmp_path / "i" / "rs.gulfoc", pattern, paths]:
+        with gulfo_reference.open_collection(src, grids=grids) as ca, gulfo.open_collection(src, grids=grids) as cb:
+            assert sorted(ca.arrays) == sorted(cb.arrays)
+            for name in ca.arrays:
+                x, y = ca[name], cb[name]
+                assert x.catalog.equals(y.catalog)
+                _same(x.read().data, y.read().data)
+                ma, mb = x.members(), y.members()
+                _same(ma["entry"].to_numpy(), mb["entry"].to_numpy())
+                _same(ma["member_entry"].to_numpy(), mb["member_entry"].to_numpy())
+                assert [os.path.normpath(p) for p in ma["path"]] == [os.path.normpath(p) for p in mb["path"]]
+    with pytest.raises(FileNotFoundError):
+        gulfo.open_collection(str(tmp_path / "m" / "none*.gulfo"))
 
 
 def test_cell_lookups_read_few_columns(tmp_path, grid_file):
@@ -398,19 +445,23 @@ def test_create_on_referenced_grid(tmp_path, grid_file):
 
 def test_workers_do_not_change_output(tmp_path, monkeypatch):
     """Chunks are encoded and decoded on threads; the bytes and the values don't depend on
-    how many."""
+    how many, or on the memory budget (``max_memory=1``: one chunk at a time)."""
     real = gulfo.create
-    for n in (1, 3, 8):
-        monkeypatch.setattr(gulfo, "create", lambda *a, n=n, **k: real(*a, **k, workers=n))
-        p = tmp_path / f"w{n}.gulfo"
+    runs = {"w1": (1, None), "w3": (3, None), "w8": (8, None), "m1": (8, 1), "m200k": (8, 200_000)}
+    for k, (n, mm) in runs.items():
+        monkeypatch.setattr(gulfo, "create", lambda *a, n=n, mm=mm, **kw: real(*a, **kw, workers=n, max_memory=mm))
+        p = tmp_path / f"{k}.gulfo"
         _build_regular(gulfo, p)
-        gulfo.compact(p, tmp_path / f"w{n}.c.gulfo", workers=n)
-    for n in (3, 8):
-        _identical(tmp_path / "w1.gulfo", tmp_path / f"w{n}.gulfo")
-        _identical(tmp_path / "w1.c.gulfo", tmp_path / f"w{n}.c.gulfo")
-    with gulfo.open(tmp_path / "w1.gulfo", workers=1) as fa, gulfo.open(tmp_path / "w1.gulfo", workers=8) as fb:
+        gulfo.compact(p, tmp_path / f"{k}.c.gulfo", workers=n, max_memory=mm)
+    for k in list(runs)[1:]:
+        _identical(tmp_path / "w1.gulfo", tmp_path / f"{k}.gulfo")
+        _identical(tmp_path / "w1.c.gulfo", tmp_path / f"{k}.c.gulfo")
+    with gulfo.open(tmp_path / "w1.gulfo", workers=1) as fa, gulfo.open(tmp_path / "w1.gulfo", workers=8) as fb, \
+            gulfo.open(tmp_path / "w1.gulfo", max_memory=1) as fc:
+        assert fc.max_memory == 1 and fb.workers == 8
         for name in fa.arrays:
             np.testing.assert_array_equal(fa[name].read().data, fb[name].read().data)
+            np.testing.assert_array_equal(fa[name].read().data, fc[name].read().data)
 
 
 # --- remote ------------------------------------------------------------------------------------
@@ -459,6 +510,12 @@ def test_http(http_dir, grid_file):
         _same(f["depth"].read().data, want)
         assert len(log) == merged < small
         assert f.io_stats["requests"] == merged + 1  # and the tail read on open
+    # a memory budget shrinks the cache (here to nothing): reading again requests again
+    with gulfo.open(url + "r.gulfo", max_memory=1) as f:
+        _same(f["depth"].read().data, want)
+        log.clear()
+        _same(f["depth"].read().data, want)
+        assert len(log) >= merged
     # a box inside one chunk with a chunk record and slice records: one merged read for them
     g = gulfo_reference.RegularGrid("EPSG:4326", [1.0, 0.0, 0.0, 0.0, -1.0, 40.0], (40, 40))
     with gulfo_reference.create(d / "b.gulfo", g) as f:
@@ -703,10 +760,24 @@ def test_geometries(tmp_path, encoding):
             assert _wkb(b.grid.geometries(level)) == _wkb(a.grid.geometries(level))
         assert sum(g is None for g in b.grid.geometries(0)) == 1
         assert {shapely.get_type_id(g) for g in b.grid.geometries(0) if g is not None} == {3, 6}
+        for level in range(1, a.grid.levels + 1):
+            _same(a.grid.parent(level), b.grid.parent(level))
+        with pytest.raises(ValueError):
+            b.grid.parent(0)
+        pts = [tuple(shapely.get_coordinates(shapely.point_on_surface(g))[0]) for g in a.grid.geometries(0) if g is not None]
+        pts += [(-1e6, -1e6), (pts[0][0] + 0.25, pts[0][1])]
+        for level in range(a.grid.levels + 1):
+            for x, y in pts:
+                assert b.grid.cell_at(x, y, level) == a.grid.cell_at(x, y, level)
         with gulfo.create(tmp_path / "s.gulfo", grid_file=b, cells=b.grid.ids()[::4]) as s:
             assert _wkb(s.grid.geometries()) == _wkb(a.grid.geometries()[a.grid.index_of(b.grid.ids()[::4])])
             with pytest.raises(ValueError):
                 s.grid.geometries(1)
+            with pytest.raises(ValueError):
+                s.grid.parent(1)
+            sub = gulfo_reference.SubsetGrid(a.grid, np.sort(a.grid.index_of(b.grid.ids()[::4])))
+            for x, y in pts:
+                assert s.grid.cell_at(x, y) == sub.cell_at(x, y)
     with gulfo.open(_grid_of(tmp_path, "r", gulfo_reference.RegularGrid("EPSG:26915", [1, 0, 0, 0, -1, 0], (2, 2)))) as r, pytest.raises(ValueError):
         r.grid.geometries()
 
@@ -1001,3 +1072,122 @@ def test_build_irregular_errors():
         gulfo.IrregularGrid.from_geometries(np.arange(2), [None, None], "EPSG:26915")
     with pytest.raises(ValueError, match="same length"):
         gulfo.IrregularGrid.from_geometries(np.arange(3), geoms, "EPSG:26915")
+
+
+# --- streams -----------------------------------------------------------------------------------
+
+
+class _NoSeek(io.RawIOBase):
+    """A file object that can only be read in order."""
+
+    def __init__(self, b):
+        self.b = io.BytesIO(b)
+
+    def readable(self):
+        return True
+
+    def readinto(self, buf):
+        data = self.b.read(len(buf))
+        buf[: len(data)] = data
+        return len(data)
+
+
+def _same_events(ea, eb):
+    assert [type(e).__name__ for e in ea] == [type(e).__name__ for e in eb]
+    for x, y in zip(ea, eb, strict=True):
+        if type(x).__name__ == "GridEvent":
+            assert x.grid.fingerprint == y.grid.fingerprint and x.grid.type == y.grid.type
+        elif type(x).__name__ == "SchemaEvent":
+            assert x.name == y.name and json.dumps(x.meta, default=str) == json.dumps(y.meta, default=str)
+            assert list(x.axes) == list(y.axes)
+            for k in x.axes:
+                _same(x.axes[k], y.axes[k])
+        elif type(x).__name__ == "CatalogEvent":
+            assert (x.name, x.start) == (y.name, y.start)
+            _frames(x.rows, y.rows)
+        elif type(x).__name__ == "EndEvent":
+            assert x.manifest == y.manifest
+        else:
+            assert (x.name, x.level, x.coords, x.start) == (y.name, y.level, y.coords, y.start)
+            assert (x.data is None) == (y.data is None)
+            if x.data is not None:
+                _same(x.data, y.data)
+
+
+@pytest.mark.parametrize("build", ["regular", "irregular", "subset", "stream"])
+def test_stream_read(tmp_path, grid_file, build):
+    """Sequential reading yields the reference implementation's events, from a file object
+    that can't seek, and assembles the same arrays."""
+    from gulfo_reference import stream as ref_stream
+    p = tmp_path / "s.gulfo"
+    grids = None
+    if build == "regular":
+        _build_regular(gulfo, p)
+    elif build == "stream":
+        with gulfo.create(p, _regular_grid(gulfo), stream=True) as f:
+            a = f.create_array("v", "float32", axes={"t": [0, 1]}, chunks=(1, 2, 32, 32), overview="max")
+            a.append({"k": [1, 2]}, np.round(RNG.random((2, 2, 70, 90)), 2).astype("float32"))
+            f.flush()
+            a.append({"k": [3]}, np.round(RNG.random((1, 2, 70, 90)), 2).astype("float32"))
+    else:
+        _build_irregular(gulfo, p, grid_file, "reference" if build == "irregular" else "subset")
+        grids = [grid_file]
+    b = p.read_bytes()
+    for decode in (True, False):
+        ea = list(ref_stream.iter_stream(io.BytesIO(b), grids=grids, decode=decode))
+        eb = list(gulfo.stream.iter_stream(io.BufferedReader(_NoSeek(b)), grids=grids, decode=decode))
+        _same_events(ea, eb)
+    assert eb[-1].manifest is not None and (build != "regular" or len([e for e in eb if type(e).__name__ == "SchemaEvent"]) > 3)
+    ga, ra = ref_stream.read_stream(io.BytesIO(b), grids=grids)
+    gb, rb = gulfo.stream.read_stream(io.BytesIO(b), grids=grids)
+    assert ga.fingerprint == gb.fingerprint and gb.spatial_shape(0) == ga.spatial_shape(0)
+    assert list(ra) == list(rb)
+    with gulfo.open(p, grids=grids) as f:
+        for name in ra:
+            _frames(ra[name]["catalog"], rb[name]["catalog"])
+            assert sorted(ra[name]["levels"]) == sorted(rb[name]["levels"])
+            for lv, x in ra[name]["levels"].items():
+                _same(x, rb[name]["levels"][lv])
+            if build != "regular":  # (the regular build overwrites chunks after an axis grows)
+                _same(rb[name]["levels"][0], f[name].read().data)
+    # a cut-off or corrupt stream fails, after the same events
+    for n in (len(b) // 2, len(b) - 3, len(b) - 30):
+        def events(mod, err, n=n):
+            out = []
+            try:
+                out.extend(mod.iter_stream(io.BytesIO(b[:n]), grids=grids))
+            except err:
+                out.append("error")
+            return out
+        ea, eb = events(ref_stream, gulfo_reference.FormatError), events(gulfo.stream, gulfo.FormatError)
+        assert (ea[-1] == "error") == (eb[-1] == "error"), n
+        _same_events([e for e in ea if e != "error"], [e for e in eb if e != "error"])
+    bad = bytearray(b)
+    bad[200] ^= 0xFF
+    with pytest.raises(gulfo.FormatError):
+        list(gulfo.stream.iter_stream(io.BytesIO(bytes(bad)), grids=grids))
+
+
+def test_stream_read_errors_pass_through(tmp_path):
+    """An exception from the file object's read reaches the caller unchanged."""
+    p = tmp_path / "s.gulfo"
+    _build_regular(gulfo, p)
+    b = p.read_bytes()
+
+    class Flaky(io.RawIOBase):
+        def __init__(self):
+            self.n = 0
+
+        def readable(self):
+            return True
+
+        def readinto(self, buf):
+            if self.n > len(b) // 2:
+                raise ConnectionResetError("gone")
+            k = min(len(buf), len(b) - self.n)
+            buf[:k] = b[self.n:self.n + k]
+            self.n += k
+            return k
+
+    with pytest.raises(ConnectionResetError, match="gone"):
+        list(gulfo.stream.iter_stream(Flaky()))

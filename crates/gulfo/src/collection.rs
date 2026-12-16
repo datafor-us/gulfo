@@ -2,13 +2,13 @@
 //! of members or a collection index file (a Gulfo file whose manifest has `collection`).
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::array::Axis;
-use crate::container::{IoStats, read_manifest, read_record};
+use crate::container::{IoStats, VERSION, Writer, dumps, read_manifest, read_record};
 use crate::data::{DType, Data, NdArray, Scalar};
 use crate::error::{Error, Result, format_err, value_err};
 use crate::file::{File, Grids, open_grid};
@@ -46,14 +46,33 @@ pub struct CollectionArray {
     signature: Value,
 }
 
+/// How a collection reads its index and members: `http` options for URLs, and each member's
+/// threads and memory budget for chunk work (`File::set_workers`, `File::set_max_memory`).
+#[derive(Clone, Debug, Default)]
+pub struct ReadOptions {
+    pub http: HttpOptions,
+    pub workers: Option<usize>,
+    pub max_memory: Option<u64>,
+}
+
+impl ReadOptions {
+    fn open(&self, path: &Path, grids: &Grids) -> Result<File> {
+        let mut f = File::open_with(path, grids, &self.http)?;
+        if let Some(n) = self.workers {
+            f.set_workers(n);
+        }
+        f.set_max_memory(self.max_memory);
+        Ok(f)
+    }
+}
+
 pub struct Collection {
     pub grid: Arc<Grid>,
     pub arrays: Vec<CollectionArray>,
     members: Vec<Member>,
     from_index: bool,
     grids: Arc<Grids>,
-    /// How the index and members are read when they are URLs.
-    http: HttpOptions,
+    opts: ReadOptions,
 }
 
 /// Whether `short`'s values equal the first values of `long`.
@@ -64,7 +83,7 @@ fn is_prefix(short: &Column, long: &Column) -> bool {
 fn signature(a: &crate::array::Array, cat: &Table) -> Value {
     json!({
         "dtype": a.dtype.name(),
-        "fill_value": a.fill_json.to_string(),
+        "fill_value": String::from_utf8_lossy(&dumps(&a.fill_json)),
         "catalog": cat.columns.iter().map(|c| json!([c.name, c.ty.name()])).collect::<Vec<_>>(),
         "axes": a.axes.iter().map(|x| json!([x.name, x.values.ty.name(), x.sorted])).collect::<Vec<_>>(),
     })
@@ -74,16 +93,16 @@ impl Collection {
     /// Open a collection index file, or a plain Gulfo file as a collection of one. The grid
     /// and member files' grids are resolved through `grids`, which keeps the collection's grid.
     pub fn open(path: impl AsRef<Path>, grids: Arc<Grids>) -> Result<Collection> {
-        Collection::open_with(path, grids, HttpOptions::default())
+        Collection::open_with(path, grids, ReadOptions::default())
     }
 
-    /// `open`, reading the index and members with `http` options when they are URLs.
-    pub fn open_with(path: impl AsRef<Path>, grids: Arc<Grids>, http: HttpOptions) -> Result<Collection> {
+    /// `open`, reading the index and members with `opts`.
+    pub fn open_with(path: impl AsRef<Path>, grids: Arc<Grids>, opts: ReadOptions) -> Result<Collection> {
         let path = path.as_ref();
-        let src = open_source_with(path, &http)?;
+        let src = open_source_with(path, &opts.http)?;
         let (man, _) = read_manifest(&*src)?;
         let Some(ci) = man.get(INDEX_KEY) else {
-            return Collection::from_members_with(&[path.to_path_buf()], grids, http);
+            return Collection::from_members_with(&[path.to_path_buf()], grids, opts);
         };
         let mut members = Vec::new();
         for m in ci.get("members").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
@@ -160,16 +179,16 @@ impl Collection {
             Err(e) => return Err(e),
         };
         grids.add(&grid);
-        Ok(Collection { grid, arrays, members, from_index: true, grids, http })
+        Ok(Collection { grid, arrays, members, from_index: true, grids, opts })
     }
 
     /// Open a collection from member files, checking the SPEC §8 rules.
     pub fn from_members(paths: &[PathBuf], grids: Arc<Grids>) -> Result<Collection> {
-        Collection::from_members_with(paths, grids, HttpOptions::default())
+        Collection::from_members_with(paths, grids, ReadOptions::default())
     }
 
-    /// `from_members`, reading members that are URLs with `http` options.
-    pub fn from_members_with(paths: &[PathBuf], grids: Arc<Grids>, http: HttpOptions) -> Result<Collection> {
+    /// `from_members`, reading members with `opts`.
+    pub fn from_members_with(paths: &[PathBuf], grids: Arc<Grids>, opts: ReadOptions) -> Result<Collection> {
         if paths.is_empty() {
             return Err(value_err("a collection needs at least one member"));
         }
@@ -178,7 +197,7 @@ impl Collection {
         let mut parts: BTreeMap<String, Vec<(usize, Table)>> = BTreeMap::new();
         let mut files = Vec::new();
         for (mi, p) in paths.iter().enumerate() {
-            let f = File::open_with(p, &grids, &http)?;
+            let f = opts.open(p, &grids)?;
             if matches!(*f.grid, Grid::Subset(_)) {
                 return Err(coll_err(format!("{}: a file on a cell subset cannot be a collection member", p.display())));
             }
@@ -257,7 +276,7 @@ impl Collection {
             .collect();
         let grid = grid.unwrap();
         grids.add(&grid);
-        Ok(Collection { grid, arrays, members, from_index: false, grids, http })
+        Ok(Collection { grid, arrays, members, from_index: false, grids, opts })
     }
 
     pub fn array(&self, name: &str) -> Option<&CollectionArray> {
@@ -288,7 +307,7 @@ impl Collection {
         if let Some(f) = slot.as_ref() {
             return Ok(f.clone());
         }
-        let f = File::open_with(&m.path, &self.grids, &self.http)?;
+        let f = self.opts.open(&m.path, &self.grids)?;
         if matches!(*f.grid, Grid::Subset(_)) {
             return Err(coll_err(format!("{}: a file on a cell subset cannot be a collection member", m.path.display())));
         }
@@ -380,6 +399,78 @@ impl Collection {
         idx[0] = entries.to_vec();
         self.read_positions(name, &idx, level)
     }
+}
+
+/// `p` made absolute, with `.` and `..` components resolved lexically (Python's
+/// `os.path.abspath`).
+fn abspath(p: &Path) -> Result<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in std::path::absolute(p)?.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+/// `path` relative to the directory `base` (both absolute and normalized), with `/` separators.
+fn relpath(path: &Path, base: &Path) -> String {
+    let (p, b): (Vec<_>, Vec<_>) = (path.components().collect(), base.components().collect());
+    let common = p.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut parts: Vec<String> = vec!["..".into(); b.len() - common];
+    parts.extend(p[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    if parts.is_empty() { ".".into() } else { parts.join("/") }
+}
+
+/// Write a collection index (SPEC §8) at `path` for the member files `members`: a small Gulfo
+/// file without arrays of its own. Its manifest lists the members (paths relative to the
+/// index, footer pointers, entry counts) and, per array, the signature, axes and overview
+/// levels; BLOBs hold the axis values and the union catalog (with `__member` and `__entry`
+/// columns). The grid is referenced by fingerprint. Returns the manifest.
+pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids>) -> Result<Value> {
+    let coll = Collection::from_members(members, grids)?;
+    let path = path.as_ref();
+    let abs = abspath(path)?;
+    let base = abs.parent().unwrap_or(Path::new("/"));
+    let w = Writer::create(path, false)?;
+    let gdef = json!({"fingerprint": coll.grid.fingerprint()});
+    w.write_record(b"GRID", &dumps(&gdef))?;
+    let mut mem = Vec::new();
+    for (mi, m) in coll.members.iter().enumerate() {
+        let f = coll.member_file(mi)?;
+        let h = f.header()?;
+        let entries: Map<String, Value> = f.arrays.iter().map(|a| (a.name.clone(), json!(a.n_entries))).collect();
+        mem.push(json!({
+            "path": relpath(&abspath(&m.path)?, base),
+            "footer": {"offset": h.footer_offset, "length": h.footer_length, "crc": h.footer_crc},
+            "entries": entries,
+        }));
+    }
+    let mut arrays = Map::new();
+    for ca in &coll.arrays {
+        let mut cat = ca.catalog.clone();
+        let member = ca.member.iter().map(|&m| m as i32).collect();
+        cat.columns.push(Column::new("__member", ColType::Prim(DType::Int32), Values::Prim(Data::Int32(member))));
+        let local = ca.local.iter().map(|&e| e as i64).collect();
+        cat.columns.push(Column::new("__entry", ColType::Prim(DType::Int64), Values::Prim(Data::Int64(local))));
+        let mut axes = Vec::new();
+        for a in &ca.axes {
+            let r = w.write_record(b"BLOB", &a.bytes()?)?;
+            axes.push(json!({"name": a.name, "sorted": a.sorted, "values": r.to_json()}));
+        }
+        let catalog = w.write_record(b"BLOB", &table::encode(&cat, None)?)?;
+        arrays.insert(ca.name.clone(), json!({"signature": ca.signature, "levels": ca.levels, "axes": axes, "catalog": catalog.to_json()}));
+    }
+    let manifest = json!({
+        "format": "gulfo", "version": [VERSION.0, VERSION.1], "grid": gdef, "arrays": {},
+        INDEX_KEY: {"members": mem, "arrays": arrays}, "attrs": {},
+    });
+    w.commit(&manifest)?;
+    Ok(manifest)
 }
 
 impl CollectionArray {

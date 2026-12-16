@@ -359,8 +359,10 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
         }
         Ok(())
     };
+    // a merge holds about 8 chunks' worth (base, slices, every candidate pipeline)
     let workers = s.arrays.iter().map(|a| a.workers).max().unwrap_or(1);
-    crate::pool::ordered(workers, rebuild, sink, |push| {
+    let item = todo.iter().map(|j| 8 * s.arrays[j.ai].chunk_bytes()).max().unwrap_or(1);
+    crate::pool::ordered(crate::pool::lanes(workers, s.max_memory(), item), rebuild, sink, |push| {
         for (pi, j) in todo.iter().enumerate() {
             push(Job::Page(pi))?;
             for &k in j.merged {
@@ -464,10 +466,11 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
 /// so an interrupted compaction is finished by the next open. Readers must not have the file
 /// open meanwhile. With `dst`, writes a fully compacted copy and leaves `src` alone.
 pub fn compact(src: impl AsRef<Path>, dst: Option<&Path>, slack: f64, merge: Merge, grids: &Grids) -> Result<CompactStats> {
-    compact_with(src, dst, slack, merge, grids, crate::pool::default_workers())
+    compact_with(src, dst, slack, merge, grids, crate::pool::default_workers(), None)
 }
 
-/// `compact`, rebuilding merged chunks on `workers` threads (the output is the same).
+/// `compact`, rebuilding merged chunks on `workers` threads with fewer in flight if needed to
+/// stay within `max_memory` bytes (see `File::set_max_memory`). The output is the same.
 pub fn compact_with(
     src: impl AsRef<Path>,
     dst: Option<&Path>,
@@ -475,11 +478,13 @@ pub fn compact_with(
     merge: Merge,
     grids: &Grids,
     workers: usize,
+    max_memory: Option<u64>,
 ) -> Result<CompactStats> {
     let src = src.as_ref();
     replay_journal(src, true)?;
     let mut s = File::open(src, grids)?;
     s.set_workers(workers);
+    s.set_max_memory(max_memory);
     let plan = plan(&s, merge)?;
     let size = s.source().size();
     let (w, cut) = match dst {

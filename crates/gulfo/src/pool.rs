@@ -22,12 +22,25 @@ thread_local! {
     static IN_POOL: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Threads and items in flight for work that holds about `item_bytes` per item: `workers`
+/// threads with 4 items each in flight, or, with `max_memory`, as many items as fit in that
+/// many bytes, at least one (an item larger than the budget runs alone).
+pub(crate) fn lanes(workers: usize, max_memory: Option<u64>, item_bytes: u64) -> (usize, usize) {
+    match max_memory {
+        None => (workers, 4 * workers),
+        Some(m) => {
+            let n = (m / item_bytes.max(1)).clamp(1, workers.max(1) as u64) as usize;
+            (n, n)
+        }
+    }
+}
+
 /// Run `f` on each item that `produce` pushes, on `workers` threads, and pass the results to
-/// `sink` in push order. At most 4 items per worker are in flight (pushed and not yet
-/// consumed), which bounds memory. With one worker, or called from a worker thread (a read
-/// inside an overview tile), everything runs on the calling thread.
+/// `sink` in push order. At most `ahead` items are in flight (pushed and not yet consumed),
+/// which bounds memory; `lanes` gives both. With one worker, or called from a worker thread
+/// (a read inside an overview tile), everything runs on the calling thread.
 pub(crate) fn ordered<T: Send, R: Send>(
-    workers: usize,
+    (workers, ahead): (usize, usize),
     f: impl Fn(T) -> Result<R> + Sync,
     mut sink: impl FnMut(R) -> Result<()>,
     produce: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
@@ -35,7 +48,7 @@ pub(crate) fn ordered<T: Send, R: Send>(
     if workers <= 1 || IN_POOL.get() {
         return produce(&mut |item| sink(f(item)?));
     }
-    let ahead = 4 * workers;
+    let ahead = ahead.max(1);
     let (tx_job, rx_job) = mpsc::channel::<(usize, T)>();
     let rx_job = Mutex::new(rx_job);
     let (tx_res, rx_res) = mpsc::channel::<(usize, Result<R>)>();
@@ -95,10 +108,10 @@ mod tests {
 
     #[test]
     fn ordered_keeps_order_and_stops_on_error() {
-        for workers in [1, 3, 8] {
+        for lanes in [(1, 4), (3, 1), (3, 12), (8, 32)] {
             let mut out = Vec::new();
             ordered(
-                workers,
+                lanes,
                 |i: u64| {
                     std::thread::sleep(std::time::Duration::from_micros((i * 7919) % 300));
                     Ok(i * i)
@@ -112,7 +125,7 @@ mod tests {
             .unwrap();
             assert_eq!(out, (0..200u64).map(|i| i * i).collect::<Vec<_>>());
             let r = ordered(
-                workers,
+                lanes,
                 |i: u64| if i == 50 { Err(Error::Format("boom".into())) } else { Ok(i) },
                 |_| Ok(()),
                 |push| (0..200).try_for_each(push),
@@ -121,11 +134,11 @@ mod tests {
             // nested calls run on the worker thread
             let mut sums = Vec::new();
             ordered(
-                workers,
+                lanes,
                 |i: u64| {
                     let mut s = 0;
                     ordered(
-                        workers,
+                        lanes,
                         |j: u64| Ok(j),
                         |j| {
                             s += j;
@@ -144,5 +157,13 @@ mod tests {
             .unwrap();
             assert_eq!(sums, (0..20u64).map(|i| i * (i + 1) / 2).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn lanes_fit_the_budget() {
+        assert_eq!(lanes(8, None, 100), (8, 32));
+        assert_eq!(lanes(8, Some(350), 100), (3, 3));
+        assert_eq!(lanes(8, Some(10_000), 100), (8, 8));
+        assert_eq!(lanes(8, Some(50), 100), (1, 1)); // one item is the floor
     }
 }

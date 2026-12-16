@@ -313,6 +313,7 @@ pub struct File {
     /// wrote slices into is now full.
     pub merge_full: bool,
     workers: usize,
+    max_memory: Option<u64>,
     grid_def: Value,
     attrs: Value,
     crosswalk: Option<Value>,
@@ -364,6 +365,7 @@ impl File {
             compact_threshold: None,
             merge_full: false,
             workers: crate::pool::default_workers(),
+            max_memory: None,
             grid_def: gdef,
             src,
             writer: None,
@@ -464,6 +466,7 @@ impl File {
             compact_threshold: None,
             merge_full: false,
             workers: crate::pool::default_workers(),
+            max_memory: None,
             grid_def,
             attrs: if attrs.is_null() { json!({}) } else { attrs },
             crosswalk: None,
@@ -575,6 +578,22 @@ impl File {
         }
     }
 
+    /// Bytes of working memory for chunk work to aim for (None: no limit).
+    pub fn max_memory(&self) -> Option<u64> {
+        self.max_memory
+    }
+
+    /// Trade speed for a lower peak: fewer threads and items in flight and smaller read
+    /// batches, so that chunk work (estimated from the chunk size) stays within `max_memory`
+    /// bytes, for every array. Arrays passed to writes and returned by reads come on top. One
+    /// chunk's work is the floor. Files are the same whatever the budget.
+    pub fn set_max_memory(&mut self, max_memory: Option<u64>) {
+        self.max_memory = max_memory;
+        for a in &mut self.arrays {
+            a.max_memory = max_memory;
+        }
+    }
+
     /// Define a new array with dims (entry, *axes, *spatial).
     pub fn create_array(&mut self, name: &str, spec: ArraySpec) -> Result<&mut Array> {
         let w = self.writer()?;
@@ -584,6 +603,7 @@ impl File {
         let id = u16::try_from(self.arrays.len()).map_err(|_| value_err("too many arrays"))?;
         let mut a = Array::create(name, id, spec, self.grid.clone(), w)?;
         a.workers = self.workers;
+        a.max_memory = self.max_memory;
         self.arrays.push(a);
         Ok(self.arrays.last_mut().unwrap())
     }
@@ -656,10 +676,10 @@ impl File {
             Grid::Subset(s) => s.grid.clone(),
             _ => self.grid.clone(),
         };
-        let (path, workers) = (self.path.clone(), self.workers);
+        let (path, workers, max_memory) = (self.path.clone(), self.workers, self.max_memory);
         drop(self);
         if go {
-            compact_with(&path, None, 0.01, Merge::Full, &Grids::new(vec![GridSource::Grid(full)]), workers)?;
+            compact_with(&path, None, 0.01, Merge::Full, &Grids::new(vec![GridSource::Grid(full)]), workers, max_memory)?;
         }
         Ok(())
     }

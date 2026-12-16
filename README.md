@@ -10,7 +10,7 @@ Gulfo is a single-file format for many attribute sets (simulation runs, scenario
 - [conformance](conformance): files a reader must decode or reject, for checking implementations
 - [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
 
-`gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes. A few things are still only in `gulfo_reference`: writing collection indexes, memory budgets (`max_memory=`), and reading streams as they arrive. The examples below use `gulfo` except for those.
+`gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes.
 
 ## Usage
 
@@ -63,7 +63,7 @@ a.extend_axis("asset_type", [6])                               # append values; 
 
 A file can also hold arrays over some cells of a grid only, such as the answer to a query for a few hundred cells: `gulfo.create(path, grid_file=grid, cells=ids)` with the cell ids in the grid's storage order (sort them by `grid.index_of(ids)`). It references the whole grid's fingerprint, lists its cells, and has no overview levels; `f.grid.type` is then `"subset"`.
 
-For regular grids, use `gulfo.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. `gulfo.create(path, grid, stream=True)` writes a file that can be sent while it is written (an HTTP response, say): it only ever appends, and each `flush()` is a commit point that a cut-off copy still opens at. Streams are read with `gulfo_reference.stream.iter_stream(fileobj)`.
+For regular grids, use `gulfo.RegularGrid(crs, transform, (h, w), mask=...)` with chunks like `(entry, calendar_year, y, x)` or `(entry, y, x)`, and `window=` or `bbox=` selection. `gulfo.create(path, grid, stream=True)` writes a file that can be sent while it is written (an HTTP response, say): it only ever appends, and each `flush()` is a commit point that a cut-off copy still opens at. Streams are read as they arrive with `gulfo.stream.iter_stream(fileobj)` (`import gulfo.stream`).
 
 ### Compaction
 
@@ -89,26 +89,26 @@ Compact before publishing a file. Until then, each partly written chunk is a set
 
 ### Memory
 
-`max_memory=` (bytes, on `create`, `open`, `compact` and `open_collection`; only in `gulfo_reference` so far) trades speed for a lower peak. It caps the chunks being worked on at once: decoded, encoded, merged, or aggregated into an overview. It also caps the bytes fetched per read batch and, for URLs, the cache and request size (unless set in `reader_options`). The cost of each chunk is estimated from the chunk shape. One chunk at a time is the floor, so a budget smaller than about 8 chunks runs serially. Smaller chunks lower that floor.
+`max_memory=` (bytes, on `create`, `open`, `compact` and `open_collection`) trades speed for a lower peak. It caps the chunks being worked on at once: decoded, encoded, merged, or aggregated into an overview. It also caps the bytes fetched per read batch and, for URLs, the cache and request size (unless set in `reader_options`). The cost of each chunk is estimated from the chunk shape. One chunk at a time is the floor, so a budget smaller than about 8 chunks runs serially. Smaller chunks lower that floor.
 
-The budget doesn't cover arrays you hold yourself. Write large regions in windows (`write(..., window_origin=...)`), and read large selections in parts or into an array you provide, such as a memory map:
+The budget doesn't cover arrays you hold yourself. Write large regions in windows (`write(..., window_origin=...)`), and read large selections in parts or into an array you provide, such as a memory map. `gulfo` doesn't copy these arrays when they are C-contiguous and of the array's dtype: it encodes `append` and `write` data straight from them, and fills `out=` in place:
 
 ```python
-f = gulfo_reference.open("big.gulfo", max_memory=256 << 20)
+f = gulfo.open("big.gulfo", max_memory=256 << 20)
 out = np.lib.format.open_memmap("year.npy", "w+", dtype="int32", shape=(1, 1, 8000, 8000))
 f["depth"].read(run=3, year=2040, out=out)
 ```
 
-Measured with `benchmarks/memory_figures.py` on a synthetic 2048×2048 int32 raster with 15 years (a 240 MB array; chunks `(1, 15, 512, 512)`, 15 MB each; 8 workers). Each value is peak memory above the arrays the caller holds:
+Measured with `benchmarks/memory_figures.py` (`gulfo`, each phase in a fresh process) on a synthetic 2048×2048 int32 raster with 15 years (a 240 MB array; chunks `(1, 15, 512, 512)`, 15 MB each; 8 workers). Each value is peak memory above the arrays the caller holds:
 
 | `max_memory` | Write | Overviews | Read | Compact (15 one-year slices per chunk) |
 |---|---|---|---|---|
-| none | 834 MB, 1.0 s | 390 MB, 1.1 s | 230 MB, 0.2 s | 771 MB, 1.0 s |
-| 512 MB | 425 MB, 1.0 s | 385 MB, 1.1 s | 193 MB, 0.2 s | 348 MB, 1.0 s |
-| 256 MB | 236 MB, 1.3 s | 189 MB, 1.1 s | 72 MB, 0.2 s | 176 MB, 1.5 s |
-| 128 MB or less | 114 MB, 2.3 s | 112 MB, 1.7 s | 49 MB, 0.4 s | 106 MB, 2.4 s |
+| none | 556 MB, 0.7 s | 160 MB, 0.9 s | 196 MB, 0.1 s | 557 MB, 0.9 s |
+| 512 MB | 333 MB, 0.8 s | 264 MB, 0.8 s | 136 MB, 0.1 s | 343 MB, 0.9 s |
+| 256 MB | 196 MB, 1.1 s | 236 MB, 0.9 s | 68 MB, 0.1 s | 179 MB, 1.3 s |
+| 128 MB or less | 85 MB, 2.2 s | 96 MB, 1.3 s | 34 MB, 0.2 s | 83 MB, 2.2 s |
 
-Peaks vary by about 10% between runs, most for reads without a budget.
+Peaks vary by about 10% between runs. Overviews vary more, because they are built in the same process right after the write (69 to 160 MB without a budget).
 
 The budget doesn't cover the catalog or the index pages read so far either. They are small next to the chunks.
 
@@ -121,8 +121,8 @@ c = gulfo.open_collection(sorted(glob.glob("depth/depth_*.gulfo")), grids="grids
 a = c["depth"]                                      # same select/read API as a single file
 a.read(run_id=501, window=(0, 512, 0, 512))         # reads only the member file holding run 501
 a.read(window=(4500, 4501, 9500, 9501))             # point series across every member, one array
-c.members()                                         # member file paths
-gulfo_reference.write_collection_index("depth/depth.gulfoc", sorted(glob.glob("depth/depth_*.gulfo")), grids="grids/")
+a.members(run_id=501)                               # member file of each entry
+gulfo.write_collection_index("depth/depth.gulfoc", sorted(glob.glob("depth/depth_*.gulfo")), grids="grids/")
 c = gulfo.open_collection("depth/depth.gulfoc", grids="grids/")   # combined catalog + axes, opens in one read
 ```
 
