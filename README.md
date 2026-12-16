@@ -196,6 +196,8 @@ Remote files are read-only. Don't compact a file in place while it is being serv
 
 Most of the raster's time goes into the codecs, which are the same native libraries in both (pcodec, zstd). There `gulfo` writes 1.0–1.4× faster and reads a year or the whole array 1.2–3.5× faster; the reference's whole read varies most between runs (0.17–0.42 s locally). Small raster reads (a window, a pixel, an overview level) take the same few milliseconds in both. The Python overhead of the reference shows on the irregular grid and on small reads of many chunks, where `gulfo` is 1.3–5.4× faster.
 
+The x86_64 `gulfo` wheels are built for x86-64-v3 (AVX2, BMI2 and FMA), so they need an Intel Haswell or AMD Excavator CPU (2013–2015) or later. On an older CPU, `gulfo` stops with an illegal-instruction error. The arm64 wheels have no such requirement. Decoding pcodec chunks is the main gain: reading the whole raster takes about 20% less time on one worker and about 10% less with the default workers. The figures above come from builds for baseline x86-64. Builds from source (the sdist, `maturin develop`) also target baseline x86-64 unless you set `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
+
 ## Tests
 
 ```sh

@@ -23,6 +23,14 @@ concurrency:
 permissions:
   contents: read
 
+# x86_64 wheels need x86-64-v3 (AVX2, BMI2, FMA: Intel Haswell and AMD Excavator, 2013-15, and
+# later); pcodec decodes about 16% faster for it. These apply only to x86_64 targets, and
+# maturin-action passes them into the manylinux container.
+env:
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-cpu=x86-64-v3
+  CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS: -C target-cpu=x86-64-v3
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64-v3
+
 jobs:
   wheel:
     name: ${{ matrix.name }}
