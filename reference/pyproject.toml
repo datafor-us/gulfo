@@ -4,6 +4,7 @@ version = "0.1.0.dev0"
 description = "Reference implementation (Python prototype) of the Gulfo grid data format"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT OR Apache-2.0"
 dependencies = [
     "numpy>=2.0",
     "numcodecs[pcodec]>=0.15",

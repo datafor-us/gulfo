@@ -1,5 +1,5 @@
 # Tests: the Rust crates (with the C and Fortran ABI), the Python bindings and the reference
-# implementation, the conformance corpus, and lint.
+# implementation, the conformance corpus, lint, and the license files.
 name: CI
 
 on:
@@ -87,3 +87,18 @@ jobs:
       - name: Conformance corpus is up to date
         run: uv run --locked --project reference python conformance/generate.py --check
       - run: uvx ruff check
+
+  licenses:
+    name: Licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # the version that generated THIRD_PARTY_LICENSES; others may word it differently
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: The Python package's license files match the repository's
+        run: cmp LICENSE-MIT crates/gulfo-py/LICENSE-MIT && cmp LICENSE-APACHE crates/gulfo-py/LICENSE-APACHE
+      - name: THIRD_PARTY_LICENSES is up to date
+        run: cargo fetch --locked && python3 crates/gulfo-py/about/generate.py --check

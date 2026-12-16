@@ -206,4 +206,10 @@ cargo test                              # the Rust implementation and its C ABI
 
 `conformance/` holds a corpus of Gulfo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that both implementations pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run --project reference python conformance/generate.py`.
 
-GitHub Actions runs all of this on every push and pull request (`.github/workflows/ci.yml`), along with rustfmt, clippy in both feature configurations, a build with the oldest supported Rust (`rust-version` in `Cargo.toml`), the Python tests on the oldest and newest supported Pythons, and ruff. `.github/workflows/wheels.yml` builds the `gulfo` wheels (see [crates/gulfo-py](crates/gulfo-py/README.md#development)).
+GitHub Actions runs all of this on every push and pull request (`.github/workflows/ci.yml`), along with rustfmt, clippy in both feature configurations, a build with the oldest supported Rust (`rust-version` in `Cargo.toml`), the Python tests on the oldest and newest supported Pythons, ruff, and the license files (below). `.github/workflows/wheels.yml` builds the `gulfo` wheels (see [crates/gulfo-py](crates/gulfo-py/README.md#development)).
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+The `gulfo` wheels contain compiled code from the Rust crates they depend on. `crates/gulfo-py/THIRD_PARTY_LICENSES` lists those crates with their licenses and notices, and is included in every wheel and sdist. After changing dependencies, regenerate it with `python crates/gulfo-py/about/generate.py` (needs `cargo install --locked cargo-about --features cli`); CI checks that it is up to date.
