@@ -17,7 +17,7 @@ use crate::data::{DType, Data, vec_to_le};
 use crate::error::{Error, Result, bail, format_err, value_err};
 use crate::grid::{Grid, NewIrregular, RegularGrid, i32_blob};
 use crate::library::Library;
-use crate::remote::{is_url, open_source};
+use crate::remote::{HttpOptions, is_url, open_source, open_source_with};
 use crate::table::{self, ColType, Column, Table, Values};
 
 /// Where a map or lookup source says a grid is.
@@ -324,11 +324,16 @@ impl File {
     /// Open a file at a path or an http(s) URL. A local file's interrupted in-place
     /// compaction is replayed first (SPEC §4.3).
     pub fn open(path: impl AsRef<Path>, grids: &Grids) -> Result<File> {
+        File::open_with(path, grids, &HttpOptions::default())
+    }
+
+    /// `open`, reading a URL with `http` options.
+    pub fn open_with(path: impl AsRef<Path>, grids: &Grids, http: &HttpOptions) -> Result<File> {
         let path = path.as_ref();
         if !is_url(path) {
             replay_journal(path, true)?;
         }
-        File::from_source(path, open_source(path)?, grids)
+        File::from_source(path, open_source_with(path, http)?, grids)
     }
 
     /// Open a file read through `src` (an `HttpSource` with its own options, say); `path`

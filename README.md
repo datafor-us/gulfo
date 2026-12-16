@@ -10,7 +10,7 @@ Gulfo is a single-file format for many attribute sets (simulation runs, scenario
 - [conformance](conformance): files a reader must decode or reject, for checking implementations
 - [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
 
-`gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes. A few things are still only in `gulfo_reference`: writing collection indexes, memory budgets (`max_memory=`), HTTP request statistics, and reading streams as they arrive. The examples below use `gulfo` except for those.
+`gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes. A few things are still only in `gulfo_reference`: writing collection indexes, memory budgets (`max_memory=`), and reading streams as they arrive. The examples below use `gulfo` except for those.
 
 ## Usage
 
@@ -69,7 +69,7 @@ For regular grids, use `gulfo.RegularGrid(crs, transform, (h, w), mask=...)` wit
 
 Chunks, slices, overview tiles and compaction merges are encoded, and chunks read are decoded, on a thread pool (`workers=` on `create`, `open` and `compact`; default up to 8). The records are written in the same order as with one thread, so the file is byte-identical.
 
-Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `gulfo.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`, which, like the other benchmarks, still measures the reference implementation), that spread most of the merging over the run: the final compaction took 2 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
+Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `gulfo.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`, which, like the other figure scripts except `speed_figures.py`, measures the reference implementation), that spread most of the merging over the run: the final compaction took 2 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
 
 - `gulfo.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
 - `gulfo.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.
@@ -173,9 +173,28 @@ f = gulfo.open("https://example.org/depth/depth_000.gulfo",
 - The first request fetches the last `tail` bytes. Writers and compaction place all the metadata needed to open a file just before the footer, so this one request usually holds everything.
 - Chunk reads whose ranges are less than `gap` apart are merged into requests of up to `max_request` bytes, and up to `workers` requests run in parallel. The cap spreads a large read (a whole map at full resolution) over the connections instead of sending it as one long response.
 - Chunk ranges read are kept in an LRU cache of up to `cache` bytes. A chunk spans several positions of the named axes, so stepping along them (the next year of the same window) usually needs no requests.
-- `f.io_stats()` reports requests and bytes (in `gulfo_reference` only, so far).
+- `open_collection` takes the same `reader_options`, for the index and every member.
+- `f.io_stats` reports the ranges asked for, the requests issued and the bytes they returned; a collection's `io_stats` sums them over the members opened so far.
 
 Remote files are read-only. Don't compact a file in place while it is being served (§6.1 in SPEC.md); compact it to a new name and swap.
+
+### Speed
+
+`benchmarks/speed_figures.py` times `gulfo` against `gulfo_reference` on two synthetic datasets: a 2048×2048 int32 raster with 15 years (240 MB, chunks `(1, 15, 512, 512)`) and 10 years of daily float32 values for 2 runs on a 10,000-polygon topology grid (290 MB, chunks `(1, 366, 256)`). Both write the same bytes. Reads are timed locally and over HTTP from a local range server that adds 20 ms per request and sends each response at 100 MB/s; both implementations make the same number of requests for each read below. On 12 cores, best of 3:
+
+| Operation | Local: `gulfo` | Local: reference | HTTP: `gulfo` | HTTP: reference |
+|---|---|---|---|---|
+| raster: write, with overviews | 2.1 s | 1.9 s | | |
+| raster: write one year per session, then compact | 1.3 + 1.4 s | 1.4 + 1.3 s | | |
+| raster: read the whole array | 0.24 s | 0.17 s | 0.34 s | 0.26 s |
+| raster: read one year | 0.07 s | 0.06 s | 0.18 s | 0.16 s |
+| daily: build and write the grid | 5.4 s | 9.1 s | | |
+| daily: write, with overviews | 2.7 s | 4.6 s | | |
+| daily: one cell, all runs and days | <0.01 s | 0.01 s | 0.14 s | 0.18 s |
+| daily: one day, all cells and runs | 0.01 s | 0.05 s | 0.09 s | 0.20 s |
+| daily: overview level 2, all days | 0.01 s | 0.04 s | 0.08 s | 0.12 s |
+
+Most of the raster's time goes into the codecs, which are the same native libraries in both (pcodec, zstd), and there `gulfo` is still 0.7–1.1× the reference: reading the raster whole is the largest gap. The Python overhead of the reference shows on the irregular grid and on small reads of many chunks, where `gulfo` is 1.3–5.6× faster.
 
 ## Tests
 

@@ -446,7 +446,10 @@ def test_http(http_dir, grid_file):
     with gulfo.open(url + "r.gulfo", reader_options=opts) as f:
         _same(f["depth"].read().data, want)
         _same(f["depth"].read(window=(5, 40, 10, 50), year=2040).data, gulfo_reference.open(d / "r.gulfo")["depth"].read(window=(5, 40, 10, 50), year=2040).data)
+        st = f.io_stats
     small = len(log)
+    assert st["requests"] == small and st["reads"] >= small and st["bytes"] > 0
+    assert f.io_stats == {}  # closed
     assert all(r is not None and r.startswith("bytes=") for _, r in log)
     # merged and cached: one read takes fewer requests, and reading again takes none
     with gulfo.open(url + "r.gulfo") as f:
@@ -455,6 +458,7 @@ def test_http(http_dir, grid_file):
         merged = len(log)
         _same(f["depth"].read().data, want)
         assert len(log) == merged < small
+        assert f.io_stats["requests"] == merged + 1  # and the tail read on open
     with pytest.raises(ValueError):
         gulfo.open(url + "r.gulfo", "a")
     with pytest.raises(ValueError):
@@ -492,7 +496,44 @@ def test_http(http_dir, grid_file):
     gulfo_reference.write_collection_index(d / "c.gulfoc", [d / "m0.gulfo", d / "m1.gulfo"], grids=grid_file)
     with gulfo_reference.open_collection(d / "c.gulfoc", grids=grid_file) as ca, gulfo.open_collection(url + "c.gulfoc", grids=url + "lib/") as cb:
         assert cb.members == [url + "m0.gulfo", url + "m1.gulfo"]
+        assert cb.io_stats == {"files_open": 0, "reads": 0, "requests": 0, "bytes": 0}
+        log.clear()
         _same(ca["v"].read().data, cb["v"].read().data)
+        default = sum(p.startswith("/m") for p, _ in log)
+        st = cb.io_stats
+        assert st["files_open"] == 2 and st["requests"] == default and st["bytes"] > 0
+
+    # reader_options reach the index and each member: with a tiny tail, opens take more requests
+    def member_requests(c):  # requests to read the members, opens included
+        n = sum(p.startswith("/m") for p, _ in log)
+        assert c.io_stats["requests"] == n  # members given directly were opened already
+        c["v"].read()
+        assert c.io_stats["requests"] == sum(p.startswith("/m") for p, _ in log)
+        return c.io_stats["requests"]
+
+    for members in [url + "c.gulfoc", [url + "m0.gulfo", url + "m1.gulfo"]]:
+        log.clear()
+        with gulfo.open_collection(members, grids=url + "lib/", reader_options=opts) as c:
+            if isinstance(members, str):
+                assert sum(p == "/c.gulfoc" for p, _ in log) > 1  # the index too
+            small = member_requests(c)
+        log.clear()
+        with gulfo.open_collection(members, grids=url + "lib/") as c:
+            assert member_requests(c) < small
+    with pytest.raises(ValueError):
+        gulfo.open_collection(url + "c.gulfoc", reader_options={"tial": 1})
+
+
+def test_io_stats_local(tmp_path):
+    _build_regular(gulfo, tmp_path / "r.gulfo")
+    with gulfo.open(tmp_path / "r.gulfo") as f:
+        before = f.io_stats
+        f["depth"].read()
+        after = f.io_stats
+    assert 0 < before["requests"] < after["requests"] == after["reads"]
+    assert after["bytes"] <= (tmp_path / "r.gulfo").stat().st_size * 2
+    with gulfo.open_collection([tmp_path / "r.gulfo"]) as c:
+        assert c.io_stats["files_open"] == 1  # members are opened to check them
 
 
 def test_http_without_ranges(tmp_path):

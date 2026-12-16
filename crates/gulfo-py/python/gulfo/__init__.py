@@ -675,6 +675,14 @@ class File:
     def closed(self) -> bool:
         return self._native.closed
 
+    @property
+    def io_stats(self) -> dict:
+        """The file's reads so far, for benchmarking: ``reads`` (ranges asked for),
+        ``requests`` (reads issued after caching and merging: HTTP requests, or reads of a
+        local file) and ``bytes`` (bytes those returned). Empty once closed."""
+        st = self._native.io_stats()
+        return {} if st is None else dict(zip(("reads", "requests", "bytes"), st, strict=True))
+
     def create_array(self, name, dtype, *, axes=None, chunks, fill_value=None, overview=None, overview_levels=None,
                      overview_decimals="auto", pipelines=None, codec_selection="ranked", attrs=None) -> Array:
         """Define a new array with dims (entry, *axes, *spatial); arguments as in the reference
@@ -863,14 +871,22 @@ class Collection:
     def members(self) -> list[str]:
         return [os.fspath(p) for p in self._native.member_paths()]
 
+    @property
+    def io_stats(self) -> dict:
+        """``File.io_stats`` summed over the members opened so far (``files_open``); reads of
+        the collection index aren't counted."""
+        return dict(zip(("files_open", "reads", "requests", "bytes"), self._native.io_stats(), strict=True))
 
-def open_collection(path_or_members, *, grids=None) -> Collection:
+
+def open_collection(path_or_members, *, grids=None, reader_options=None) -> Collection:
     """A collection from its index (a ``.gulfoc`` path) or from a list of member files. Its
     grid, and the grids its members reference, are resolved through ``grids`` (as in ``open``);
-    a ``Grids`` given here keeps the collection's grid."""
+    a ``Grids`` given here keeps the collection's grid. ``reader_options`` apply to the index
+    and members that are URLs, as in ``open``."""
     if isinstance(path_or_members, (str, os.PathLike)):
-        return Collection(_gulfo.open_collection(os.fspath(path_or_members), _resolver(grids)), os.fspath(path_or_members))
-    return Collection(_gulfo.collection_of([os.fspath(p) for p in path_or_members], _resolver(grids)))
+        native = _gulfo.open_collection(os.fspath(path_or_members), _resolver(grids), reader_options)
+        return Collection(native, os.fspath(path_or_members))
+    return Collection(_gulfo.collection_of([os.fspath(p) for p in path_or_members], _resolver(grids), reader_options))
 
 
 # --------------------------------------------------------------------------------------

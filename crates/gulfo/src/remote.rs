@@ -72,8 +72,13 @@ fn join_url(base: &str, href: &str) -> String {
 
 /// A source for a path or URL; URLs are read with default `HttpOptions`.
 pub fn open_source(p: impl AsRef<Path>) -> Result<Arc<dyn Source>> {
+    open_source_with(p, &HttpOptions::default())
+}
+
+/// A source for a path or URL; URLs are read with `opts`.
+pub fn open_source_with(p: impl AsRef<Path>, opts: &HttpOptions) -> Result<Arc<dyn Source>> {
     let p = p.as_ref();
-    Ok(if is_url(p) { Arc::new(HttpSource::open(url_of(p)?, HttpOptions::default())?) } else { Arc::new(FileSource::open(p)?) })
+    Ok(if is_url(p) { Arc::new(HttpSource::open(url_of(p)?, opts.clone())?) } else { Arc::new(FileSource::open(p)?) })
 }
 
 /// The whole of a small file at a path or URL (a library's JSON).
@@ -112,16 +117,6 @@ impl Default for HttpOptions {
     }
 }
 
-/// Counters of an `HttpSource`, for benchmarking.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HttpStats {
-    /// Ranges asked for.
-    pub reads: u64,
-    /// Requests actually issued, after caching and merging.
-    pub requests: u64,
-    pub bytes_read: u64,
-}
-
 /// Merge `(offset, length)` ranges less than or `gap` bytes apart into ranges of at most
 /// `max_len` bytes (a single longer range stays whole). Returns `(offset, length, indexes of
 /// the ranges it covers)`.
@@ -153,7 +148,8 @@ mod http {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::time::Duration;
 
-    use super::{HttpOptions, HttpStats, coalesce};
+    use super::{HttpOptions, coalesce};
+    use crate::container::IoStats;
     use crate::container::{Ref, Source};
     use crate::error::Result;
 
@@ -264,10 +260,6 @@ mod http {
 
         pub fn options(&self) -> &HttpOptions {
             &self.opts
-        }
-
-        pub fn stats(&self) -> HttpStats {
-            HttpStats { reads: self.reads.load(Relaxed), requests: self.requests.load(Relaxed), bytes_read: self.bytes_read.load(Relaxed) }
         }
 
         /// One request: (offset of the body, body, file size if given).
@@ -413,6 +405,10 @@ mod http {
         fn remote(&self) -> bool {
             true
         }
+
+        fn stats(&self) -> IoStats {
+            IoStats { reads: self.reads.load(Relaxed), requests: self.requests.load(Relaxed), bytes_read: self.bytes_read.load(Relaxed) }
+        }
     }
 
     #[cfg(test)]
@@ -430,7 +426,7 @@ mod http {
 
 #[cfg(not(feature = "http"))]
 mod http {
-    use super::{HttpOptions, HttpStats};
+    use super::HttpOptions;
     use crate::container::Source;
     use crate::error::{Result, value_err};
 
@@ -456,10 +452,6 @@ mod http {
 
         pub fn options(&self) -> &HttpOptions {
             unreachable!()
-        }
-
-        pub fn stats(&self) -> HttpStats {
-            HttpStats::default()
         }
     }
 

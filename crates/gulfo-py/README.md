@@ -25,7 +25,7 @@ for path in paths:
         ...
 ```
 
-Files, grid files, collection indexes and libraries can also be read from http(s) URLs, over range requests (SPEC §6.1). Opening reads the end of the file in one request, which usually holds all the metadata. Chunk reads are merged into a few requests, issued in parallel, and cached. `reader_options` tunes the reader (`tail`, `gap`, `max_request`, `workers`, `cache`, `timeout`). Remote files are read-only:
+Files, grid files, collection indexes and libraries can also be read from http(s) URLs, over range requests (SPEC §6.1). Opening reads the end of the file in one request, which usually holds all the metadata. Chunk reads are merged into a few requests, issued in parallel, and cached. `reader_options` tunes the reader (`tail`, `gap`, `max_request`, `workers`, `cache`, `timeout`), on `open` and on `open_collection` (for the index and every member), and `io_stats` counts the reads, requests and bytes of a file or a collection's members. Remote files are read-only:
 
 ```python
 with gulfo.open("https://example.org/data/run.gulfo", grids="https://example.org/grids/") as f:

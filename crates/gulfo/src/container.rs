@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use serde_json::{Value, json};
 
@@ -338,19 +339,45 @@ pub trait Source: Send + Sync {
     fn remote(&self) -> bool {
         false
     }
+
+    /// Reads and requests so far, for benchmarking (zero for sources that don't count).
+    fn stats(&self) -> IoStats {
+        IoStats::default()
+    }
+}
+
+/// I/O counters of a source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoStats {
+    /// Ranges asked for.
+    pub reads: u64,
+    /// Reads actually issued (HTTP requests or `pread` calls), after caching and merging.
+    pub requests: u64,
+    /// Bytes those requests returned.
+    pub bytes_read: u64,
+}
+
+impl std::ops::AddAssign for IoStats {
+    fn add_assign(&mut self, o: IoStats) {
+        self.reads += o.reads;
+        self.requests += o.requests;
+        self.bytes_read += o.bytes_read;
+    }
 }
 
 /// A local file.
 pub struct FileSource {
     file: fs::File,
     size: u64,
+    reads: AtomicU64,
+    bytes_read: AtomicU64,
 }
 
 impl FileSource {
     pub fn open(path: impl AsRef<Path>) -> Result<FileSource> {
         let file = fs::File::open(path)?;
         let size = file.metadata()?.len();
-        Ok(FileSource { file, size })
+        Ok(FileSource { file, size, reads: AtomicU64::new(0), bytes_read: AtomicU64::new(0) })
     }
 }
 
@@ -381,7 +408,14 @@ impl Source for FileSource {
             done += k;
         }
         buf.truncate(done);
+        self.reads.fetch_add(1, Relaxed);
+        self.bytes_read.fetch_add(done as u64, Relaxed);
         Ok(buf)
+    }
+
+    fn stats(&self) -> IoStats {
+        let reads = self.reads.load(Relaxed);
+        IoStats { reads, requests: reads, bytes_read: self.bytes_read.load(Relaxed) }
     }
 }
 

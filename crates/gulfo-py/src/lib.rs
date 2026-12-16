@@ -499,6 +499,15 @@ impl PyFile {
 
 #[pymethods]
 impl PyFile {
+    /// (reads, requests, bytes) of the file's source so far; None once closed.
+    fn io_stats(&self) -> Option<(u64, u64, u64)> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(|f| {
+            let s = f.source().stats();
+            (s.reads, s.requests, s.bytes_read)
+        })
+    }
+
     #[getter]
     fn path(&self) -> PyResult<std::ffi::OsString> {
         // a str, which keeps the "//" of a URL (a pathlib.Path would not)
@@ -762,18 +771,11 @@ fn open(
     reader_options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<PyFile> {
     let g = resolver(grids);
-    let http = match reader_options {
-        Some(d) if gulfo::is_url(&path) => Some(http_options(d)?),
-        _ => None,
-    };
-    let mut f = py.detach(|| match (mode, http) {
-        ("r", Some(o)) => {
-            let url = path.to_str().expect("a URL is UTF-8");
-            File::from_source(&path, Arc::new(gulfo::HttpSource::open(url, o).py()?), &g).py()
-        }
-        ("r", None) => File::open(&path, &g).py(),
-        ("a", _) => File::open_append(&path, &g).py(),
-        (m, _) => Err(value_error(format!("mode must be 'r' or 'a', not {m:?}"))),
+    let http = reader_options.map(http_options).transpose()?.unwrap_or_default();
+    let mut f = py.detach(|| match mode {
+        "r" => File::open_with(&path, &g, &http).py(),
+        "a" => File::open_append(&path, &g).py(),
+        m => Err(value_error(format!("mode must be 'r' or 'a', not {m:?}"))),
     })?;
     f.compact_threshold = compact_threshold;
     f.merge_full = merge_full;
@@ -1001,6 +1003,12 @@ impl PyCollection {
         self.inner.member_paths().into_iter().map(|p| p.as_os_str().to_owned()).collect()
     }
 
+    /// (members open, reads, requests, bytes) summed over the members opened so far.
+    fn io_stats(&self) -> (usize, u64, u64, u64) {
+        let (n, s) = self.inner.io_stats();
+        (n, s.reads, s.requests, s.bytes_read)
+    }
+
     fn array_meta(&self, name: &str) -> PyResult<String> {
         let a = self.array(name)?;
         let g = &self.inner.grid;
@@ -1038,20 +1046,33 @@ impl PyCollection {
     }
 }
 
-/// Open a collection index (`.gulfoc`).
+/// Open a collection index (`.gulfoc`); `reader_options` apply to the index and members that
+/// are URLs.
 #[pyfunction]
-#[pyo3(signature = (path, grids=None))]
-fn open_collection(py: Python<'_>, path: PathBuf, grids: Option<PyRef<'_, PyGrids>>) -> PyResult<PyCollection> {
+#[pyo3(signature = (path, grids=None, reader_options=None))]
+fn open_collection(
+    py: Python<'_>,
+    path: PathBuf,
+    grids: Option<PyRef<'_, PyGrids>>,
+    reader_options: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyCollection> {
     let g = resolver(grids);
-    Ok(PyCollection { inner: py.detach(|| Collection::open(&path, g)).py()? })
+    let http = reader_options.map(http_options).transpose()?.unwrap_or_default();
+    Ok(PyCollection { inner: py.detach(|| Collection::open_with(&path, g, http)).py()? })
 }
 
 /// A collection over member files, without an index.
 #[pyfunction]
-#[pyo3(signature = (paths, grids=None))]
-fn collection_of(py: Python<'_>, paths: Vec<PathBuf>, grids: Option<PyRef<'_, PyGrids>>) -> PyResult<PyCollection> {
+#[pyo3(signature = (paths, grids=None, reader_options=None))]
+fn collection_of(
+    py: Python<'_>,
+    paths: Vec<PathBuf>,
+    grids: Option<PyRef<'_, PyGrids>>,
+    reader_options: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyCollection> {
     let g = resolver(grids);
-    Ok(PyCollection { inner: py.detach(|| Collection::from_members(&paths, g)).py()? })
+    let http = reader_options.map(http_options).transpose()?.unwrap_or_default();
+    Ok(PyCollection { inner: py.detach(|| Collection::from_members_with(&paths, g, http)).py()? })
 }
 
 // --- crosswalks -----------------------------------------------------------------------------

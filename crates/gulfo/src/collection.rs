@@ -8,12 +8,12 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::array::Axis;
-use crate::container::{read_manifest, read_record};
+use crate::container::{IoStats, read_manifest, read_record};
 use crate::data::{DType, Data, NdArray, Scalar};
 use crate::error::{Error, Result, format_err, value_err};
 use crate::file::{File, Grids, open_grid};
 use crate::grid::Grid;
-use crate::remote::{join, open_source};
+use crate::remote::{HttpOptions, join, open_source_with};
 use crate::table::{self, ColType, Column, Table, Values};
 
 pub const INDEX_KEY: &str = "collection";
@@ -52,6 +52,8 @@ pub struct Collection {
     members: Vec<Member>,
     from_index: bool,
     grids: Arc<Grids>,
+    /// How the index and members are read when they are URLs.
+    http: HttpOptions,
 }
 
 /// Whether `short`'s values equal the first values of `long`.
@@ -72,11 +74,16 @@ impl Collection {
     /// Open a collection index file, or a plain Gulfo file as a collection of one. The grid
     /// and member files' grids are resolved through `grids`, which keeps the collection's grid.
     pub fn open(path: impl AsRef<Path>, grids: Arc<Grids>) -> Result<Collection> {
+        Collection::open_with(path, grids, HttpOptions::default())
+    }
+
+    /// `open`, reading the index and members with `http` options when they are URLs.
+    pub fn open_with(path: impl AsRef<Path>, grids: Arc<Grids>, http: HttpOptions) -> Result<Collection> {
         let path = path.as_ref();
-        let src = open_source(path)?;
+        let src = open_source_with(path, &http)?;
         let (man, _) = read_manifest(&*src)?;
         let Some(ci) = man.get(INDEX_KEY) else {
-            return Collection::from_members(&[path.to_path_buf()], grids);
+            return Collection::from_members_with(&[path.to_path_buf()], grids, http);
         };
         let mut members = Vec::new();
         for m in ci.get("members").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
@@ -153,19 +160,25 @@ impl Collection {
             Err(e) => return Err(e),
         };
         grids.add(&grid);
-        Ok(Collection { grid, arrays, members, from_index: true, grids })
+        Ok(Collection { grid, arrays, members, from_index: true, grids, http })
     }
 
     /// Open a collection from member files, checking the SPEC §8 rules.
     pub fn from_members(paths: &[PathBuf], grids: Arc<Grids>) -> Result<Collection> {
+        Collection::from_members_with(paths, grids, HttpOptions::default())
+    }
+
+    /// `from_members`, reading members that are URLs with `http` options.
+    pub fn from_members_with(paths: &[PathBuf], grids: Arc<Grids>, http: HttpOptions) -> Result<Collection> {
         if paths.is_empty() {
             return Err(value_err("a collection needs at least one member"));
         }
         let mut grid: Option<Arc<Grid>> = None;
         let mut arrays: Vec<CollectionArray> = Vec::new();
         let mut parts: BTreeMap<String, Vec<(usize, Table)>> = BTreeMap::new();
+        let mut files = Vec::new();
         for (mi, p) in paths.iter().enumerate() {
-            let f = File::open(p, &grids)?;
+            let f = File::open_with(p, &grids, &http)?;
             if matches!(*f.grid, Grid::Subset(_)) {
                 return Err(coll_err(format!("{}: a file on a cell subset cannot be a collection member", p.display())));
             }
@@ -231,16 +244,20 @@ impl Collection {
                 ca.local.extend(0..cat.rows);
                 parts.entry(a.name.clone()).or_default().push((mi, cat));
             }
+            files.push(Arc::new(f));
         }
         for ca in &mut arrays {
             let tables: Vec<Table> = parts.remove(&ca.name).unwrap_or_default().into_iter().map(|(_, t)| t).collect();
             ca.catalog = Table::concat(&tables)?;
         }
-        let members =
-            paths.iter().map(|p| Member { path: p.clone(), footer: None, entries: BTreeMap::new(), file: Mutex::new(None) }).collect();
+        let members = paths
+            .iter()
+            .zip(files)
+            .map(|(p, f)| Member { path: p.clone(), footer: None, entries: BTreeMap::new(), file: Mutex::new(Some(f)) })
+            .collect();
         let grid = grid.unwrap();
         grids.add(&grid);
-        Ok(Collection { grid, arrays, members, from_index: false, grids })
+        Ok(Collection { grid, arrays, members, from_index: false, grids, http })
     }
 
     pub fn array(&self, name: &str) -> Option<&CollectionArray> {
@@ -251,6 +268,19 @@ impl Collection {
         self.members.iter().map(|m| m.path.as_path()).collect()
     }
 
+    /// Members opened so far, and their I/O counters summed (the index's not included).
+    pub fn io_stats(&self) -> (usize, IoStats) {
+        let mut st = IoStats::default();
+        let mut n = 0;
+        for m in &self.members {
+            if let Some(f) = m.file.lock().unwrap().as_ref() {
+                st += f.source().stats();
+                n += 1;
+            }
+        }
+        (n, st)
+    }
+
     /// Open member `mi`; with an index, check it still agrees with what the index recorded.
     fn member_file(&self, mi: usize) -> Result<Arc<File>> {
         let m = &self.members[mi];
@@ -258,7 +288,7 @@ impl Collection {
         if let Some(f) = slot.as_ref() {
             return Ok(f.clone());
         }
-        let f = File::open(&m.path, &self.grids)?;
+        let f = File::open_with(&m.path, &self.grids, &self.http)?;
         if matches!(*f.grid, Grid::Subset(_)) {
             return Err(coll_err(format!("{}: a file on a cell subset cannot be a collection member", m.path.display())));
         }
