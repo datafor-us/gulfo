@@ -986,6 +986,9 @@ impl Array {
 
     /// Read the cross product of per-dimension positions.
     pub fn read_positions(&self, idx: &[Vec<usize>], level: usize) -> Result<NdArray> {
+        if let Some(out) = self.read_box(idx, level)? {
+            return Ok(out);
+        }
         let shape: Vec<usize> = idx.iter().map(Vec::len).collect();
         // zero pages cost nothing until written, and the workers write them in parallel;
         // fill goes only where no chunk has records, unless it is zero already
@@ -993,6 +996,37 @@ impl Array {
         let mut out = NdArray::zeroed(self.dtype, &shape);
         self.gather_into(idx, level, &mut out, &vec![None; idx.len()], zero_fill)?;
         Ok(out)
+    }
+
+    /// `read_positions` when the positions are a box inside one chunk (a pixel, a small
+    /// window, a level of one chunk): the decoded box is the result, with no output to fill
+    /// and copy into. None for any other positions, including invalid ones.
+    fn read_box(&self, idx: &[Vec<usize>], level: usize) -> Result<Option<NdArray>> {
+        if level > self.levels || idx.len() != self.chunks.len() {
+            return Ok(None);
+        }
+        let shape = self.shape(level);
+        let mut coords = Vec::with_capacity(idx.len());
+        let mut region = Vec::with_capacity(idx.len());
+        for ((pos, &n), &c) in idx.iter().zip(&shape).zip(&self.chunks) {
+            let (Some(&lo), Some(&hi)) = (pos.first(), pos.last()) else { return Ok(None) };
+            if hi >= n || lo / c != hi / c || pos.windows(2).any(|w| w[1] != w[0] + 1) {
+                return Ok(None);
+            }
+            coords.push(lo / c);
+            region.push((lo % c, hi % c + 1));
+        }
+        let (base, slices) = self.chunk_records(&coords, level)?;
+        let out = if self.src.remote() && base.is_some() as usize + slices.len() > 1 {
+            // the chunk's records in one merged request
+            let refs: Vec<Ref> = item_refs(base, &slices).collect();
+            let got = self.src.read_many(&refs)?;
+            let got = Fetched { got: refs.into_iter().zip(got).collect(), inner: &*self.src };
+            self.assemble_box(&got, &coords, level, base, &slices, &region)?
+        } else {
+            self.assemble_box(&*self.src, &coords, level, base, &slices, &region)?
+        };
+        Ok(Some(out))
     }
 
     /// Copy the cross product of per-dimension positions `idx` into `out`, which holds fill.

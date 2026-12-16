@@ -459,6 +459,19 @@ def test_http(http_dir, grid_file):
         _same(f["depth"].read().data, want)
         assert len(log) == merged < small
         assert f.io_stats["requests"] == merged + 1  # and the tail read on open
+    # a box inside one chunk with a chunk record and slice records: one merged read for them
+    g = gulfo_reference.RegularGrid("EPSG:4326", [1.0, 0.0, 0.0, 0.0, -1.0, 40.0], (40, 40))
+    with gulfo_reference.create(d / "b.gulfo", g) as f:
+        a = f.create_array("v", "int16", chunks=(1, 32, 32), fill_value=-1)
+        a.append({"k": [1]}, RNG.integers(0, 100, (1, 40, 40)).astype("int16"))
+        a.write(np.full((1, 4, 6), 7, np.int16), entry=0, window_origin=(3, 5))
+        a.write(np.full((1, 5, 2), 9, np.int16), entry=0, window_origin=(5, 8))
+    with gulfo_reference.open(d / "b.gulfo") as fa, gulfo.open(url + "b.gulfo", reader_options={"tail": 64, "cache": 0}) as fb:
+        _same(fb["v"].read(window=(35, 40, 35, 40)).data, fa["v"].read(window=(35, 40, 35, 40)).data)  # reads the pages
+        for w in ((2, 12, 4, 14), (6, 7, 8, 9), (0, 32, 0, 32)):
+            log.clear()
+            _same(fb["v"].read(window=w).data, fa["v"].read(window=w).data)
+            assert len(log) == 1, log
     with pytest.raises(ValueError):
         gulfo.open(url + "r.gulfo", "a")
     with pytest.raises(ValueError):

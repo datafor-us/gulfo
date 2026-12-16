@@ -15,6 +15,7 @@ import time
 
 class RangeHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive
+    disable_nagle_algorithm = True  # paced writes must not wait for delayed ACKs
     latency = 0.0
     rate = 0.0  # bytes per second per request (0: unlimited)
     log = None  # list to append (path, range) to, for tests
@@ -61,14 +62,18 @@ class RangeHandler(http.server.SimpleHTTPRequestHandler):
         with open(path, "rb") as fh:
             fh.seek(start)
             left = end - start + 1
+            # pace the data, not the connection: each piece goes out when the rate allows it,
+            # so the last byte leaves at size / rate and the connection is free for the
+            # next request then (sleeping after a write instead would hold it longer, as
+            # the client receives the bytes at once on a local connection)
             t0, sent = time.perf_counter(), 0
             while left:
-                b = fh.read(min(left, 1 << 20))
-                self.wfile.write(b)
-                left -= len(b)
+                b = fh.read(min(left, 1 << 16))
                 sent += len(b)
                 if self.rate:
                     time.sleep(max(0.0, t0 + sent / self.rate - time.perf_counter()))
+                self.wfile.write(b)
+                left -= len(b)
 
 
 def serve(directory, port=0, latency_ms=0.0, log=None, mb_per_s=0.0):

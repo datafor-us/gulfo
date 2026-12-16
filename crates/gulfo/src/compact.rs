@@ -276,17 +276,65 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
         }
     }
     // chunks of every level; chunks selected for merging are rebuilt (base + slices, every
-    // pipeline) after the copied chunks of their entry chunk (§4.2)
-    let mut out: Vec<Vec<Vec<PageState>>> = Vec::new();
+    // pipeline) after the copied chunks of their entry chunk (§4.2). One pool rebuilds the
+    // chunks of every page, level and array, so small levels don't leave workers idle; its
+    // ordered sink copies a page's other chunks and then writes its rebuilt ones, in page order
+    struct PageJob<'p> {
+        ai: usize,
+        lv: usize,
+        e: usize,
+        p: Page,
+        merged: &'p [usize],
+        mset: HashSet<usize>,
+        shape: Vec<usize>,
+    }
+    enum Job {
+        Page(usize),
+        Chunk(usize, usize, Vec<usize>, Option<Ref>),
+    }
+    enum Done {
+        Page(usize),
+        Chunk(usize, Rebuilt),
+    }
+    let mut todo: Vec<PageJob> = Vec::new();
     for (ai, a) in s.arrays.iter().enumerate() {
-        let mut levels = Vec::new();
         for lv in 0..=a.levels {
             let shape: Vec<usize> = a.n_chunks(lv)[1..].to_vec();
-            let mut per = Vec::new();
             for (e, p) in pages(a, lv)?.into_iter().enumerate() {
-                let mut c = p.c.clone();
-                let merged = &plan.merge_keys[&(ai, lv, e)];
-                let mset: HashSet<usize> = merged.iter().copied().collect();
+                let merged = plan.merge_keys[&(ai, lv, e)].as_slice();
+                if !merged.is_empty() && a.pipelines.is_none() {
+                    return Err(format_err(format!("array {:?} has no pipelines", a.name)));
+                }
+                todo.push(PageJob { ai, lv, e, p, merged, mset: merged.iter().copied().collect(), shape: shape.clone() });
+            }
+        }
+    }
+    let mut cs: Vec<Vec<u64>> = todo.iter().map(|j| j.p.c.clone()).collect();
+    let rebuild = |job: Job| -> Result<Done> {
+        let (pi, k, coords, base) = match job {
+            Job::Page(pi) => return Ok(Done::Page(pi)),
+            Job::Chunk(pi, k, coords, base) => (pi, k, coords, base),
+        };
+        let j = &todo[pi];
+        let (a, lv, p) = (&s.arrays[j.ai], j.lv, &j.p);
+        let pipelines = a.pipelines.as_deref().unwrap_or_default(); // checked above
+        let block = a.assemble(&coords, lv, base, &p.slices(&coords))?;
+        if a.is_all_fill(&block) {
+            return Ok(Done::Chunk(pi, (k, coords, None)));
+        }
+        if a.codec_selection == Selection::Ranked
+            && let Some((i, per_value)) = hint(src, a, lv, p, &coords, &j.mset, &j.shape)?
+            && let Some(b) = codecs::encode(&block.data, &block.shape, &pipelines[i])?
+            && b.len() as f64 <= HINT_SLACK * per_value * block.len() as f64
+        {
+            return Ok(Done::Chunk(pi, (k, coords, Some((i, b)))));
+        }
+        Ok(Done::Chunk(pi, (k, coords, Some(encode_best(&block.data, &block.shape, pipelines, a.codec_selection)?))))
+    };
+    let sink = |done: Done| -> Result<()> {
+        match done {
+            Done::Page(pi) => {
+                let (c, mset) = (&mut cs[pi], &todo[pi].mset);
                 for i in 0..c.len() / 2 {
                     if c[2 * i + 1] > 0 && c[2 * i] >= cut && !mset.contains(&i) {
                         let off = c[2 * i];
@@ -295,59 +343,44 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
                         c[2 * i + 1] = r.length;
                     }
                 }
-                let mut rows = p.rows.clone();
-                if !merged.is_empty() {
-                    let pipelines = a.pipelines.as_deref().ok_or_else(|| format_err(format!("array {:?} has no pipelines", a.name)))?;
-                    // chunks are rebuilt and encoded on the workers and written in order
-                    let jobs: Vec<(usize, Vec<usize>, Option<Ref>)> = merged
-                        .iter()
-                        .map(|&k| {
-                            let mut coords = vec![e];
-                            coords.extend(unravel(k, &shape));
-                            (k, coords, (c[2 * k + 1] != 0).then(|| Ref::new(c[2 * k], c[2 * k + 1])))
-                        })
-                        .collect();
-                    let rebuild = |(k, coords, base): (usize, Vec<usize>, Option<Ref>)| -> Result<Rebuilt> {
-                        let block = a.assemble(&coords, lv, base, &p.slices(&coords))?;
-                        if a.is_all_fill(&block) {
-                            return Ok((k, coords, None));
-                        }
-                        if a.codec_selection == Selection::Ranked
-                            && let Some((i, per_value)) = hint(src, a, lv, &p, &coords, &mset, &shape)?
-                            && let Some(b) = codecs::encode(&block.data, &block.shape, &pipelines[i])?
-                            && b.len() as f64 <= HINT_SLACK * per_value * block.len() as f64
-                        {
-                            return Ok((k, coords, Some((i, b))));
-                        }
-                        Ok((k, coords, Some(encode_best(&block.data, &block.shape, pipelines, a.codec_selection)?)))
-                    };
-                    let write = |(k, coords, enc): Rebuilt| {
-                        let r = match enc {
-                            None => Ref::new(0, 0),
-                            Some((i, b)) => {
-                                let c32: Vec<u32> = coords.iter().map(|&x| x as u32).collect();
-                                w.write_record(b"CHNK", &chunk_payload(a.id, lv as u8, &c32, i as u8, &b))?
-                            }
-                        };
-                        c[2 * k] = r.offset;
-                        c[2 * k + 1] = r.length;
-                        Ok(())
-                    };
-                    crate::pool::ordered(a.workers, rebuild, write, |push| jobs.into_iter().try_for_each(push))?;
-                    let wd = p.width();
-                    rows = p
-                        .rows
-                        .chunks_exact(wd)
-                        .zip(p.keys(&shape))
-                        .filter(|(_, k)| !mset.contains(k))
-                        .flat_map(|(r, _)| r.to_vec())
-                        .collect();
-                }
-                per.push((p, c, rows));
             }
-            levels.push(per);
+            Done::Chunk(pi, (k, coords, enc)) => {
+                let (a, lv) = (&s.arrays[todo[pi].ai], todo[pi].lv);
+                let r = match enc {
+                    None => Ref::new(0, 0),
+                    Some((i, b)) => {
+                        let c32: Vec<u32> = coords.iter().map(|&x| x as u32).collect();
+                        w.write_record(b"CHNK", &chunk_payload(a.id, lv as u8, &c32, i as u8, &b))?
+                    }
+                };
+                cs[pi][2 * k] = r.offset;
+                cs[pi][2 * k + 1] = r.length;
+            }
         }
-        out.push(levels);
+        Ok(())
+    };
+    let workers = s.arrays.iter().map(|a| a.workers).max().unwrap_or(1);
+    crate::pool::ordered(workers, rebuild, sink, |push| {
+        for (pi, j) in todo.iter().enumerate() {
+            push(Job::Page(pi))?;
+            for &k in j.merged {
+                let mut coords = vec![j.e];
+                coords.extend(unravel(k, &j.shape));
+                let c = &j.p.c; // merged chunks are not copied, so their refs are unchanged
+                push(Job::Chunk(pi, k, coords, (c[2 * k + 1] != 0).then(|| Ref::new(c[2 * k], c[2 * k + 1]))))?;
+            }
+        }
+        Ok(())
+    })?;
+    let mut out: Vec<Vec<Vec<PageState>>> = s.arrays.iter().map(|a| (0..=a.levels).map(|_| Vec::new()).collect()).collect();
+    for (j, c) in todo.into_iter().zip(cs) {
+        let rows = if j.merged.is_empty() {
+            j.p.rows.clone()
+        } else {
+            let wd = j.p.width();
+            j.p.rows.chunks_exact(wd).zip(j.p.keys(&j.shape)).filter(|(_, k)| !j.mset.contains(k)).flat_map(|(r, _)| r.to_vec()).collect()
+        };
+        out[j.ai][j.lv].push((j.p, c, rows));
     }
     // then the remaining slices of every level: what is still filling goes last, so the next
     // compaction's tail can start after the chunks written now
