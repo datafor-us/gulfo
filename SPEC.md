@@ -32,6 +32,8 @@ A grid defines a fixed, ordered set of **cells**. Every array in a file is store
 - *Regular:* level `k` has shape `ceil(H / 2^k) × ceil(W / 2^k)`, and each cell covers a 2×2 block of level `k-1` cells, as in COG.
 - *Irregular:* level `k` is itself an irregular cell set, defined in the grid as a **parent** array that maps every level `k-1` cell to one level `k` cell, plus geometry for each level `k` cell. Overview cells are part of the grid definition, so every array on the grid shares them and an external grid file (§1.5) carries them.
 
+Wherever the format records a number of `levels` (a grid, an array's overview, a collection index, a library record), it is `L`, the number of overview levels above level 0. A grid with `"levels": 3` has levels 0, 1, 2 and 3, and an irregular grid's `levels` list has one element per overview level.
+
 ### 1.2 Arrays
 
 An array is an N-dimensional block of values with dimensions
@@ -48,9 +50,13 @@ Example: flood damage for one run, five asset types and six decades on 100,000 p
 
 Each array has one **dtype** (`int8|16|32|64`, `uint8|16|32|64`, `float32|64`, `bool`) and a **fill value**. Cells that are missing, masked out, or in chunks that were never written read back as the fill value.
 
+**NaN is never data.** In a float array, a NaN value means "no value" whatever the fill value is: coverage (§2.4), overviews (§1.6) and projection (§3.9) treat it as they treat the fill value. NaN values are still stored bit-exactly.
+
+**Names.** Array names, axis names, catalog column names and table column names are non-empty UTF-8 strings in Unicode Normalization Form C, without control characters (U+0000–U+001F and U+007F–U+009F). They are case-sensitive and compared byte for byte. Axis names MUST NOT be `entry`, `y`, `x` or `cell`, and catalog column names MUST NOT start with `__`, which the collection index uses (§8.2). Names within one table, and the axes of one array, MUST be unique.
+
 ### 1.3 Catalog
 
-The catalog is a table with exactly one row per entry, where row `i` describes entry `i`. Its columns are the dimensions that identify an entry, of any table column type (integer, float, string, date, …; §2.5). The format does not reserve column names. The catalog is stored as a table BLOB (§2.5, §4.5). Readers SHOULD load the whole catalog when a file is opened; catalogs are small (one row per entry, not per cell or axis position). Catalog column names MUST differ from the array's axis names, so a selection like `scenario_id=7, calendar_year=2050` is unambiguous.
+The catalog is a table with exactly one row per entry, where row `i` describes entry `i`. Its columns are the dimensions that identify an entry, of any table column type (integer, float, string, date, …; §2.5). The format reserves only names that start with `__` (§1.2). The catalog is stored as a table BLOB (§2.5, §4.5). Readers SHOULD load the whole catalog when a file is opened; catalogs are small (one row per entry, not per cell or axis position). The catalog is append-only: once committed, a row never changes, so entry `i` keeps its meaning and streaming readers (§7) see every row once. Catalog column names MUST differ from the array's axis names, so a selection like `scenario_id=7, calendar_year=2050` is unambiguous.
 
 **Catalog column or axis?** A dimension SHOULD be an axis when (1) its values are shared by the entries and known up front, or extended only at the end; (2) nearly every entry has data for every value, independent of the other catalog columns; (3) the values measure the same quantity in the same units (different variables are separate arrays); and (4) reads slice across it, such as time series or all asset types at one cell. Everything else, such as run identifiers, scenarios and sparse combinations, belongs in the catalog.
 
@@ -64,6 +70,8 @@ An axis is a name, a one-column table (§2.5) of **values** (integers, dates, ti
 - An **unsorted** (categorical) axis has unique values in any order, selected by value. It can be extended with any new values.
 
 Extending an axis appends values at the end and never moves existing positions, so chunks already written stay valid (§2.3, §4.2).
+
+Axis values have no nulls, and float axes have no NaN. Values compare as numbers (integers, floats, and the counts of dates, timestamps and durations, §2.5), or byte by byte as unsigned bytes for strings (in UTF-8) and binaries. Uniqueness uses the same comparison, so a float axis can't hold both -0.0 and +0.0.
 
 ### 1.5 External grids and cell subsets
 
@@ -85,6 +93,11 @@ An array MAY store overview levels `1..L` (up to the grid's number of levels). O
 | `nearest` | the first valid child in the order upper-left, upper-right, lower-left, lower-right | the valid child with the largest area |
 
 A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer, ties to even.
+
+So that two writers store the same overviews:
+
+- *Ties.* On a regular grid, `mode` picks, among the most frequent values, the one that comes first in the child order of `nearest`. On an irregular grid, `mode` picks the smallest of the values with the largest total area, and `nearest` the child with the lowest storage index among those with the largest area.
+- *Arithmetic.* `mean` and `sum` are computed in float64, adding children in child order (upper-left to lower-right, or storage order). Writers MAY add them in another order, such as pairwise, which can change the last bits of float results; `decimals` (below) removes such differences in practice. Integer results are rounded as above, then clamped to the range of the dtype, so a `sum` that overflows its dtype stores the dtype's minimum or maximum. Writers SHOULD give `sum` arrays a dtype wide enough for the sums of the top level. Integers beyond 2^53 lose precision in float64.
 
 Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. A result of -0 is stored as +0, so `decimal` (§5) needn't mask it. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data; the reference writer uses the `decimal` exponent (§5) it detects in the first data written. Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 6.9 MB, because `decimal` then applies to them as it does to level 0. Lossless codecs can't recover this, since the low bits of an exact mean are effectively random: re-encoding each exact overview chunk with the smallest of the default pipelines and three extra ones (`xor` then `pcodec`; `pcodec` at level 12; `xor`, byte `shuffle` and `zstd` at level 19) gave 28.0 MB (`benchmarks/daily_figures.py`). So the format rounds rather than adding overview-specific pipelines.
 
@@ -123,6 +136,10 @@ Storing the overlap area rather than a fraction keeps both fractions: a pair's s
 
 All binary integers and floats (headers, records, BLOBs, and the `bytes` serializer of §5) are **little-endian**, and floats are IEEE 754. Nothing depends on the machine that wrote a file: its byte order, word size or alignment.
 
+**CRC-32** everywhere in this specification (records, the header, the compaction journal, collection indexes) is CRC-32/ISO-HDLC, the CRC of zlib, gzip and PNG: polynomial `0x04C11DB7` in reflected form (`0xEDB88320`), initial value and final XOR `0xFFFFFFFF`. The CRC of the ASCII bytes `123456789` is `0xCBF43926`. It is in the standard library of most languages (Python's `zlib.crc32`, Java's `java.util.zip.CRC32`, Go's `hash/crc32.ChecksumIEEE`).
+
+**Zstandard** data (the `FOOT` payload, table headers, `decimal` side data and the `zstd` step of §5) is exactly one Zstandard frame ([RFC 8878](https://www.rfc-editor.org/rfc/rfc8878)), with no dictionary and nothing before or after it, such as skippable frames. Writers SHOULD record the content size in the frame header.
+
 ### 2.1 Header
 
 | Offset | Size | Field |
@@ -155,13 +172,13 @@ Everything after the header is a sequence of records:
 |---|---|---|
 | `GRID` | UTF-8 JSON grid definition (§3) | grid; refers to earlier BLOBs |
 | `BLOB` | opaque bytes | grid geometry, masks, parent maps, catalogs, index pages |
-| `SCHM` | UTF-8 JSON array definition (§4) | declares an array before any of its chunks |
+| `SCHM` | UTF-8 JSON array definition (§2.4, §7) | declares an array before any of its chunks |
 | `CATL` | `u16` array id, `u64` first entry, table payload (§2.5) | catalog rows for streaming readers |
 | `CHNK` | chunk key + encoded chunk (§2.3) | data |
 | `SLCE` | chunk key + box + encoded box (§2.3) | part of a chunk, until compaction merges it (§4.2) |
 | `FOOT` | zstd-compressed UTF-8 JSON manifest (§2.4) | index of the file |
 
-Readers MUST skip record types they don't recognize (§2.6). BLOBs and other records are referenced by `{"offset": o, "length": n}`, where `o` is the absolute offset of the record header and `n` is the full record length (16 + payload length). Every referenced item can therefore be fetched with one read. A JSON object with exactly the keys `offset` and `length`, both integers, is always such a reference, wherever it appears in the file's JSON (§2.6).
+Readers MUST skip record types they don't recognize (§2.6). BLOBs and other records are referenced by `{"offset": o, "length": n}`, where `o` is the absolute offset of the record header and `n` is the full record length (16 + payload length). Every referenced item can therefore be fetched with one read. Record headers have no checksum of their own, so a reader that follows a reference MUST check that the record there has the type the reference calls for (`BLOB` for a table, for example) and that 16 plus its payload length equals the reference's `length`, and MUST report a mismatch as an error. A JSON object with exactly the keys `offset` and `length`, both integers, is always such a reference, wherever it appears in the file's JSON (§2.6).
 
 ### 2.3 Chunk records
 
@@ -222,6 +239,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
       "coverage": {"offset": 500, "length": 40},
       "pipelines": [[{"name": "decimal", "exponent": 4, "mask": true}, {"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}],
                     [{"name": "bytes"}, {"name": "zstd", "level": 5}]],
+      "codec_selection": "ranked",
       "overview": {"method": "mean", "levels": 3, "decimals": 4},
       "index": [{"offset": 789, "length": 61}, ...],
       "attrs": {}
@@ -231,7 +249,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 }
 ```
 
-- `fill_value` is a JSON number, one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`, or `null` for no fill value. Without a fill value, positions never written read as zero (`false` for `bool`), values at masked-out cells of a regular grid are stored as written, and overviews treat every value at an existing cell as valid.
+- `fill_value` is a JSON number, one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"` (float dtypes), `true` or `false` (`bool`), or `null` for no fill value. For `int64` and `uint64` it MAY also be a string of decimal digits with an optional leading `-`, and writers MUST use that form for values outside ±2^53, which many JSON parsers can't hold exactly. The value MUST be representable in the dtype. Without a fill value, positions never written read as zero (`false` for `bool`), values at masked-out cells of a regular grid are stored as written, and overviews treat every value at an existing cell as valid.
 - `format` is always `"gulfo"`. `version` is `[major, minor]`, as in the header (§2.6).
 - `uuid`, `generation`, `created_by` and `written_by` identify the file and its history. Writers MUST write them.
   - `uuid` identifies the file: a random UUID ([RFC 9562](https://www.rfc-editor.org/rfc/rfc9562), version 4 or 7) in lowercase hyphenated form, chosen when the file is created. Every later commit keeps it, including compaction (§4.3), and so does copying the file. Software that writes a new file from another file's content (a cell subset, a conversion, a query response) MUST choose a new one. A writer MAY take the UUID from its caller, so that tests can write identical files.
@@ -276,7 +294,7 @@ Each part is a 1-D array encoded with a pipeline (§5) and stored as `[byte leng
 
 The parts of a group are, in order:
 
-1. **validity**, only when `"nulls": true`: a `uint8` bit array of one bit per row of the group, 1 = valid, most significant bit first, padded to a whole byte (like the mask of `decimal` in §5);
+1. **validity**, only when `"nulls": true`: a `uint8` bit array of one bit per row of the group, 1 = valid, most significant bit first, padded with zeros to a whole byte (like the mask of `decimal` in §5);
 2. the **values** for the column's type:
    - `bool`: `uint8` 0 or 1, one per row;
    - `int8` … `int64`, `uint8` … `uint64`, `float32`, `float64`: one value per row;
@@ -310,7 +328,7 @@ Because part sizes are in the header, a reader can fetch a subset of columns (an
 
 A suffix `_i` stands for one column per dimension `i` in the order of the array's `dims` (§2.4), numbered from 0 for `entry`. Readers find columns by name and MUST reject a table that lacks one of these or gives it another type. They ignore other columns, so a later version can add some, such as statistics in chunk index pages. Such a feature goes in the `write` list of the array's `requires` (§2.6), since a writer that doesn't know it would rewrite pages without the columns. Writers choose the pipelines as for any table; `delta` and `pcodec` suit the increasing offsets of the indexes. The topology `arcs` BLOB (§3.5) keeps its own layout, since its two arrays have different lengths.
 
-**Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.69 MB in this encoding (in row groups of 8,192 cells) against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 12 ms against 11 ms (7 ms as one group). All six levels take 3.01 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
+**Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.69 MB in this encoding (in row groups of 8,192 cells) against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 12 ms against 11 ms (7 ms as one group). All six levels (0–5) take 3.01 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
 
 ### 2.6 Compatibility and extensions
 
@@ -459,7 +477,7 @@ The geometry of an overview cell is for **display**; the `area` column always ho
 3. runs a coverage clean with gap width `2·tol`, which gives the dropped areas to the neighbour with the longest shared border;
 4. runs a coverage simplification with tolerance `tol = sqrt(mean cell area) / 50`, which simplifies each shared boundary once, so neighbours stay matched.
 
-On the synthetic 100,000-polygon grid this gives valid coverages at all six levels. The top level has 40 cells, 3,105 vertices and 1.3% area displacement (the area of the symmetric difference from the union of the cell's level-0 cells). An overview cell whose generalized geometry vanishes (all its parts were slivers) has null geometry but keeps its area.
+On the synthetic 100,000-polygon grid this gives valid coverages at all six levels (0–5). The top level has 40 cells, 3,105 vertices and 1.3% area displacement (the area of the symmetric difference from the union of the cell's level-0 cells). An overview cell whose generalized geometry vanishes (all its parts were slivers) has null geometry but keeps its area.
 
 *Polygon grids.* The reference writer takes the union of its children's geometry, applies a morphological closing (buffer by `+tol` then `-tol`) and simplifies with tolerance `tol = sqrt(mean cell area at that level) / 50`. The closing removes slivers, small parts and holes, which otherwise dominate the vertex count of coarse levels. On the same grid it cut the five overview levels from 3.35 MB to 2.55 MB, and the 40-cell top level from 0.41 MB to 0.02 MB. As a result, polygon-grid overview cells MAY overlap slightly and need not tile exactly.
 
@@ -473,7 +491,7 @@ A **coverage** is a set of polygons that don't overlap and whose shared boundari
 
 **Cleaning.** Polygon layers are often *not* valid coverages: editing leaves cells slightly out of line with their neighbours, and slivers overlapping them. Making them valid is a **preprocessing** step done before the dataset is created, and its output becomes the canonical grid. The reference implementation (`clean_coverage`) runs GEOS `CoverageCleaner`, which gives overlaps and narrow gaps to the neighbour with the longest shared border, then snaps to `quantum`. In a synthetic test, the 100,000-polygon grid with 0.5% of its cells shifted by 5–50 cm and 100 slivers of under 1 m² added has 2,224 cells with mismatched edges. Cleaning leaves the boundaries of over 95% of the cells unchanged. The 100 slivers (0.04–0.92 m²) vanish; vanished cells are kept as cells with no geometry, so their ids stay valid.
 
-**Sizes.** Shared boundaries are stored once (here 2.23 million vertices against 3.95 million in independent polygons), and integer deltas compress well. On the synthetic 100,000-cell grid (6 levels) the grid file shrinks from 23.8 MB with `polygons` to 11.4 MB; level-0 arcs are 7.1 MB, about 3.2 bytes per vertex. A synthetic 2,000-cell grid shrinks from 2.85 MB to 0.92 MB. Decoding all of the larger grid's level 0 to shapely takes about 0.44 s.
+**Sizes.** Shared boundaries are stored once (here 2.23 million vertices against 3.95 million in independent polygons), and integer deltas compress well. On the synthetic 100,000-cell grid (levels 0–5) the grid file shrinks from 23.8 MB with `polygons` to 11.4 MB; level-0 arcs are 7.1 MB, about 3.2 bytes per vertex. A synthetic 2,000-cell grid shrinks from 2.85 MB to 0.92 MB. Decoding all of the larger grid's level 0 to shapely takes about 0.44 s.
 
 ### 3.6 Fingerprint
 
@@ -654,15 +672,19 @@ All codecs are **lossless**. An array declares a list of **pipelines**. Each chu
 
 Decoding runs the steps in reverse.
 
-| Step | Phase | Parameters | Notes |
-|---|---|---|---|
-| `decimal` | a→a | `exponent` e, `mask` (`true`, or `false` when absent) | float → int64 as `round(v·10^e)`. **Conditional**: the encoder MUST refuse the chunk unless every value round-trips bit-exactly through the stored int64 (this refuses -0.0) and is finite. With `"mask": true`, NaN and -0.0 are allowed too (see below). The decoder computes `int / 10^e` in float64, then casts to the array dtype. |
-| `delta` | a→a | `axis` | integer difference along a chunk axis (first element kept) |
-| `xor` | a→a | `axis` | float → unsigned integer of the same width: XOR of the float bit pattern with the previous element's along the axis (first element kept). The serializer receives the unsigned integers. |
-| `bytes` | a→b | | raw little-endian C-order bytes |
-| `pcodec` | a→b | `level` | [pcodec](https://github.com/pcodec/pcodec) standalone format |
-| `zstd` | b→b | `level` | Zstandard frame |
-| `shuffle` | b→b | `element_size` (2, 4 or 8) | Byte shuffle: with n = ⌊len / s⌋ elements of s bytes, output byte k·n + i is byte k of element i. Trailing bytes that don't make a whole element are copied unchanged, so the output has the input's length. |
+| Step | Phase | Input | Parameters | Notes |
+|---|---|---|---|---|
+| `decimal` | a→a | float32, float64 | `exponent` e, an integer from 0 to 22; `mask` (`true`, or `false` when absent) | float → int64 as `round(v·10^e)`, with 10^e exact in float64 and ties rounded to even. **Conditional**: the encoder MUST refuse the chunk unless every value is finite, rounds to an integer of magnitude below 2^53, and round-trips bit-exactly through it (this refuses -0.0). With `"mask": true`, NaN and -0.0 are allowed too (see below). The decoder converts the int64 to float64 (exactly), divides by 10^e in float64, then casts to the array dtype, rounding to nearest, ties to even. |
+| `delta` | a→a | integers | `axis` | difference with the previous element along a chunk axis (first element kept), wrapping modulo 2^bits in the input dtype as two's-complement arithmetic does; the decoder takes the wrapping running sum |
+| `xor` | a→a | float32, float64 | `axis` | float → unsigned integer of the same width: XOR of the float bit pattern with the previous element's along the axis (first element kept). The serializer receives the unsigned integers. |
+| `bytes` | a→b | any | | raw little-endian C-order bytes; `bool` values are one byte each, 0 or 1, and decoders MUST reject other bytes |
+| `pcodec` | a→b | 16-, 32- and 64-bit integers and floats | `level` | the values in C order as one [pcodec](https://github.com/pcodec/pcodec) standalone stream, in the format of pcodec 1.x, whose number type MUST match the input. Decoders MUST reject a stream whose format version they don't support. |
+| `zstd` | b→b | bytes | `level` | one Zstandard frame (§2) |
+| `shuffle` | b→b | bytes | `element_size` (2, 4 or 8) | Byte shuffle: with n = ⌊len / s⌋ elements of s bytes, output byte k·n + i is byte k of element i. Trailing bytes that don't make a whole element are copied unchanged, so the output has the input's length. Writers normally use the size of the serialized elements, but any size decodes. |
+
+A step's input is the output of the step before it: the array's dtype for the first step, int64 after `decimal`, an unsigned integer after `xor`. `axis` is a dimension of that array (0 for a table part). A pipeline whose steps don't accept their input is invalid, and writers MUST NOT declare one. Parameters such as `level` matter only to the encoder.
+
+**Core and extension steps.** Every step but `pcodec` is defined completely here and is simple to implement in any language: these are the **core** steps. `pcodec` is an **extension** step: its stream format is defined by its own specification and has one implementation (in Rust, with bindings for Python and other languages). A full reader supports every step. A **core reader**, such as one written in a language without pcodec, supports only the core steps and treats `pcodec` as an unsupported step (§2.6), so it still reads the chunks and table parts encoded without it. A writer MAY restrict itself to core steps, in pipelines and tables alike, to write files that core readers can read whole. Nothing in a file records such a choice, and a later writer that appends to the file MAY use `pcodec`. The topology `arcs` BLOB (§3.5) requires `pcodec`, so such files on irregular grids use the `polygons` encoding or an external grid. A step added later whose format is defined elsewhere is an extension step too, and this specification will pin it to a versioned specification of that format.
 
 There is no Blosc step. Blosc frames carry their own block size, thread and codec settings, which every reader would have to implement or link. On synthetic chunks (`benchmarks/raster_figures.py`), `shuffle` followed by `zstd` came within 0.3% of Blosc's byte shuffle with zstd at the same level. Bit shuffle was dropped as well: it beat byte shuffle on integer data after `delta` and lost on a float field, but the smallest default pipeline was 19-59% smaller than the better of the two Blosc variants on every data set.
 
@@ -674,7 +696,7 @@ A step with a name or parameter that a reader doesn't recognize is unsupported, 
 
 **Side data.** A filter step can carry side data alongside its array. The encoded chunk then starts with one `[u32 length][bytes]` block per such step, in pipeline order. The serializer and compressor output follows. Only `decimal` with `"mask": true` has side data in 0.1:
 
-- The side data is a zstd frame holding the positions of NaN and -0.0 as a bit array: C order, most significant bit first, padded to a whole byte. It has length 0 when the chunk has neither.
+- The side data is a zstd frame holding the positions of NaN and -0.0 as a bit array: one bit per value of the encoded array (a chunk, a slice's box or a table part) in C order, 1 at NaN and -0.0, most significant bit first, as one stream padded with zeros to a whole byte. It has length 0 when the chunk has neither.
 - At a masked position the encoder stores 0 for NaN and 1 for -0.0, before the remaining steps run. The decoder restores NaN or -0.0 from that value, and MUST reject any other value under the mask.
 - The encoder MUST refuse a chunk with a NaN whose bit pattern isn't the canonical quiet NaN (`0x7FC00000` for float32, `0x7FF8000000000000` for float64), because the decoder restores exactly that pattern. Such chunks fall through to another pipeline, so they are still stored losslessly.
 - Infinities are refused as before.
@@ -685,11 +707,11 @@ Why it matters: full-size axis chunks pad the last time chunk with NaN, which us
 
 ## 6. Write protocol and integrity
 
-- Records are only ever appended, never modified in place, except for the header's footer pointer (24 bytes) and an in-place tail rewrite with a journal (§4.3).
-- To commit, the writer writes the FOOT record, whose manifest has the next `generation` (§2.4), and the trailer, flushes them to stable storage, then rewrites the header's footer pointer.
+- Records are only ever appended, never modified in place, except for the header's footer pointer (20 bytes) and an in-place tail rewrite with a journal (§4.3).
+- To commit, the writer writes the FOOT record, whose manifest has the next `generation` (§2.4), and the trailer, flushes them to stable storage, then rewrites the header's footer pointer (offset, length and CRC, 20 bytes in one write) and flushes it. The commit is durable once that flush completes.
 - A file whose trailer is missing or doesn't match the header is still valid up to the header's footer. Writers resuming such a file MUST truncate it to the end of that footer's trailer first. For a file with a zero footer pointer, that footer is the one readers locate (§2.1).
 - Readers MUST check the CRC-32 of every record they read whole, and MUST report a mismatch as an error instead of returning the record's data. A partial table read (§2.5) is the only exception.
-- Readers MUST reject a file whose major version they don't support or whose header and manifest major versions differ (§2.6), and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes, and MUST reject a file with a required flag bit set that they don't support (§2.6).
+- Readers MUST reject a file whose major version they don't support or whose header and manifest major versions differ (§2.6). If the header's footer pointer lies past the end of the file, doesn't locate a `FOOT` record, or locates one whose payload CRC isn't the header's, the header write may have been torn by a crash: readers MUST NOT use that footer, and SHOULD locate the footer from the trailer instead, as for a zero pointer (§2.1). A reader that finds no committed footer either way rejects the file. Readers MUST ignore the reserved header bytes, and MUST reject a file with a required flag bit set that they don't support (§2.6).
 
 The `conformance/` directory holds files that exercise this specification, with the values a reader must decode from them and the files it must reject.
 
@@ -755,7 +777,7 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
   ],
   "arrays": {
     "elev": {
-      "signature": {"dtype": "int32", "fill_value": "-2147483648",
+      "signature": {"dtype": "int32", "fill_value": -2147483648,
                     "catalog": [["run_id", "int64"], ["scenario_id", "int64"]],
                     "axes": [["calendar_year", "int16", true]]},
       "levels": 7,
@@ -766,7 +788,7 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
 }
 ```
 
-- `signature` is what members must share (§8.1): the array's dtype, its `fill_value` (§2.4) as JSON text (`"-2147483648"`, `"\"NaN\""` or `"null"`), the catalog's column names and table types (§2.5), and each axis as `[name, dtype, sorted]`.
+- `signature` is what members must share (§8.1): the array's dtype, its `fill_value` as in the manifest (§2.4), the catalog's column names and table types (§2.5), and each axis as `[name, dtype, sorted]`. Two fill values match when they are the same value of the dtype (`NaN` matches `NaN`, and a decimal-string `int64` fill matches the number it spells), or both are `null`.
 - `catalog` is the union catalog in collection entry order. It has two extra columns: `__member` (index into `members`) and `__entry` (the entry index within that member).
 - `axes` holds the collection's axis values (the longest member's, for sorted axes).
 - `footer` records each member's committed footer pointer and crc (from its header) when the index was written, and `uuid` and `generation` its manifest's (§2.4).
@@ -797,6 +819,7 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
     {"href": "stage/annual.gulfo", "kind": "file",    // or "collection" (a collection index, §8.2)
      "title": "Stage", "description": "...",         // from the manifest attrs, if present
      "grid": "sha256:...", "attrs": {...},
+     "subset_cells": 420,                           // only for a file on a cell subset (§1.5)
      "arrays": {
        "stage": {"dtype": "float32", "fill_value": "NaN", "dims": ["entry", "year", "y", "x"],
                  "entries": 5, "entries_with_data": 5, "levels": 6, "attrs": {"units": "m"},
@@ -855,6 +878,8 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Unknown enumeration values (§2.6): a table of each extensible value set and what software does with a value it doesn't support.
 - Pipelines can be appended to an array that already has chunks (§5), with an optional `fallback` index for writers.
 - Version semantics (§2.6): the major version marks incompatible changes and is checked in both header and manifest; the minor version is informational once the format reaches 1.0.
+- Implementation details pinned down: the CRC-32 variant and single Zstandard frames (§2), each codec step's input types, rounding, wrapping and format version (§5), bit-array padding, the meaning of `levels` (§1.1), tie-breaks and arithmetic of overviews (§1.6), name rules, NaN as never data, append-only catalogs, axis ordering (§1.2–§1.4), string fill values for 64-bit integers (§2.4), reference checks (§2.2) and torn header writes (§6).
+- Core and extension codec steps (§5): `pcodec` is an extension, which core readers do without.
 
 ### Open questions
 
