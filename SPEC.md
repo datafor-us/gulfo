@@ -130,7 +130,7 @@ All binary integers and floats (headers, records, BLOBs, and the `bytes` seriali
 | 0 | 8 | magic `47 55 4C 46 00 0D 0A 1A` (`"GULF\0\r\n\x1a"`; the CR-LF and Ctrl-Z bytes detect text-mode corruption, as in PNG) |
 | 8 | 2 | `u16` major version (0) |
 | 10 | 2 | `u16` minor version (1) |
-| 12 | 4 | `u32` flags (none defined yet; writers write 0) |
+| 12 | 4 | `u32` required flags (§2.6; none defined yet, so writers write 0) |
 | 16 | 8 | `u64` offset of the committed FOOT record (0 = written as a stream, §7) |
 | 24 | 8 | `u64` length of the committed FOOT record (record header included) |
 | 32 | 4 | `u32` CRC-32 of the FOOT record payload |
@@ -161,7 +161,7 @@ Everything after the header is a sequence of records:
 | `SLCE` | chunk key + box + encoded box (§2.3) | part of a chunk, until compaction merges it (§4.2) |
 | `FOOT` | zstd-compressed UTF-8 JSON manifest (§2.4) | index of the file |
 
-Readers MUST skip record types they don't recognize. BLOBs and other records are referenced by `{"offset": o, "length": n}`, where `o` is the absolute offset of the record header and `n` is the full record length (16 + payload length). Every referenced item can therefore be fetched with one read.
+Readers MUST skip record types they don't recognize (§2.6). BLOBs and other records are referenced by `{"offset": o, "length": n}`, where `o` is the absolute offset of the record header and `n` is the full record length (16 + payload length). Every referenced item can therefore be fetched with one read. A JSON object with exactly the keys `offset` and `length`, both integers, is always such a reference, wherever it appears in the file's JSON (§2.6).
 
 ### 2.3 Chunk records
 
@@ -232,6 +232,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 - `codec_selection` is how writers choose among `pipelines` for new and merged chunks: `"ranked"`, `"smallest"` or `"first"` (§5). It only matters to writers; readers MAY ignore it.
 - `index[k]` points to the page directory BLOB of overview level `k`, which locates its chunk and slice indexes (§4.6).
 - A crosswalk file (§3.8) also has a `crosswalk` key.
+- `requires` (optional, at the top level and in each array) lists the features a reader or writer must support to use the file or the array (§2.6).
 - `coverage` points to a BLOB of zstd-compressed `int64` values with shape `(rows, 2 + 2·axes)`. It says exactly which **positions** (an entry and a position on every axis) hold data. A position holds data if at least one of its values, at a cell that isn't masked out, is not the fill value and not NaN. Positions that hold no data read as fill, whether they were written or not.
   - Each row is a box: entries `[entry_start, entry_stop)`, then a half-open range `[start, stop)` of positions for each axis in dimension order. The positions holding data are the union of the boxes. An array without axes has rows of two values, the entries with data.
   - The boxes are in a canonical form, so the same set of positions is always stored the same way. Along the entry dimension, a run of consecutive entries whose positions along the axes are identical, and not empty, forms one range. Within it, the first axis is split the same way: consecutive positions whose positions along the remaining axes are identical and not empty form one range, and so on down to the last axis, whose ranges are runs of consecutive positions. Rows are in that order. An entry with data at every position has one row, and so do consecutive entries that all do.
@@ -274,11 +275,61 @@ The parts of a group are, in order:
 
 Null rows still have a value slot, which holds 0, an empty string or an empty list. Nulls are only allowed at the top level of a column: list elements can't be null. Floats are stored bit-exactly, so NaN and -0.0 are kept.
 
+A header MAY have `requires` (§2.6). A reader skips a column of a type it doesn't recognize.
+
 Writers choose each part's pipeline; the reference writer tries `[delta(axis 0), pcodec]`, `[pcodec]`, `[decimal, pcodec]` (floats with a decimal exponent), `[bytes, shuffle, zstd]` and `[bytes, zstd]` and keeps the smallest, and uses `[bytes, zstd]` for 1-byte parts. Writers SHOULD normalize types with the same content onto these: dictionary-encoded columns to their value type, large or view strings, binaries and lists to `string`, `binary` and `list`.
 
 Because part sizes are in the header, a reader can fetch a subset of columns (and of row groups) with two range reads: the start of the payload (header), then those byte ranges. Such a partial read doesn't check the record's CRC, which covers the whole payload.
 
 **Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.69 MB in this encoding (in row groups of 8,192 cells) against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 12 ms against 11 ms (7 ms as one group). All six levels take 3.01 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
+
+### 2.6 Compatibility and extensions
+
+The format grows by adding JSON keys, record types, codec steps, BLOBs and enumeration values. Most additions are safe for software that doesn't know them to ignore. Some aren't: ignoring them would return wrong values (as a reader that skipped `SLCE` records would), or a writer that doesn't know them would leave them wrong when it modifies the file. These rules say which is which, so that software written for one version handles files written for a later one.
+
+**Versions.** The major version (§2.1) changes only for changes that make every file unreadable to older readers. The minor version records which edition of this specification the writer followed. Readers MUST NOT reject a file because of its minor version; they rely on `requires` and the required flags instead.
+
+**Required flags.** The header's required flags (§2.1) are for features of the container that a reader needs before it reads any JSON, such as a change in how records are framed. A reader MUST reject a file with a bit set that it doesn't support. Writers set a bit only in files that use its feature.
+
+**`requires`.** An extensible JSON object MAY have a `requires` key:
+
+```json
+"requires": {"read": ["feature_a"], "write": ["feature_b"]}
+```
+
+- `read` lists the features a reader MUST support to use the object. A writer MUST support them too.
+- `write` lists further features a writer MUST support to modify the file: to append to it, compact it or write a new manifest. A feature belongs here when a reader can ignore it but a writer that ignored it would leave it wrong, for example statistics that an append would make stale.
+- Empty lists, and an empty `requires`, are left out.
+
+The extensible objects, and what an unsupported feature in their `requires` blocks:
+
+| Object | Blocks |
+|---|---|
+| manifest (§2.4) | the file |
+| grid definition or reference (§3), in the manifest or a `GRID` record | the file |
+| array definition, in the manifest or a `SCHM` record (§7) | that array |
+| table header (§2.5) | that table |
+| `crosswalk` (§3.8) | the crosswalk |
+| `collection` (§8.2) | the collection index |
+| library (§8.3) | the library |
+
+A reader that meets an unsupported feature MUST report it by name, and MAY still read what it doesn't block, such as the file's other arrays. Writers list a feature only while the object uses it, so a file that stops using a feature is readable by older software again: a feature needed only while an array has pending slices, for example, is dropped from the array's `requires` when compaction merges them. Features of version 0.1 are never listed.
+
+**Unknown keys.** Readers MUST ignore keys they don't recognize in the extensible objects and the objects inside them, except in pipeline steps (below). Writers MUST carry unknown keys over unchanged when they write a new manifest, `SCHM` or `GRID` record. Every record that an unknown key references (with an `{"offset", "length"}` object, §2.2) is live, and compaction updates the reference when it moves the record (§4.3). An extension that these rules don't keep correct MUST be in `write`: one whose BLOBs reference other records, which compaction can't see, or whose values an append would make stale. Unknown keys in a grid definition enter its fingerprint (§3.6), as known ones do. Keys inside `attrs` belong to the user and aren't covered by these rules.
+
+**Unknown records.** Readers skip record types they don't recognize (§2.2). Compaction drops records that nothing references (§4.3), so an extension's records MUST be referenced from its keys, or the extension MUST be in `write`. The record types of this specification are four uppercase ASCII letters; an extension's record type MUST contain a lowercase letter.
+
+**Pipeline steps.** A step with a name or a parameter that a reader doesn't recognize is unsupported, since a parameter can change the decoding (as `decimal`'s `mask` does, §5). A reader MUST fail to decode a chunk, slice or table part that uses such a step, and MAY still decode the others. A writer MUST NOT modify an array that has a pipeline with an unsupported step, since merging decodes chunks. Steps therefore never appear in `requires`.
+
+**Enumerations.** An unknown grid `type` or `geometry_encoding` blocks the file, an unknown array `dtype` the array, and an unknown crosswalk `kind` the crosswalk. An unknown table column `type` makes only that column unreadable: the reader skips its parts, whose byte lengths are in the header. An unknown overview `method` doesn't affect readers, since overview values are stored (§1.6), but a writer MUST NOT modify an array whose method it doesn't support.
+
+**Names.** Features, keys, codec steps and enumeration values defined by this specification use only `a`–`z`, `0`–`9` and `_`. Extensions put a reverse-DNS prefix on theirs, such as `org.example.chunk_stats`, so they can't collide with each other or with later versions of this specification.
+
+**Features.** The features this specification defines, with the version that added each, the list it goes in and the objects it is allowed in. Everything in version 0.1 is supported by every reader, so none are defined yet.
+
+| Feature | Added in | List | Allowed in | Meaning |
+|---|---|---|---|---|
+| (none yet) | | | | |
 
 ---
 
@@ -500,7 +551,7 @@ Unreferenced records (replaced chunks and slices, old metadata) are dead space, 
 
 ### 4.3 Compaction
 
-A record is **live** if the current manifest references it (BLOBs, index pages through the page directories, chunks through the chunk index, slices through the slice index) or if it is a stream-order `GRID`, `SCHM` or `CATL` record. Everything else (superseded chunks and slices, old footers, old index pages, directories, catalog and coverage BLOBs) is dead.
+A record is **live** if the current manifest references it (BLOBs, including those referenced from keys the writer doesn't recognize (§2.6), index pages through the page directories, chunks through the chunk index, slices through the slice index) or if it is a stream-order `GRID`, `SCHM` or `CATL` record. Everything else (superseded chunks and slices, old footers, old index pages, directories, catalog and coverage BLOBs) is dead.
 
 Compaction normally also **merges** every chunk that has pending slices: its `CHNK` (if any) and its slices are decoded, combined and written as one `CHNK`, and both count as dead. A compaction in the middle of a run SHOULD merge only **full** chunks: those whose slices together cover the chunk's whole extent (§2.3: spatial edge chunks trimmed to the grid, entry and named-axis chunks at their full size). With writes that append along an axis, a full chunk gets no more slices, so each chunk is still merged once, while chunks still filling keep their slices. The reference writer does this for automatic compaction (`merge="full"`). Two ways to compact:
 
@@ -571,6 +622,8 @@ There is no Blosc step. Blosc frames carry their own block size, thread and code
 
 A conditional step that refuses a chunk makes the writer move on to the next pipeline. The last pipeline MUST NOT contain conditional steps.
 
+A step with a name or parameter that a reader doesn't recognize is unsupported, and the chunks that use it can't be decoded (§2.6).
+
 **Side data.** A filter step can carry side data alongside its array. The encoded chunk then starts with one `[u32 length][bytes]` block per such step, in pipeline order. The serializer and compressor output follows. Only `decimal` with `"mask": true` has side data in 0.1:
 
 - The side data is a zstd frame holding the positions of NaN and -0.0 as a bit array: C order, most significant bit first, padded to a whole byte. It has length 0 when the chunk has neither.
@@ -588,7 +641,7 @@ Why it matters: full-size axis chunks pad the last time chunk with NaN, which us
 - To commit, the writer writes the FOOT record and trailer, flushes them to stable storage, then rewrites the header's footer pointer.
 - A file whose trailer is missing or doesn't match the header is still valid up to the header's footer. Writers resuming such a file MUST truncate it to the end of that footer's trailer first. For a file with a zero footer pointer, that footer is the one readers locate (§2.1).
 - Readers MUST check the CRC-32 of every record they read whole, and MUST report a mismatch as an error instead of returning the record's data. A partial table read (§2.5) is the only exception.
-- Readers MUST reject a file whose major version they don't support, and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes and the flag bits.
+- Readers MUST reject a file whose major version they don't support, and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes, and MUST reject a file with a required flag bit set that they don't support (§2.6).
 
 The `conformance/` directory holds files that exercise this specification, with the values a reader must decode from them and the files it must reject.
 
@@ -608,7 +661,7 @@ A **stream** is a Gulfo file read or written sequentially, without seeking. A wr
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
 - the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `coverage` and `index`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
 - `CATL` records carry catalog rows and MAY come before or after the chunks of those entries.
-- A later `SCHM` with the same array id replaces the earlier one. Axis values may change only by extending them (§4.2). `pipelines` and the overview's `decimals` may change only while no `CHNK` or `SLCE` of the array precedes the new `SCHM`, so every chunk's pipeline index refers to the pipelines of the latest `SCHM` before it. Writers use this to choose them from the first data when catalog rows were appended before it: the reference writer picks the `decimal` exponent (§5) from a sample. Other keys MUST NOT change.
+- A later `SCHM` with the same array id replaces the earlier one. Axis values may change only by extending them (§4.2). `pipelines` and the overview's `decimals` may change only while no `CHNK` or `SLCE` of the array precedes the new `SCHM`, so every chunk's pipeline index refers to the pipelines of the latest `SCHM` before it. Writers use this to choose them from the first data when catalog rows were appended before it: the reference writer picks the `decimal` exponent (§5) from a sample. `requires` (§2.6) may change, so that it lists what the records that follow need. Other keys MUST NOT change.
 - A chunk key (array, level, coordinates) MAY appear more than once, for example after a merge or after overviews are recomputed, and `SLCE` records write parts of chunks. A reader applies `CHNK` and `SLCE` records in stream order: a `CHNK` replaces the whole chunk, a `SLCE` its box. Writers keep a chunk's live slices after its live `CHNK`, including through compaction (§4.3).
 - A `FOOT` record followed by a trailer that points at it is a commit point. A stream reader MAY stop at the last commit point, or continue reading records that follow it, such as an append in progress.
 
@@ -669,6 +722,7 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
 - `axes` holds the collection's axis values (the longest member's, for sorted axes).
 - `footer` records each member's committed footer pointer and crc (from its header) when the index was written.
 - `grid` references the members' grid by fingerprint (§3.7). A reader finds it as for any reference, or uses a member that embeds it.
+- `collection` MAY have `requires` (§2.6).
 
 The members are authoritative and the index is a cache. A reader opening a member SHOULD compare the member's header footer pointer with the recorded one. If they differ, the member was appended to or compacted since the index was written. The index is still valid for that member if the member's entry counts are unchanged and each of its axes is still a prefix of the index's axis values. Otherwise the reader MUST NOT trust the index for that member and SHOULD report that the index needs rewriting.
 
@@ -724,6 +778,7 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
 - **Freshness.** `size`, `footer` (the committed footer pointer from the header, §2.1) and `updated` (modification time, UTC) let a client detect a stale record. If the header's footer pointer differs from the recorded one, the file was appended to or compacted since the library was written.
 - **Children.** A subdirectory that holds its own `gulfo-library.json` is linked as a child instead of being listed, so a large tree is indexed level by level and each level can be rewritten on its own. A child record lists every grid fingerprint reachable through it, so a client resolving a grid knows which child to fetch.
 - A writer MAY list files it couldn't read under `skipped` ({`href`, `error`}).
+- `gulfo_library` changes only when older clients couldn't use the layout at all; clients MUST reject a value they don't support. Otherwise the library follows the rules of §2.6: it MAY have `requires`, and clients ignore keys they don't recognize.
 
 A client resolves a grid reference through a library by looking up the fingerprint in `grids`, then in the children that list it. As always, it MUST check the fingerprint of the grid it finds (§1.5). Field names follow STAC where they overlap (`href`, `title`, `description`, `bbox`), so a STAC export is mechanical.
 
@@ -743,6 +798,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Crosswalks between grids (§1.7, §3.8, §3.9): `overlay` and `zones` crosswalk files, `resample` from the grid definitions, and projection with the overview methods plus `count`.
 - Grid fingerprints (§3.6) over decoded content (mask bits, parent indexes, table and arc digests) instead of the stored BLOB bytes, so they are the same whatever compressor, pipelines or row groups wrote the grid.
 - Libraries (§8.3): a `gulfo-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
+- Compatibility rules (§2.6): required header flags, `requires` lists for readers and writers, unknown keys carried over by writers, strict codec steps, and namespaced extension names, so that later versions can add features that older software either ignores safely or refuses.
 
 ### Open questions
 
