@@ -25,7 +25,7 @@ A grid defines a fixed, ordered set of **cells**. Every array in a file is store
 | `regular` | `(y, x)` | CRS, affine transform and shape; an optional static **mask** marks which cells exist |
 | `irregular` | `(cell,)` | an arc-node **topology** of a polygon coverage (`topology`, §3.5), or one geometry per cell (`polygons`) |
 
-**Storage order.** The cells of an irregular grid are stored in **storage order**: sorted by the Hilbert index of each cell's representative point (§3.3). Each cell also has a stable integer **id**, which is how users refer to cells. Readers map ids to storage indexes. Storage order puts cells that are close in space close in the file, so a spatial chunk of cells covers a compact area.
+**Storage order.** The cells of an irregular grid are stored in **storage order**: sorted by the Hilbert index of each cell's representative point (§3.3). Each cell also has a stable integer **id**, unique within the grid, which is how users refer to cells. Readers map ids to storage indexes, with the grid's id index for large grids (§3.2). Storage order puts cells that are close in space close in the file, so a spatial chunk of cells covers a compact area.
 
 **Overview levels.** Level 0 is the native grid, and each level above it is a coarser grid that nests in the level below:
 
@@ -56,7 +56,7 @@ Each array has one **dtype** (`int8|16|32|64`, `uint8|16|32|64`, `float32|64`, `
 
 ### 1.3 Catalog
 
-The catalog is a table with exactly one row per entry, where row `i` describes entry `i`. Its columns are the dimensions that identify an entry, of any table column type (integer, float, string, date, …; §2.5). The format reserves only names that start with `__` (§1.2). The catalog is stored as a table BLOB (§2.5, §4.5). Readers SHOULD load the whole catalog when a file is opened; catalogs are small (one row per entry, not per cell or axis position). The catalog is append-only: once committed, a row never changes, so entry `i` keeps its meaning and streaming readers (§7) see every row once. Catalog column names MUST differ from the array's axis names, so a selection like `scenario_id=7, calendar_year=2050` is unambiguous.
+The catalog is a table with exactly one row per entry, where row `i` describes entry `i`. Its columns are the dimensions that identify an entry, of any table column type (integer, float, string, date, …; §2.5). The format reserves only names that start with `__` (§1.2). The catalog is stored as a table BLOB (§2.5, §4.5). Readers SHOULD load the whole catalog when a file is opened; catalogs are small (one row per entry, not per cell or axis position). A catalog MAY have no columns, for an array whose entries need no description, such as a static field with one entry: it is then a table of `rows` rows and no columns (§2.5). The catalog is append-only: once committed, a row never changes, so entry `i` keeps its meaning and streaming readers (§7) see every row once. Catalog column names MUST differ from the array's axis names, so a selection like `scenario_id=7, calendar_year=2050` is unambiguous.
 
 **Catalog column or axis?** A dimension SHOULD be an axis when (1) its values are shared by the entries and known up front, or extended only at the end; (2) nearly every entry has data for every value, independent of the other catalog columns; (3) the values measure the same quantity in the same units (different variables are separate arrays); and (4) reads slice across it, such as time series or all asset types at one cell. Everything else, such as run identifiers, scenarios and sparse combinations, belongs in the catalog.
 
@@ -322,6 +322,8 @@ Because part sizes are in the header, a reader can fetch a subset of columns (an
 | regular grid `mask` | `bits`: `uint8` | byte of the mask bits | 3.1 |
 | `parent` | `parent`: `int32` | cell of the level below | 3.2 |
 | spatial `index` | `xmin`, `ymin`, `xmax`, `ymax`: `float64` | row group of the level's `cells` table | 3.2 |
+| id index `ids` | `id`: `int64`, `cell`: `int32` | level-0 cell, by id | 3.2 |
+| id index `groups` | `first`: `int64` | row group of `ids` | 3.2 |
 | cell subset `cells` | `cell`: `int32` | subset cell | 3.7 |
 | zones `pixels` | `pixels`: `int64` | target level-0 cell | 3.8 |
 | `coverage` | `start_0`, `stop_0`, then `start_i`, `stop_i` for each axis: `int64` | box | 2.4 |
@@ -429,6 +431,7 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
   "cells": {"offset": ..., "length": ...},
   "arcs": {"offset": ..., "length": ...},
   "index": {"offset": ..., "length": ...},
+  "id_index": {"ids": {"offset": ..., "length": ...}, "groups": {"offset": ..., "length": ...}},
   "order": {"curve": "hilbert", "bits": 16, "bounds": [x0, y0, x1, y1]},
   "levels": [
     {"count": 9267, "parent": {"offset": ..., "length": ...},
@@ -459,11 +462,15 @@ With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to 
 
 **Spatial index.** A level whose `cells` table has row groups (§2.5) MUST have an `index`, and other levels MUST NOT. `index` is a table BLOB (§2.5) with one row per row group: `xmin`, `ymin`, `xmax`, `ymax` over the boxes of its cells. A group whose cells all lack geometry has four NaNs. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The reference writer uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB, against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms. The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
 
+**Id index.** Mapping an id to its cell otherwise means reading the whole level-0 `id` column, which for a grid of millions of cells is a large first read for a remote client that wants a few cells. A grid MAY have an `id_index` (level 0 only), and writers SHOULD write one when the level-0 `cells` table has row groups. `ids` is a table BLOB (§2.5) of every level-0 cell sorted by id, with columns `id` (`int64`) and `cell` (`int32`, the storage index), in row groups. `groups` is a table BLOB with one row per row group of `ids` and one column, `first` (`int64`), the group's smallest id. A reader finds an id's group by binary search in `groups`, then fetches only that group of `ids`.
+
 `parent` is a table BLOB (§2.5) with one row per cell of the level below, in storage order, whose `parent` column gives the parent's storage index in this level. A value of `-1` means the cell has no parent; level-0 cells without geometry are like this. Every cell of level 1 or above has a parent at the next level.
 
 ### 3.3 Storage order
 
-Writers MUST order irregular cells by the Hilbert index (order `bits`) of each cell's representative point, scaled into the square `bounds`. Ties are broken by id. Cells without geometry go last, ordered by id. Readers rely only on the order as recorded; they never recompute it.
+Writers MUST order irregular cells by the Hilbert index (order `bits`, from 1 to 31, so the index fits in 62 bits) of each cell's representative point, scaled into the square `bounds`. Ties are broken by id. Cells without geometry go last, ordered by id. Grids of many small cells SHOULD use more `bits` than the reference writer's 16, which give 65,536 positions per axis, so that few cells share a Hilbert index.
+
+**Size limits.** Storage indexes are `int32` wherever they are stored (`parent` maps, cell subsets, id indexes, crosswalk pairs and zones arrays), so each level of an irregular grid has fewer than 2^31 cells. A `zones` crosswalk (§3.8) is limited by its target grid only: its raster may be of any size. Regular grids and arrays are limited only by the `u32` chunk coordinates and 64-bit offsets and counts. Readers rely only on the order as recorded; they never recompute it.
 
 ### 3.4 Default overview hierarchy for irregular grids
 
@@ -501,13 +508,13 @@ A **coverage** is a set of polygons that don't overlap and whose shared boundari
 
 The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string; they never recompute it.
 
-**What it identifies.** The fingerprint covers what data on the grid depends on: the cells, their order, their geometry and area, and the overview hierarchy. It doesn't cover how the grid is encoded: the compressor, pipelines and row groups, the geometry encoding (`topology` or `polygons`), the quantization origin, or how a topology splits and numbers its arcs. Nor does it cover what a writer derives for display or search: representative points, bounding boxes, spatial indexes and the geometry of overview cells (§3.4). So a grid keeps its fingerprint when it is re-encoded in any of these ways, by any implementation: two grids with the same fingerprint have the same cells in the same storage order, the same level-0 geometry and the same areas and parent maps, and data written on one is valid on the other. The converse doesn't hold for irregular grids: building a grid again from the same source data, with another implementation or another version of a geometry library, can give other representative points (so another storage order), other areas or another hierarchy, and so another grid.
+**What it identifies.** The fingerprint covers what data on the grid depends on: the cells, their order, their geometry and area, and the overview hierarchy. It doesn't cover how the grid is encoded: the compressor, pipelines and row groups, the geometry encoding (`topology` or `polygons`), the quantization origin, or how a topology splits and numbers its arcs. Nor does it cover what a writer derives for display or search: representative points, bounding boxes, spatial and id indexes, and the geometry of overview cells (§3.4). So a grid keeps its fingerprint when it is re-encoded in any of these ways, by any implementation: two grids with the same fingerprint have the same cells in the same storage order, the same level-0 geometry and the same areas and parent maps, and data written on one is valid on the other. The converse doesn't hold for irregular grids: building a grid again from the same source data, with another implementation or another version of a geometry library, can give other representative points (so another storage order), other areas or another hierarchy, and so another grid.
 
 **Scheme.** A fingerprint is `<scheme>:<hex digest>`. This specification defines the scheme `gulfo1-sha256`, a SHA-256 digest of the inputs below. A later version that changes the inputs defines a new scheme rather than changing this one. Grids are never modified, so a grid keeps the scheme it was written with, and references compare the whole string. Writers MUST compute fingerprints of new grids with a scheme of this specification.
 
 - *Regular:* the digest of the canonical JSON of the definition without `fingerprint`, with `mask` given as the hex SHA-256 of the mask's `bits` column (§3.1), or `null`.
 - *Irregular:* the digest of the canonical JSON of `{"def": D, "counts": C, "digests": H}`:
-  - `D` is the definition without `cells`, `arcs`, `index`, `levels`, `count`, `geometry_encoding`, `topology`, `order` and `fingerprint`: its `type`, its `crs` and any top-level keys an extension added (§2.6).
+  - `D` is the definition without `cells`, `arcs`, `index`, `id_index`, `levels`, `count`, `geometry_encoding`, `topology`, `order` and `fingerprint`: its `type`, its `crs` and any top-level keys an extension added (§2.6).
   - `C` is the list of cell counts, level 0 first.
   - `H` is a list of hex SHA-256 digests: of the level-0 `id` column, the level-0 `area` column and the level-0 geometry (below), then, for each overview level, of its `parent` column and its `area` column. A column's digest is taken over its values as little-endian bytes, without any header.
 
@@ -665,7 +672,7 @@ Writers MAY compact automatically at the end of a session, merging full chunks o
 
 ### 4.4 Fill and mask
 
-When writing, values at masked-out cells MUST be stored as the fill value, which helps compression. A chunk that is entirely fill MAY be omitted. Its index entry is then `(0, 0)`.
+When an array has a fill value, writers MUST store it at masked-out cells, which helps compression, and readers return it there whatever is stored. An array without a fill value (`null`, §2.4) stores and returns the values written at masked-out cells, and zero where none were written. A chunk that is entirely fill MAY be omitted. Its index entry is then `(0, 0)`.
 
 ### 4.5 Catalog storage
 
@@ -924,6 +931,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Core and extension codec steps (§5): `pcodec` is an extension, which core readers do without.
 - Grid fingerprints (§3.6) identify content only: a versioned scheme (`gulfo1-sha256:`), a canonical geometry digest in place of arc and cell-table digests, so encoding, quantization origin, arcs, representative points and overview geometry don't enter it, and regular grids no longer record a number of overview levels. Attribute columns in cells tables (§3.2) are allowed and left out. A worked example and JCS edge cases are given.
 - Concurrency (§6.2): one writer holding a write lock; readers never replay compaction journals but read through complete ones (§4.3); remote readers pin the version they opened with `If-Match` (§6.1); `FREE` records for padding and reserved space (§2.2).
+- Data-model gaps: masked cells of arrays without a fill value (§4.4), catalogs with no columns (§1.3), unique cell ids and an optional id index for large grids (§1.1, §3.2), and size limits and the range of `order.bits` (§3.3).
 
 ### Open questions
 
