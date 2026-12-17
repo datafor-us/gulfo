@@ -246,8 +246,8 @@ The FOOT record payload is a zstd frame containing a JSON object:
 - `index[k]` points to the page directory BLOB of overview level `k`, which locates its chunk and slice indexes (§4.6).
 - A crosswalk file (§3.8) also has a `crosswalk` key.
 - `requires` (optional, at the top level and in each array) lists the features a reader or writer must support to use the file or the array (§2.6).
-- `coverage` points to a BLOB of zstd-compressed `int64` values with shape `(rows, 2 + 2·axes)`. It says exactly which **positions** (an entry and a position on every axis) hold data. A position holds data if at least one of its values, at a cell that isn't masked out, is not the fill value and not NaN. Positions that hold no data read as fill, whether they were written or not.
-  - Each row is a box: entries `[entry_start, entry_stop)`, then a half-open range `[start, stop)` of positions for each axis in dimension order. The positions holding data are the union of the boxes. An array without axes has rows of two values, the entries with data.
+- `coverage` points to a table BLOB (§2.5) of boxes. It says exactly which **positions** (an entry and a position on every axis) hold data. A position holds data if at least one of its values, at a cell that isn't masked out, is not the fill value and not NaN. Positions that hold no data read as fill, whether they were written or not.
+  - Each row is a box: entries `[start_0, stop_0)`, then a half-open range `[start_i, stop_i)` of positions along each axis, where `i` is the axis's position in `dims`. The positions holding data are the union of the boxes. An array without axes has only `start_0` and `stop_0`, the entries with data.
   - The boxes are in a canonical form, so the same set of positions is always stored the same way. Along the entry dimension, a run of consecutive entries whose positions along the axes are identical, and not empty, forms one range. Within it, the first axis is split the same way: consecutive positions whose positions along the remaining axes are identical and not empty form one range, and so on down to the last axis, whose ranges are runs of consecutive positions. Rows are in that order. An entry with data at every position has one row, and so do consecutive entries that all do.
   - Writers MUST keep coverage exact for writes that cover every cell of the positions they write, which is how the reference writer writes: those positions hold data exactly if the write gave one of them a value. A write of only some cells can't tell whether the cells it didn't write hold data, so it can only add positions, and coverage may then include a position whose cells were all overwritten with fill. Compaction MAY recompute it exactly.
 
@@ -255,7 +255,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 
 ### 2.5 Tables
 
-Catalogs, axis values, `CATL` rows, grid cell tables and the collection index are small columnar **tables**. They use gulfo's own encoding, built from the chunk codecs (§5), so a reader needs no Parquet or Arrow library. A table payload (the whole payload of a table BLOB, or the rest of a `CATL` payload) is:
+Catalogs, axis values, `CATL` rows, grid cell tables, the collection index and every auxiliary BLOB (below) are columnar **tables**. They use gulfo's own encoding, built from the chunk codecs (§5), so a reader needs no Parquet or Arrow library. A table payload (the whole payload of a table BLOB, or the rest of a `CATL` payload) is:
 
 | Size | Field |
 |---|---|
@@ -293,6 +293,22 @@ A header MAY have `requires` (§2.6). A reader skips a column of a type it doesn
 Writers choose each part's pipeline; the reference writer tries `[delta(axis 0), pcodec]`, `[pcodec]`, `[decimal, pcodec]` (floats with a decimal exponent), `[bytes, shuffle, zstd]` and `[bytes, zstd]` and keeps the smallest, and uses `[bytes, zstd]` for 1-byte parts. Writers SHOULD normalize types with the same content onto these: dictionary-encoded columns to their value type, large or view strings, binaries and lists to `string`, `binary` and `list`.
 
 Because part sizes are in the header, a reader can fetch a subset of columns (and of row groups) with two range reads: the start of the payload (header), then those byte ranges. Such a partial read doesn't check the record's CRC, which covers the whole payload.
+
+**Auxiliary tables.** The BLOBs that hold a file's masks, maps and indexes are tables with these columns, none of which has nulls. Each section defines the order of the rows.
+
+| BLOB | Columns | One row per | § |
+|---|---|---|---|
+| regular grid `mask` | `bits`: `uint8` | byte of the mask bits | 3.1 |
+| `parent` | `parent`: `int32` | cell of the level below | 3.2 |
+| spatial `index` | `xmin`, `ymin`, `xmax`, `ymax`: `float64` | row group of the level's `cells` table | 3.2 |
+| cell subset `cells` | `cell`: `int32` | subset cell | 3.7 |
+| zones `pixels` | `pixels`: `int64` | target level-0 cell | 3.8 |
+| `coverage` | `start_0`, `stop_0`, then `start_i`, `stop_i` for each axis: `int64` | box | 2.4 |
+| page directory | `chunks_offset`, `chunks_length`, `slices_offset`, `slices_length`, then `n_i` for each axis: `int64` | entry chunk | 4.6 |
+| chunk index page | `offset`, `length`: `uint64` | chunk | 4.6 |
+| slice index page | `chunk_i`, then `start_i`, then `shape_i` for every dimension, then `offset`, `length`: `int64` | slice | 4.6 |
+
+A suffix `_i` stands for one column per dimension `i` in the order of the array's `dims` (§2.4), numbered from 0 for `entry`. Readers find columns by name and MUST reject a table that lacks one of these or gives it another type. They ignore other columns, so a later version can add some, such as statistics in chunk index pages. Such a feature goes in the `write` list of the array's `requires` (§2.6), since a writer that doesn't know it would rewrite pages without the columns. Writers choose the pipelines as for any table; `delta` and `pcodec` suit the increasing offsets of the indexes. The topology `arcs` BLOB (§3.5) keeps its own layout, since its two arrays have different lengths.
 
 **Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.69 MB in this encoding (in row groups of 8,192 cells) against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 12 ms against 11 ms (7 ms as one group). All six levels take 3.01 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
 
@@ -379,7 +395,7 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 }
 ```
 
-`transform` is the GDAL-style affine `[a, b, c, d, e, f]`, which maps (col, row) to (x, y) as `x = a·col + b·row + c`, `y = d·col + e·row + f`, at the cell's upper-left corner. `mask` is a BLOB containing zstd-compressed, bit-packed (MSB first, row-major) booleans for level 0, where 1 means the cell exists. Masks for overview levels are derived: a cell exists if any of its children exists.
+`transform` is the GDAL-style affine `[a, b, c, d, e, f]`, which maps (col, row) to (x, y) as `x = a·col + b·row + c`, `y = d·col + e·row + f`, at the cell's upper-left corner. `mask` is a table BLOB (§2.5) whose `bits` column holds the level-0 mask as a bit array, where 1 means the cell exists: one bit per cell in row-major order, most significant bit first, as one stream padded with zeros to a whole byte (rows aren't padded). Masks for overview levels are derived: a cell exists if any of its children exists.
 
 ### 3.2 Irregular
 
@@ -419,9 +435,9 @@ With `topology`, the bounds lie on the quantum grid, and so does the representat
 
 With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to (§3.5). The `polygons` encoding has no `arcs` and stores each cell's polygon independently; it is for grids that aren't valid coverages.
 
-**Spatial index.** A level whose `cells` table has row groups (§2.5) MUST have an `index`, and other levels MUST NOT. `index` is a BLOB of zstd-compressed little-endian `float64` values with shape `(groups, 4)`: for each row group, `xmin`, `ymin`, `xmax`, `ymax` over the boxes of its cells. A group whose cells all lack geometry has four NaNs. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The reference writer uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB, against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms. The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
+**Spatial index.** A level whose `cells` table has row groups (§2.5) MUST have an `index`, and other levels MUST NOT. `index` is a table BLOB (§2.5) with one row per row group: `xmin`, `ymin`, `xmax`, `ymax` over the boxes of its cells. A group whose cells all lack geometry has four NaNs. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The reference writer uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB, against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms. The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
 
-`parent` is a BLOB of zstd-compressed `int32` values, one per cell of the level below, giving the parent's storage index in this level. A value of `-1` means the cell has no parent; level-0 cells without geometry are like this. Every cell of level 1 or above has a parent at the next level.
+`parent` is a table BLOB (§2.5) with one row per cell of the level below, in storage order, whose `parent` column gives the parent's storage index in this level. A value of `-1` means the cell has no parent; level-0 cells without geometry are like this. Every cell of level 1 or above has a parent at the next level.
 
 ### 3.3 Storage order
 
@@ -465,10 +481,10 @@ The writer computes the fingerprint and stores it in the grid definition's `fing
 
 The fingerprint covers the grid's content, not its encoding: BLOBs enter it through digests of their decoded content, so it doesn't depend on the compressor, its version or level, the pipelines or the row groups a writer chose, and two implementations that write the same grid get the same fingerprint.
 
-- *Regular:* `"sha256:" + hex(SHA-256(canonical JSON of the definition without fingerprint, with "mask" given as the mask digest))`. The **mask digest** is the hex SHA-256 of the decompressed mask bits (§3.1).
+- *Regular:* `"sha256:" + hex(SHA-256(canonical JSON of the definition without fingerprint, with "mask" given as the mask digest))`. The **mask digest** is the hex SHA-256 of the mask's `bits` column (§3.1).
 - *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `index`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of BLOB digests in order: level-0 `cells` (then `arcs` for topology), then each level's `parent`, `cells` (`arcs`). The `index` BLOBs are left out, since they follow from the cell bounds and the row groups.
   - `cells`: the **table digest** (below);
-  - `parent`: the hex SHA-256 of the decompressed `int32` little-endian indexes;
+  - `parent`: the hex SHA-256 of the `parent` column as little-endian `int32`;
   - `arcs`: the hex SHA-256 of `u64 n_arcs`, `u64 n_vertices`, the vertex count of each arc as `int64`, then all x coordinates, then all y coordinates, as `int64` (the decoded arcs of §3.5, all little-endian).
 
 The **table digest** of a table (§2.5) is the hex SHA-256 of the canonical JSON of `{"rows": n, "columns": [{"name", "type"}, ...]}` (with `"nulls": true` on columns that have nulls; `tz` is left out), followed by every part of every column as if the table were one group, in order, each as a `u64` byte length and its raw little-endian elements (validity bits as stored).
@@ -484,7 +500,7 @@ A manifest `grid` entry without `type` is a reference to an external grid (§1.5
 ```
 
 - `fingerprint` is the referenced grid's (§3.6).
-- `cells` (optional, irregular grids only) makes the file a cell subset. It points to a BLOB of zstd-compressed little-endian `int32` level-0 storage indexes into the grid, strictly increasing; `count` is how many. Readers MUST reject a subset whose indexes aren't strictly increasing or lie outside the grid's level-0 cells, and one whose arrays have overview levels.
+- `cells` (optional, irregular grids only) makes the file a cell subset. It points to a table BLOB (§2.5) whose `cell` column holds level-0 storage indexes into the grid, strictly increasing; `count` is how many. Readers MUST reject a subset whose indexes aren't strictly increasing or lie outside the grid's level-0 cells, and one whose arrays have overview levels.
 - The fingerprint identifies the grid, not the subset: files on different subsets of a grid reference the same fingerprint.
 
 The `GRID` record (§7) holds the same JSON as the manifest entry.
@@ -516,7 +532,7 @@ Rows are sorted by `source`, then `target`, with no duplicates, so the pairs of 
 ```
 
 - The array's value at a pixel is the level-0 storage index of the target cell whose polygon holds the pixel's centre, boundary included. If several do (on a shared edge, or where polygons overlap), the value is the lowest of their storage indexes. If none does, or the pixel is masked out, it is `-1`. Partly covered pixels are not split: a pixel belongs whole to one cell or to none.
-- `pixels` is a BLOB of zstd-compressed little-endian `int64` values, one per target level-0 cell: how many pixels have that cell's index.
+- `pixels` is a table BLOB (§2.5) with one row per target level-0 cell, in storage order, whose `pixels` column says how many pixels have that cell's index.
 - Writers SHOULD use the chunk shape of the data the crosswalk will be used with (its last two `chunks`), so a reader can pair chunk *k* of the zones with chunk *k* of the data.
 
 A pixel-to-cell `overlay` would hold exact partial areas, but it would need a row per pixel. As a raster, the zones compress like any categorical map, and a reader reads them chunk by chunk with the data.
@@ -608,23 +624,23 @@ The catalog BLOB is a table (§2.5) whose row order is entry order. Each commit 
 
 The chunk and slice indexes of a level are split into **pages**, one per entry chunk, so that a commit rewrites only the pages of the entry chunks it wrote and a reader loads only the pages of the entries it reads.
 
-The **page directory** of a level is a BLOB of zstd-compressed `i64` rows, one per entry chunk in order, of `4 + k` values for an array with `k` named axes:
+The **page directory** of a level is a table BLOB (§2.5) with one row per entry chunk, in order:
 
-| values | meaning |
+| Columns | Meaning |
 |---|---|
-| `offset`, `length` | the chunk index page BLOB, or `(0, 0)` if the entry chunk has no chunks |
-| `offset`, `length` | the slice index page BLOB, or `(0, 0)` if it has no pending slices |
-| `n_1 … n_k` | the number of chunks along each named axis when the chunk index page was written |
+| `chunks_offset`, `chunks_length` | the chunk index page BLOB, or `(0, 0)` if the entry chunk has no chunks |
+| `slices_offset`, `slices_length` | the slice index page BLOB, or `(0, 0)` if it has no pending slices |
+| `n_i` for each named axis | the number of chunks along the axis when the chunk index page was written |
 
-A directory MAY have fewer rows than there are entry chunks; missing rows mean `(0, 0, 0, 0)`.
+A directory MAY have fewer rows than there are entry chunks; missing rows have no pages.
 
-A **chunk index page** is zstd-compressed `u64` pairs `(offset, length)` in C order over the entry chunk's chunks: shape `(n_1, …, n_k, *spatial chunk counts)`. `offset` and `length` describe the whole `CHNK` record, and `(0, 0)` marks a missing chunk. Named axes can grow (§4.2), so a page written before an axis grew has fewer chunks along it; the chunks past its end are missing. Spatial chunk counts are fixed by the grid.
+A **chunk index page** is a table BLOB (§2.5) with one row of `offset` and `length` per chunk of the entry chunk, in C order over the shape `(n_1, …, n_k, *spatial chunk counts)`. `offset` and `length` describe the whole `CHNK` record, and `(0, 0)` marks a missing chunk. Named axes can grow (§4.2), so a page written before an axis grew has fewer chunks along it; the chunks past its end are missing. Spatial chunk counts are fixed by the grid.
 
-A **slice index page** is zstd-compressed `i64` rows of `3·d + 2` values: chunk coordinates (including the entry chunk), box start, box shape (as in the `SLCE` record) and the record's `offset` and `length`. Rows for the same chunk are in write order. Readers apply a chunk's slices in that order on top of its `CHNK` (§2.3); a reader that only needs part of a chunk MAY skip slices whose box doesn't overlap it. The reference writer sorts the rows by chunk.
+A **slice index page** is a table BLOB (§2.5) with one row per slice: its chunk coordinates `chunk_i` (including the entry chunk), box start `start_i` and box shape `shape_i` (as in the `SLCE` record), and the record's `offset` and `length`. Rows for the same chunk are in write order. Readers apply a chunk's slices in that order on top of its `CHNK` (§2.3); a reader that only needs part of a chunk MAY skip slices whose box doesn't overlap it. The reference writer sorts the rows by chunk.
 
 A commit that writes only slices into an entry chunk rewrites only its slice index page, and the chunk index page keeps its ref and its `n_j`. The directory is rewritten at every commit; it has one small row per entry chunk.
 
-For the synthetic 3072×4096 raster of `benchmarks/raster_figures.py`, with chunks `(1, 15, 512, 512)`, 45 years and 5 levels, one entry has 186 chunks over its levels, 1.5 KB of chunk index pages. A run written one year per session has 2,790 slices before compaction (1,980 at level 0), 23.8 KB of slice index pages. With 300 such runs in one file, a session that writes one year of one run commits about 0.04 MB of index (0.2 MB with a single index BLOB per level, 7 MB with uncompacted slices), and a read of one run loads one page per level. Splitting runs into separate files (§8.1) is still useful for concurrent writers and for compacting a run on its own.
+For the synthetic 3072×4096 raster of `benchmarks/raster_figures.py` (measured before index pages were tables), with chunks `(1, 15, 512, 512)`, 45 years and 5 levels, one entry has 186 chunks over its levels, 1.5 KB of chunk index pages. A run written one year per session has 2,790 slices before compaction (1,980 at level 0), 23.8 KB of slice index pages. With 300 such runs in one file, a session that writes one year of one run commits about 0.04 MB of index (0.2 MB with a single index BLOB per level, 7 MB with uncompacted slices), and a read of one run loads one page per level. Splitting runs into separate files (§8.1) is still useful for concurrent writers and for compacting a run on its own.
 
 ---
 
@@ -835,6 +851,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Libraries (§8.3): a `gulfo-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
 - Compatibility rules (§2.6): required header flags, `requires` lists for readers and writers, unknown keys carried over by writers, strict codec steps, and namespaced extension names, so that later versions can add features that older software either ignores safely or refuses.
 - File identity and history in the manifest (§2.4): `uuid`, `generation`, `created_by`, `written_by` and optional timestamps. Collection indexes and libraries record `uuid` and `generation` to detect replaced or changed files.
+- Auxiliary BLOBs (masks, parent maps, spatial indexes, cell subsets, zone pixel counts, coverage, page directories and index pages) are tables (§2.5) with named columns, instead of zstd-compressed raw arrays with layouts implied by context.
 - Unknown enumeration values (§2.6): a table of each extensible value set and what software does with a value it doesn't support.
 - Pipelines can be appended to an array that already has chunks (§5), with an optional `fallback` index for writers.
 - Version semantics (§2.6): the major version marks incompatible changes and is checked in both header and manifest; the minor version is informational once the format reaches 1.0.
