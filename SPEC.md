@@ -92,7 +92,7 @@ An array MAY store overview levels `1..L`: on a regular grid up to the first lev
 | `mode` | most frequent valid child value (for categorical data) | most frequent, weighted by area |
 | `nearest` | the first valid child in the order upper-left, upper-right, lower-left, lower-right | the valid child with the largest area |
 
-A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer, ties to even.
+A child is **valid** if it is not the fill value, not NaN, and (for regular grids) not masked. A parent with no valid children gets the fill value. A parent's value doesn't record how much of it was valid: at the next level up, a coastal parent with one valid child out of four counts as much as one with four (or, on an irregular grid, as much as its whole area). Where partial coverage matters, a writer can store a companion array of the number of valid level-0 cells (or of their area) with overview method `sum`; its overview values then give the valid count under every overview cell, and a reader can use them as weights. Irregular cells without geometry have no parent (§3.2) and don't contribute to overviews. Integer arrays round `mean` results to the nearest integer, ties to even.
 
 So that two writers store the same overviews:
 
@@ -449,6 +449,8 @@ A time axis on a calendar that `date32` and timestamps can't represent (models o
 
 **Edges.** The edges of cells are straight lines in the CRS's coordinates (planar), also when the CRS is geographic: an edge between two longitude–latitude vertices is a straight line in longitude and latitude, not a great-circle arc. Point-in-polygon tests, overlay areas (§3.8) and cell areas use planar geometry.
 
+**Areas.** Every area in the format is planar and in the CRS's units squared: the `area` of irregular cells (§3.2), the pixel area `|a·e − b·d|` of regular grids, and the areas of crosswalk pairs (§3.8). Overviews (§1.6) and projection (§3.9) weight by these areas, or, for regular overviews, weight pixels equally. In a geographic CRS they are square degrees, and the true area of a square degree shrinks with the cosine of the latitude, so area-weighted results there are biased toward high latitudes: the top overview level of a global longitude–latitude raster is the plain mean of its pixels, not the area-weighted mean. Writers SHOULD use a projected CRS for data whose overviews or projections are area-weighted (`mean`, `sum`, `mode`), preferably an equal-area one for continental or global extents, and MAY warn when they compute such overviews or crosswalks on a geographic grid.
+
 ### 3.1 Regular
 
 ```json
@@ -654,7 +656,7 @@ Projecting values from the source grid to the target grid computes, for each tar
 
 A target cell with no such pair gets the fill value (`count` gives 0).
 
-`A_s` is the source cell's `area` (§3.2) for irregular grids, `|a·e|` for regular grids, and, for the cells of a `zones` crosswalk used in reverse, `pixels × |a·e|`. With that last rule, a reverse `sum` gives each pixel an equal share of its cell's total, and a reverse `mean`, `min`, `max` or `mode` gives each pixel its cell's value. For the zones in the forward direction every pair has the same area, so `mean` is the plain mean of the cell's pixels.
+`A_s` is the source cell's `area` (§3.2) for irregular grids, `|a·e − b·d|` for regular grids (§3), and, for the cells of a `zones` crosswalk used in reverse, `pixels × |a·e − b·d|`. With that last rule, a reverse `sum` gives each pixel an equal share of its cell's total, and a reverse `mean`, `min`, `max` or `mode` gives each pixel its cell's value. For the zones in the forward direction every pair has the same area, so `mean` is the plain mean of the cell's pixels.
 
 These are the same rules as the overview methods of irregular grids (§1.6), with pairs in place of the parent map: a crosswalk in which every source cell has one target, and the whole of its area, is a parent map. Projection is a reader operation: the format stores pairs, not projected values. A projected result is ordinary data on the target grid, and can be written to a Gulfo file like any other.
 
@@ -982,12 +984,17 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Concurrency (§6.2): one writer holding a write lock; readers never replay compaction journals but read through complete ones (§4.3); remote readers pin the version they opened with `If-Match` (§6.1); `FREE` records for padding and reserved space (§2.2).
 - Data-model gaps: masked cells of arrays without a fill value (§4.4), catalogs with no columns (§1.3), unique cell ids and an optional id index for large grids (§1.1, §3.2), and size limits and the range of `order.bits` (§3.3).
 - Metadata (§2.7, §3): well-known `attrs` keys for files, arrays, axes and table columns (from CF and STAC), including categorical legends and non-standard calendars; axis `attrs` and `bounds`; CRS as `AUTHORITY:CODE` or PROJJSON, with `crs_epoch`; planar edges; an irregular grid `bbox`; and library records that use STAC's `bbox` and projection fields.
+- Spatial semantics (§3, §1.6): all areas are planar in CRS units, with the bias this gives on geographic CRSs and a recommendation to use projected ones; pixel area accounts for rotation; partial coverage in overviews documented, with companion `sum` arrays as the remedy. Geodesic areas and curvilinear grids are open questions.
 
 ### Open questions
 
 - After 0.2: an optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level. Not planned for 0.2; the library's distinct catalog values (§8.3) cover simple browsing.
 - A "union" axis whose values only some entries have (filled elsewhere), if dense axes prove too strict.
 - Topology for meshes with non-polygonal elements (UGRID edges and nodes as data locations).
-- Further grid types: `curvilinear` (structured `(y, x)` cells with 2-D corner coordinates, as many ocean and hydrodynamic models write) and discrete global grids (H3, HEALPix, S2), whose cells need no stored geometry.
+- Further grid types, which the enumeration rule of §2.6 lets a later version add (an unknown grid `type` blocks the file):
+  - `curvilinear`: structured cells, as many ocean and hydrodynamic models write, with spatial dims `y` and `x` like a regular grid, and two `(y + 1, x + 1)` arrays of corner coordinates in place of the transform. Overviews would group 2×2 blocks as on regular grids, and would be weighted by stored cell areas as on irregular ones, which needs a per-level `area` array. Such grids can be stored as `irregular` today, losing the `(y, x)` structure: 2-D chunks, neighbour lookup by index, and 2×2 overviews.
+  - Discrete global grids (H3, HEALPix, S2), whose cells need no stored geometry.
+- Geodesic areas, as a `requires` feature (§2.6): `area` and crosswalk areas in m² on the CRS's ellipsoid, per-row pixel areas for regular longitude–latitude grids, and overview `mean` weighted by them. It would need a rule for edges (§3) and a way for writers to agree on the results: computing the weights with `sin` gives last-bit differences between math libraries, so it would store per-row areas in a table rather than compute them.
+- Built-in coverage weighting of overview means (a stored valid fraction per overview cell), if companion `sum` arrays (§1.6) prove awkward.
 - Further dtypes (`float16`, complex) and table column types (`decimal128`, `struct`).
 - Registering `decimal` and `xor` as Zarr v3 codecs so the chunk encoding is interoperable.
