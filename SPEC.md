@@ -27,12 +27,12 @@ A grid defines a fixed, ordered set of **cells**. Every array in a file is store
 
 **Storage order.** The cells of an irregular grid are stored in **storage order**: sorted by the Hilbert index of each cell's representative point (§3.3). Each cell also has a stable integer **id**, which is how users refer to cells. Readers map ids to storage indexes. Storage order puts cells that are close in space close in the file, so a spatial chunk of cells covers a compact area.
 
-**Overview levels.** A grid has levels `0..L`. Level 0 is the native grid, and each level above it is a coarser grid that nests in the level below:
+**Overview levels.** Level 0 is the native grid, and each level above it is a coarser grid that nests in the level below:
 
-- *Regular:* level `k` has shape `ceil(H / 2^k) × ceil(W / 2^k)`, and each cell covers a 2×2 block of level `k-1` cells, as in COG.
-- *Irregular:* level `k` is itself an irregular cell set, defined in the grid as a **parent** array that maps every level `k-1` cell to one level `k` cell, plus geometry for each level `k` cell. Overview cells are part of the grid definition, so every array on the grid shares them and an external grid file (§1.5) carries them.
+- *Regular:* level `k` has shape `ceil(H / 2^k) × ceil(W / 2^k)`, and each cell covers a 2×2 block of level `k-1` cells, as in COG. The levels follow from the shape, so the grid doesn't record how many there are: they go up to the first level of shape 1×1, and each array chooses how many it stores (§1.6).
+- *Irregular:* the grid has levels `0..L`, and level `k` is itself an irregular cell set, defined in the grid as a **parent** array that maps every level `k-1` cell to one level `k` cell, plus geometry for each level `k` cell. Overview cells are part of the grid definition, so every array on the grid shares them and an external grid file (§1.5) carries them.
 
-Wherever the format records a number of `levels` (a grid, an array's overview, a collection index, a library record), it is `L`, the number of overview levels above level 0. A grid with `"levels": 3` has levels 0, 1, 2 and 3, and an irregular grid's `levels` list has one element per overview level.
+Wherever the format records a number of `levels` (an array's overview, a collection index, a library record), it is `L`, the number of overview levels above level 0: an array with `"levels": 3` stores levels 0, 1, 2 and 3. An irregular grid's `levels` list has one element per overview level.
 
 ### 1.2 Arrays
 
@@ -83,7 +83,7 @@ A reference to an irregular grid MAY name a **cell subset**: some of the grid's 
 
 ### 1.6 Overviews of arrays
 
-An array MAY store overview levels `1..L` (up to the grid's number of levels). Overview values are computed when the data is written, by aggregating level `k-1` values into level `k` cells with the array's **overview method**:
+An array MAY store overview levels `1..L`: on a regular grid up to the first level of shape 1×1, and on an irregular grid up to the grid's `L`. Overview values are computed when the data is written, by aggregating level `k-1` values into level `k` cells with the array's **overview method**:
 
 | Method | Regular grid | Irregular grid |
 |---|---|---|
@@ -224,7 +224,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
   "written_by": "gulfo-rs/0.2.1 (python 3.12)",
   "created": "2026-12-01T08:00:00Z",
   "committed": "2026-12-14T10:00:00Z",
-  "grid": { ... } | {"fingerprint": "sha256:..."},
+  "grid": { ... } | {"fingerprint": "gulfo1-sha256:..."},
   "arrays": {
     "sal": {
       "id": 0,
@@ -366,7 +366,7 @@ The extensible objects, and what an unsupported feature in their `requires` bloc
 
 A reader that meets an unsupported feature MUST report it by name, and MAY still read what it doesn't block, such as the file's other arrays. Writers list a feature only while the object uses it, so a file that stops using a feature is readable by older software again: a feature needed only while an array has pending slices, for example, is dropped from the array's `requires` when compaction merges them. Features of version 0.1 are never listed.
 
-**Unknown keys.** Readers MUST ignore keys they don't recognize in the extensible objects and the objects inside them, except in pipeline steps (below). Writers MUST carry unknown keys over unchanged when they write a new manifest, `SCHM` or `GRID` record. Every record that an unknown key references (with an `{"offset", "length"}` object, §2.2) is live, and compaction updates the reference when it moves the record (§4.3). An extension that these rules don't keep correct MUST be in `write`: one whose BLOBs reference other records, which compaction can't see, or whose values an append would make stale. Unknown keys in a grid definition enter its fingerprint (§3.6), as known ones do. Keys inside `attrs` belong to the user and aren't covered by these rules.
+**Unknown keys.** Readers MUST ignore keys they don't recognize in the extensible objects and the objects inside them, except in pipeline steps (below). Writers MUST carry unknown keys over unchanged when they write a new manifest, `SCHM` or `GRID` record. Every record that an unknown key references (with an `{"offset", "length"}` object, §2.2) is live, and compaction updates the reference when it moves the record (§4.3). An extension that these rules don't keep correct MUST be in `write`: one whose BLOBs reference other records, which compaction can't see, or whose values an append would make stale. Unknown keys at the top level of a grid definition enter its fingerprint (§3.6). Keys inside `attrs` belong to the user and aren't covered by these rules.
 
 **Unknown records.** Readers skip record types they don't recognize (§2.2). Compaction drops records that nothing references (§4.3), so an extension's records MUST be referenced from its keys, or the extension MUST be in `write`. The record types of this specification are four uppercase ASCII letters; an extension's record type MUST contain a lowercase letter.
 
@@ -408,12 +408,11 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
   "transform": [100.0, 0.0, 500000.0, 0.0, -100.0, 3260000.0],
   "shape": [600, 1000],
   "mask": {"offset": ..., "length": ...} | null,
-  "levels": 3,
-  "fingerprint": "sha256:..."
+  "fingerprint": "gulfo1-sha256:..."
 }
 ```
 
-`transform` is the GDAL-style affine `[a, b, c, d, e, f]`, which maps (col, row) to (x, y) as `x = a·col + b·row + c`, `y = d·col + e·row + f`, at the cell's upper-left corner. `mask` is a table BLOB (§2.5) whose `bits` column holds the level-0 mask as a bit array, where 1 means the cell exists: one bit per cell in row-major order, most significant bit first, as one stream padded with zeros to a whole byte (rows aren't padded). Masks for overview levels are derived: a cell exists if any of its children exists.
+`transform` is the GDAL-style affine `[a, b, c, d, e, f]`, which maps (col, row) to (x, y) as `x = a·col + b·row + c`, `y = d·col + e·row + f`, at the cell's upper-left corner. `mask` is a table BLOB (§2.5) whose `bits` column holds the level-0 mask as a bit array, where 1 means the cell exists: one bit per cell in row-major order, most significant bit first, as one stream padded with zeros to a whole byte (rows aren't padded). Masks for overview levels are derived: a cell exists if any of its children exists. A grid in which every cell exists has `"mask": null`; writers MUST NOT write a mask of all ones.
 
 ### 3.2 Irregular
 
@@ -434,7 +433,7 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
      "index": {"offset": ..., "length": ...}},
     ...
   ],
-  "fingerprint": "sha256:..."
+  "fingerprint": "gulfo1-sha256:..."
 }
 ```
 
@@ -448,6 +447,8 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 | `area` | float64 | used for area-weighted aggregation |
 | `x`, `y` | float64 | representative point (inside the polygon); with `topology`, writers SHOULD put it on the quantum grid where that keeps it inside |
 | `xmin`, `ymin`, `xmax`, `ymax` | float64 | bounding box, used for spatial queries |
+
+A `cells` table MAY have further columns of attributes, such as zone names or basin codes. Readers ignore those they don't use, and they aren't part of the grid's identity (§3.6): two files of the same grid MAY carry different attributes, and correcting one doesn't change the fingerprint, so data on the grid stays valid. Values that vary by scenario or time belong in arrays.
 
 With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers. On the synthetic 100,000-cell grid, snapping the representative point took `x` and `y` from 0.80 MB to 0.41 MB, and the level-0 table from 3.08 MB to 2.69 MB. Integer columns would save under 0.1% more, so the columns stay float64.
 
@@ -495,26 +496,50 @@ A **coverage** is a set of polygons that don't overlap and whose shared boundari
 
 ### 3.6 Fingerprint
 
-The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string. Each grid type defines what its fingerprint covers, so a grid type added in a later version defines its own inputs, on the same principle of content rather than encoding.
+The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string; they never recompute it.
 
-The fingerprint covers the grid's content, not its encoding: BLOBs enter it through digests of their decoded content, so it doesn't depend on the compressor, its version or level, the pipelines or the row groups a writer chose, and two implementations that write the same grid get the same fingerprint.
+**What it identifies.** The fingerprint covers what data on the grid depends on: the cells, their order, their geometry and area, and the overview hierarchy. It doesn't cover how the grid is encoded: the compressor, pipelines and row groups, the geometry encoding (`topology` or `polygons`), the quantization origin, or how a topology splits and numbers its arcs. Nor does it cover what a writer derives for display or search: representative points, bounding boxes, spatial indexes and the geometry of overview cells (§3.4). So a grid keeps its fingerprint when it is re-encoded in any of these ways, by any implementation: two grids with the same fingerprint have the same cells in the same storage order, the same level-0 geometry and the same areas and parent maps, and data written on one is valid on the other. The converse doesn't hold for irregular grids: building a grid again from the same source data, with another implementation or another version of a geometry library, can give other representative points (so another storage order), other areas or another hierarchy, and so another grid.
 
-- *Regular:* `"sha256:" + hex(SHA-256(canonical JSON of the definition without fingerprint, with "mask" given as the mask digest))`. The **mask digest** is the hex SHA-256 of the mask's `bits` column (§3.1).
-- *Irregular:* `"sha256:" + hex(SHA-256(canonical JSON of {"def": D, "blobs": H}))`. `D` is the definition without `cells`, `arcs`, `index`, `levels` and `fingerprint`, plus `"counts"`, the cell count of every level. `H` is the list of BLOB digests in order: level-0 `cells` (then `arcs` for topology), then each level's `parent`, `cells` (`arcs`). The `index` BLOBs are left out, since they follow from the cell bounds and the row groups.
-  - `cells`: the **table digest** (below);
-  - `parent`: the hex SHA-256 of the `parent` column as little-endian `int32`;
-  - `arcs`: the hex SHA-256 of `u64 n_arcs`, `u64 n_vertices`, the vertex count of each arc as `int64`, then all x coordinates, then all y coordinates, as `int64` (the decoded arcs of §3.5, all little-endian).
+**Scheme.** A fingerprint is `<scheme>:<hex digest>`. This specification defines the scheme `gulfo1-sha256`, a SHA-256 digest of the inputs below. A later version that changes the inputs defines a new scheme rather than changing this one. Grids are never modified, so a grid keeps the scheme it was written with, and references compare the whole string. Writers MUST compute fingerprints of new grids with a scheme of this specification.
 
-The **table digest** of a table (§2.5) is the hex SHA-256 of the canonical JSON of `{"rows": n, "columns": [{"name", "type"}, ...]}` (with `"nulls": true` on columns that have nulls; `tz` is left out), followed by every part of every column as if the table were one group, in order, each as a `u64` byte length and its raw little-endian elements (validity bits as stored).
+- *Regular:* the digest of the canonical JSON of the definition without `fingerprint`, with `mask` given as the hex SHA-256 of the mask's `bits` column (§3.1), or `null`.
+- *Irregular:* the digest of the canonical JSON of `{"def": D, "counts": C, "digests": H}`:
+  - `D` is the definition without `cells`, `arcs`, `index`, `levels`, `count`, `geometry_encoding`, `topology`, `order` and `fingerprint`: its `type`, its `crs` and any top-level keys an extension added (§2.6).
+  - `C` is the list of cell counts, level 0 first.
+  - `H` is a list of hex SHA-256 digests: of the level-0 `id` column, the level-0 `area` column and the level-0 geometry (below), then, for each overview level, of its `parent` column and its `area` column. A column's digest is taken over its values as little-endian bytes, without any header.
 
-Canonical JSON is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), applied after replacing non-finite floats with the strings `"NaN"`, `"Infinity"` and `"-Infinity"`: keys sorted by UTF-16 code units, no whitespace, UTF-8, strings escaping only `"`, `\` and control characters, and numbers as ECMAScript writes them (`1e-7`, `500000`, `0.25`, `1e+21`). Integers in a definition MUST be at most 2^53 in magnitude. Two grids with the same fingerprint have identical storage order and overview hierarchy.
+**Geometry digest.** The geometry digest is the SHA-256 of the level-0 cells' geometry in a canonical form, which is the same whatever encoding or arcs the grid uses. The coordinates are the decoded float64 values (§3.5), with -0.0 replaced by +0.0. Each cell's polygons are put in canonical form:
+
+1. Each ring loses its closing vertex and any vertex equal to the one before it.
+2. Exterior rings are made counter-clockwise and holes clockwise, by the sign of the shoelace area computed in float64, reversing rings as needed.
+3. Each ring is rotated to the rotation whose vertex sequence is lexicographically smallest, comparing vertices by x, then y.
+4. Each polygon's holes are sorted by their vertex sequences, and the cell's polygons by the vertex sequences of their exterior rings, in the same lexicographic order.
+
+The digest input is, for each level-0 cell in storage order, a `u32` polygon count (`0xFFFFFFFF` for a cell without geometry), then for each polygon a `u32` ring count, then for each ring a `u32` vertex count and the vertices as `float64` x, y pairs, all little-endian.
+
+**Canonical JSON** is [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JCS), applied after replacing non-finite floats with the strings `"NaN"`, `"Infinity"` and `"-Infinity"`: keys sorted by UTF-16 code units, no whitespace, UTF-8, strings escaping only `"`, `\` and control characters, and numbers as ECMAScript writes them. Integers in a definition MUST be at most 2^53 in magnitude. Two details are easy to get wrong: numbers (`[1e21, 1e-7, -0.0, 0.1, 500000.0]` is written `[1e+21,1e-7,0,0.1,500000]`), and key order, which follows UTF-16, not code points (`{"ﬀ": 1, "😀": 2, "é": 3}` is written with the keys `é`, `😀`, `ﬀ`, in that order).
+
+**Example.** The regular grid
+
+```json
+{"type": "regular", "crs": "EPSG:32615", "transform": [100.0, 0.0, 500000.0, 0.0, -100.0, 3260000.0],
+ "shape": [600, 1000], "mask": null}
+```
+
+has the canonical JSON
+
+```
+{"crs":"EPSG:32615","mask":null,"shape":[600,1000],"transform":[100,0,500000,0,-100,3260000],"type":"regular"}
+```
+
+and the fingerprint `gulfo1-sha256:d03b987efa4021befd6fffc6214a414ad08e57c59f87a935d454c1805e76ce22`. The `conformance/` directory has fingerprint vectors for masked regular grids and for irregular grids with both geometry encodings.
 
 ### 3.7 Grid references
 
 A manifest `grid` entry without `type` is a reference to an external grid (§1.5):
 
 ```json
-"grid": {"fingerprint": "sha256:...", "count": 40, "cells": {"offset": 64, "length": 92}}
+"grid": {"fingerprint": "gulfo1-sha256:...", "count": 40, "cells": {"offset": 64, "length": 92}}
 ```
 
 - `fingerprint` is the referenced grid's (§3.6).
@@ -530,7 +555,7 @@ A crosswalk file is a Gulfo file whose `grid` is a reference (§3.7) to the cros
 **`overlay`** (irregular → irregular). The file has no arrays.
 
 ```json
-"crosswalk": {"kind": "overlay", "target": "sha256:...", "count": 1500, "pairs": {"offset": ..., "length": ...}}
+"crosswalk": {"kind": "overlay", "target": "gulfo1-sha256:...", "count": 1500, "pairs": {"offset": ..., "length": ...}}
 ```
 
 `pairs` is a table BLOB (§2.5) of `count` rows:
@@ -546,7 +571,7 @@ Rows are sorted by `source`, then `target`, with no duplicates, so the pairs of 
 **`zones`** (regular → irregular). The file has one array, named by `array`: `int32`, fill value `-1`, one entry, no axes and no overview levels. Its catalog has one row (the reference writer stores the target fingerprint in a `target` column).
 
 ```json
-"crosswalk": {"kind": "zones", "target": "sha256:...", "array": "zone", "pixels": {"offset": ..., "length": ...}}
+"crosswalk": {"kind": "zones", "target": "gulfo1-sha256:...", "array": "zone", "pixels": {"offset": ..., "length": ...}}
 ```
 
 - The array's value at a pixel is the level-0 storage index of the target cell whose polygon holds the pixel's centre, boundary included. If several do (on a shared edge, or where polygons overlap), the value is the lowest of their storage indexes. If none does, or the pixel is masked out, it is `-1`. Partly covered pixels are not split: a pixel belongs whole to one cell or to none.
@@ -766,7 +791,7 @@ Choosing the partition (guidance, not normative):
 A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`) that lets a reader find entries without opening every member. It has a GRID record and a footer like any Gulfo file. Its manifest has no arrays (`"arrays": {}`). It has an extra `"collection"` key:
 
 ```jsonc
-"grid": {"fingerprint": "sha256:..."},
+"grid": {"fingerprint": "gulfo1-sha256:..."},
 "arrays": {},
 "collection": {
   "members": [
@@ -809,8 +834,8 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
   "title": "Model outputs", "description": "...",   // optional
   "updated": "2026-12-14T10:00:00Z",
   "grids": [
-    {"href": "grids/cells.gulfo", "fingerprint": "sha256:...", "type": "regular", "crs": "EPSG:26915",
-     "levels": 6, "shape": [5824, 16640],            // irregular grids give "cells": n instead
+    {"href": "grids/cells.gulfo", "fingerprint": "gulfo1-sha256:...", "type": "regular", "crs": "EPSG:26915",
+     "shape": [5824, 16640],                         // irregular grids give "cells": n and "levels": L instead
      "bbox": [x0, y0, x1, y1], "bbox_wgs84": [lon0, lat0, lon1, lat1],
      "size": 123456, "footer": {"offset": 120000, "length": 900}, "updated": "2026-12-01T08:00:00Z",
      "uuid": "...", "generation": 1}
@@ -818,7 +843,7 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
   "datasets": [
     {"href": "stage/annual.gulfo", "kind": "file",    // or "collection" (a collection index, §8.2)
      "title": "Stage", "description": "...",         // from the manifest attrs, if present
-     "grid": "sha256:...", "attrs": {...},
+     "grid": "gulfo1-sha256:...", "attrs": {...},
      "subset_cells": 420,                           // only for a file on a cell subset (§1.5)
      "arrays": {
        "stage": {"dtype": "float32", "fill_value": "NaN", "dims": ["entry", "year", "y", "x"],
@@ -833,11 +858,11 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
      "uuid": "...", "generation": 31}
   ],
   "crosswalks": [
-    {"href": "xw/pixels_to_zones.gulfo", "kind": "zones", "source": "sha256:...", "target": "sha256:...",
+    {"href": "xw/pixels_to_zones.gulfo", "kind": "zones", "source": "gulfo1-sha256:...", "target": "gulfo1-sha256:...",
      "size": 1234, "footer": {...}, "updated": "...", "uuid": "...", "generation": 1}
   ],
   "children": [
-    {"href": "archive/gulfo-library.json", "title": "...", "grids": ["sha256:..."]}
+    {"href": "archive/gulfo-library.json", "title": "...", "grids": ["gulfo1-sha256:..."]}
   ]
 }
 ```
@@ -880,6 +905,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Version semantics (§2.6): the major version marks incompatible changes and is checked in both header and manifest; the minor version is informational once the format reaches 1.0.
 - Implementation details pinned down: the CRC-32 variant and single Zstandard frames (§2), each codec step's input types, rounding, wrapping and format version (§5), bit-array padding, the meaning of `levels` (§1.1), tie-breaks and arithmetic of overviews (§1.6), name rules, NaN as never data, append-only catalogs, axis ordering (§1.2–§1.4), string fill values for 64-bit integers (§2.4), reference checks (§2.2) and torn header writes (§6).
 - Core and extension codec steps (§5): `pcodec` is an extension, which core readers do without.
+- Grid fingerprints (§3.6) identify content only: a versioned scheme (`gulfo1-sha256:`), a canonical geometry digest in place of arc and cell-table digests, so encoding, quantization origin, arcs, representative points and overview geometry don't enter it, and regular grids no longer record a number of overview levels. Attribute columns in cells tables (§3.2) are allowed and left out. A worked example and JCS edge cases are given.
 
 ### Open questions
 
