@@ -235,7 +235,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
       "fill_value": "NaN",
       "dims": ["entry", "calendar_day", "cell"],
       "axes": [{"name": "calendar_day", "dtype": "date32", "sorted": true,
-                "values": {"offset": 123, "length": 4400}}],
+                "values": {"offset": 123, "length": 4400}, "attrs": {"long_name": "Model day"}}],
       "shape": [4, 1096, 2000],
       "chunks": [1, 366, 256],
       "catalog": {"offset": 456, "length": 2048},
@@ -245,10 +245,10 @@ The FOOT record payload is a zstd frame containing a JSON object:
       "codec_selection": "ranked",
       "overview": {"method": "mean", "levels": 3, "decimals": 4},
       "index": [{"offset": 789, "length": 61}, ...],
-      "attrs": {}
+      "attrs": {"long_name": "Daily mean salinity", "units": "1e-3", "cell_methods": "calendar_day: mean"}
     }
   },
-  "attrs": {}
+  "attrs": {"title": "Salinity, 4 runs", "license": "CC-BY-4.0"}
 }
 ```
 
@@ -260,7 +260,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
   - `created_by` names the software that created the file, and `written_by` the software that wrote this manifest. Both are product tokens as in an HTTP `User-Agent` ([RFC 9110 §10.1.5](https://www.rfc-editor.org/rfc/rfc9110#section-10.1.5)): `name/version`, optionally followed by comments in parentheses. Later commits keep `created_by`. Readers MAY use these to work around known bugs of particular writers, and MUST NOT otherwise read a file differently because of them.
   - `created` and `committed` (optional) are the UTC times of the file's first commit and of this one, in [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) form with a `Z` suffix. Writers that need reproducible output leave them out.
 - `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
-- `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information.
+- `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information. An axis MAY have `bounds`, a table BLOB with one row per value and columns `start` and `end` of the axis's type, giving the interval each value stands for (a water year from October to September, say); a writer that extends the axis writes new bounds too. An axis MAY have `attrs` (§2.7).
 - `overview` gives the overview method and number of levels (§1.6). For float arrays with `mean` or `sum`, it MAY have `decimals`, the decimal places the results are rounded to (§1.6); when it is absent or `null` they are not rounded. Writers that choose `decimals` from the first data (§7) use `null` to record that the choice was made and the results are exact, and leave the key out until then. Readers don't need it, since overview values are stored.
 - `codec_selection` is how writers choose among `pipelines` for new and merged chunks: `"ranked"`, `"smallest"` or `"first"` (§5). It only matters to writers; readers MAY ignore it.
 - `fallback` (optional) is the index of the pipeline writers use when no other applies (§5); when it is absent, the last pipeline is the fallback. It only matters to writers.
@@ -291,7 +291,7 @@ Catalogs, axis values, `CATL` rows, grid cell tables, the collection index and e
               "parts": [[9, [{"name": "bytes"}, {"name": "zstd", "level": 9}]], [14, ...], [20, ...]]}]}
 ```
 
-Each part is a 1-D array encoded with a pipeline (§5) and stored as `[byte length, pipeline]`. Its element count isn't stored; it follows from the group's row count and the parts before it. A part with 0 elements has length 0 and pipeline `[bytes]`.
+Each part is a 1-D array encoded with a pipeline (§5) and stored as `[byte length, pipeline]`. Its element count isn't stored; it follows from the group's row count and the parts before it. A part with 0 elements has length 0 and pipeline `[bytes]`. A column MAY have `attrs` (§2.7), such as a catalog column's `description` and `units`.
 
 **Row groups.** A header MAY have `"group_rows": B`, an integer with `0 < B < rows`. The rows are then split into groups of `B` (the last one holds the rest), and each column's `parts` list holds the parts of group 0, then those of group 1, and so on, each group's parts encoding just its rows. Every group has the same parts (a column with `"nulls": true` has a validity part in every group). Without `group_rows` the table is one group of `rows` rows. A column's bytes are still contiguous, and so are each group's within it, so a reader can fetch some groups of some columns. Writers use groups only for large tables that readers query in parts, such as the cells tables of large grids (§3.2).
 
@@ -326,6 +326,7 @@ Because part sizes are in the header, a reader can fetch a subset of columns (an
 | id index `groups` | `first`: `int64` | row group of `ids` | 3.2 |
 | cell subset `cells` | `cell`: `int32` | subset cell | 3.7 |
 | zones `pixels` | `pixels`: `int64` | target level-0 cell | 3.8 |
+| axis `bounds` | `start`, `end`: the axis's type | axis value | 2.4 |
 | `coverage` | `start_0`, `stop_0`, then `start_i`, `stop_i` for each axis: `int64` | box | 2.4 |
 | page directory | `chunks_offset`, `chunks_length`, `slices_offset`, `slices_length`, then `n_i` for each axis: `int64` | entry chunk | 4.6 |
 | chunk index page | `offset`, `length`: `uint64` | chunk | 4.6 |
@@ -400,9 +401,53 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 |---|---|---|---|---|
 | (none yet) | | | | |
 
+### 2.7 Attributes
+
+`attrs` objects (in the manifest, each array, each axis, and each table column) hold metadata for people and applications. Readers needn't interpret them. The keys below have the meanings given here, adapted from the [CF conventions](https://cfconventions.org) and [STAC](https://stacspec.org). Writers SHOULD use these keys for these things and MUST NOT use them for anything else. Other keys are free for users.
+
+*File* (manifest `attrs`):
+
+| Key | Value |
+|---|---|
+| `title`, `description` | short title and longer description, plain text |
+| `keywords` | list of strings |
+| `license` | [SPDX](https://spdx.org/licenses/) license expression, such as `"CC-BY-4.0"` |
+| `institution` | who produced the data |
+| `source` | how it was produced: model name and version, or instrument |
+| `history` | list of processing steps, oldest first, one string each |
+| `references` | list of citations or URLs that describe the data or the method |
+
+*Array* (array `attrs`):
+
+| Key | Value |
+|---|---|
+| `long_name` | descriptive name, such as `"Daily mean salinity"` |
+| `units` | units of the values as a [UDUNITS-2](https://docs.unidata.ucar.edu/udunits/current/) string, as in CF (`"m"`, `"kg m-2 s-1"`, `"1"` for dimensionless) |
+| `standard_name` | a [CF standard name](https://cfconventions.org/Data/cf-standard-names/current/build/cf-standard-name-table.html) |
+| `cell_methods` | how each value summarizes its cell and axis interval, in CF syntax with axis names, such as `"calendar_year: maximum"` or `"cell: mean"` |
+| `valid_min`, `valid_max` | the range of meaningful values |
+| `categories` | for categorical arrays, the legend: a list of `{"value", "label"}` objects, optionally with `description` and `color` (`"#rrggbb"`), in display order |
+| `vertical_crs` | for heights, depths and stages: the vertical CRS or datum of the values, in the form of `crs` (§3) |
+
+*Axis* (the `attrs` of an entry in an array's `axes`, §2.4):
+
+| Key | Value |
+|---|---|
+| `long_name`, `units`, `standard_name` | as for arrays |
+| `calendar` | a CF calendar (`"standard"`, `"noleap"`, `"360_day"`, …) for a time axis stored as integer offsets |
+| `positive` | `"up"` or `"down"`, for vertical axes |
+
+A time axis on a calendar that `date32` and timestamps can't represent (models often use `noleap` or `360_day`) stores integer offsets with `units` in CF form (`"days since 2000-01-01"`) and a `calendar`.
+
+*Table column* (the `attrs` of a column in a table header, §2.5, such as a catalog column): `description` and `units`.
+
 ---
 
 ## 3. Grid definition
+
+**CRS.** `crs` is the CRS of the grid's coordinates, in one of two forms. A CRS that an authority defines is the string `AUTHORITY:CODE`, with the authority in upper case and no spaces, such as `"EPSG:32615"`, and writers MUST use this form for such a CRS. Any other CRS, such as a model's local projection, is a [PROJJSON](https://proj.org/specifications/projjson.html) object. Two grids are in the same CRS (§3.8) when their `crs` values are equal: the same string, or PROJJSON objects with the same canonical JSON (§3.6). A grid MAY also have `crs_epoch`, the coordinate epoch of a dynamic CRS as a decimal year (for example `2024.5`).
+
+**Edges.** The edges of cells are straight lines in the CRS's coordinates (planar), also when the CRS is geographic: an edge between two longitude–latitude vertices is a straight line in longitude and latitude, not a great-circle arc. Point-in-polygon tests, overlay areas (§3.8) and cell areas use planar geometry.
 
 ### 3.1 Regular
 
@@ -428,6 +473,7 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
   "geometry_encoding": "topology",
   "topology": {"quantum": 0.01, "origin": [499947.9, 3199948.69]},
   "count": 100000,
+  "bbox": [499950.0, 3199950.0, 560020.0, 3260040.0],
   "cells": {"offset": ..., "length": ...},
   "arcs": {"offset": ..., "length": ...},
   "index": {"offset": ..., "length": ...},
@@ -459,6 +505,8 @@ A `cells` table MAY have further columns of attributes, such as zone names or ba
 With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers. On the synthetic 100,000-cell grid, snapping the representative point took `x` and `y` from 0.80 MB to 0.41 MB, and the level-0 table from 3.08 MB to 2.69 MB. Integer columns would save under 0.1% more, so the columns stay float64.
 
 With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to (§3.5). The `polygons` encoding has no `arcs` and stores each cell's polygon independently; it is for grids that aren't valid coverages.
+
+`bbox` is `[xmin, ymin, xmax, ymax]` over the bounding boxes of the level-0 cells, so a client can place the grid without reading its tables. Writers MUST write it.
 
 **Spatial index.** A level whose `cells` table has row groups (§2.5) MUST have an `index`, and other levels MUST NOT. `index` is a table BLOB (§2.5) with one row per row group: `xmin`, `ymin`, `xmax`, `ymax` over the boxes of its cells. A group whose cells all lack geometry has four NaNs. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The reference writer uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB, against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms. The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
 
@@ -514,7 +562,7 @@ The writer computes the fingerprint and stores it in the grid definition's `fing
 
 - *Regular:* the digest of the canonical JSON of the definition without `fingerprint`, with `mask` given as the hex SHA-256 of the mask's `bits` column (§3.1), or `null`.
 - *Irregular:* the digest of the canonical JSON of `{"def": D, "counts": C, "digests": H}`:
-  - `D` is the definition without `cells`, `arcs`, `index`, `id_index`, `levels`, `count`, `geometry_encoding`, `topology`, `order` and `fingerprint`: its `type`, its `crs` and any top-level keys an extension added (§2.6).
+  - `D` is the definition without `bbox`, `cells`, `arcs`, `index`, `id_index`, `levels`, `count`, `geometry_encoding`, `topology`, `order` and `fingerprint`: its `type`, its `crs` and any top-level keys an extension added (§2.6).
   - `C` is the list of cell counts, level 0 first.
   - `H` is a list of hex SHA-256 digests: of the level-0 `id` column, the level-0 `area` column and the level-0 geometry (below), then, for each overview level, of its `parent` column and its `area` column. A column's digest is taken over its values as little-endian bytes, without any header.
 
@@ -858,9 +906,10 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
   "title": "Model outputs", "description": "...",   // optional
   "updated": "2026-12-14T10:00:00Z",
   "grids": [
-    {"href": "grids/cells.gulfo", "fingerprint": "gulfo1-sha256:...", "type": "regular", "crs": "EPSG:26915",
-     "shape": [5824, 16640],                         // irregular grids give "cells": n and "levels": L instead
-     "bbox": [x0, y0, x1, y1], "bbox_wgs84": [lon0, lat0, lon1, lat1],
+    {"href": "grids/cells.gulfo", "fingerprint": "gulfo1-sha256:...", "type": "regular",
+     "proj:code": "EPSG:26915",                      // or "proj:projjson": {...}
+     "proj:shape": [5824, 16640], "proj:transform": [a, b, c, d, e, f],  // irregular grids give "cells": n and "levels": L instead
+     "bbox": [lon0, lat0, lon1, lat1], "proj:bbox": [x0, y0, x1, y1],
      "size": 123456, "footer": {"offset": 120000, "length": 900}, "updated": "2026-12-01T08:00:00Z",
      "uuid": "...", "generation": 1}
   ],
@@ -892,7 +941,7 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
 ```
 
 - `href`s are relative to the library file and use `/`.
-- **Grids.** One record per grid fingerprint found below the prefix. A grid file (a grid and no arrays) is the preferred `href`; otherwise it is any file that embeds the grid. `bbox` is in the grid's CRS (a regular grid's transform corners, or the union of an irregular grid's cell bounds). `bbox_wgs84` is that box transformed to longitude and latitude, or null if the CRS can't be transformed.
+- **Grids.** One record per grid fingerprint found below the prefix. A grid file (a grid and no arrays) is the preferred `href`; otherwise it is any file that embeds the grid. The CRS and box use the names of STAC and its [projection extension](https://github.com/stac-extensions/projection): `proj:code` holds a string `crs` and `proj:projjson` a PROJJSON one (§3), and `proj:bbox` is the grid's box in its CRS (a regular grid's transform corners, or an irregular grid's `bbox`). `bbox` is that box transformed to WGS 84 longitude and latitude, as STAC requires, or null if the CRS can't be transformed. These names contain `:`, an exception to the naming rule of §2.6.
 - **Datasets.** One record per data file and per collection index. Members of a listed collection index appear in its `members` list instead of as datasets of their own. `subset_cells` gives the cell count of a file on a cell subset (§1.5). For each array:
   - `catalog.values` lists the distinct values of each catalog column that has at most 64 of them (a writer MAY choose another limit);
   - for each axis, `first` and `last` are its first and last values;
@@ -932,6 +981,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Grid fingerprints (§3.6) identify content only: a versioned scheme (`gulfo1-sha256:`), a canonical geometry digest in place of arc and cell-table digests, so encoding, quantization origin, arcs, representative points and overview geometry don't enter it, and regular grids no longer record a number of overview levels. Attribute columns in cells tables (§3.2) are allowed and left out. A worked example and JCS edge cases are given.
 - Concurrency (§6.2): one writer holding a write lock; readers never replay compaction journals but read through complete ones (§4.3); remote readers pin the version they opened with `If-Match` (§6.1); `FREE` records for padding and reserved space (§2.2).
 - Data-model gaps: masked cells of arrays without a fill value (§4.4), catalogs with no columns (§1.3), unique cell ids and an optional id index for large grids (§1.1, §3.2), and size limits and the range of `order.bits` (§3.3).
+- Metadata (§2.7, §3): well-known `attrs` keys for files, arrays, axes and table columns (from CF and STAC), including categorical legends and non-standard calendars; axis `attrs` and `bounds`; CRS as `AUTHORITY:CODE` or PROJJSON, with `crs_epoch`; planar edges; an irregular grid `bbox`; and library records that use STAC's `bbox` and projection fields.
 
 ### Open questions
 
