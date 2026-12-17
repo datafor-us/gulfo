@@ -338,7 +338,20 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 
 **Pipeline steps.** A step with a name or a parameter that a reader doesn't recognize is unsupported, since a parameter can change the decoding (as `decimal`'s `mask` does, §5). A reader MUST fail to decode a chunk, slice or table part that uses such a step, and MAY still decode the others. A writer MUST NOT modify an array that has a pipeline with an unsupported step, since merging decodes chunks. Steps therefore never appear in `requires`.
 
-**Enumerations.** An unknown grid `type` or `geometry_encoding` blocks the file, an unknown array `dtype` the array, and an unknown crosswalk `kind` the crosswalk. An unknown table column `type` makes only that column unreadable: the reader skips its parts, whose byte lengths are in the header. An unknown overview `method` doesn't affect readers, since overview values are stored (§1.6), but a writer MUST NOT modify an array whose method it doesn't support.
+**Enumerations.** Later versions add values to the sets below, such as new grid types or dtypes. Software detects a value it doesn't support by the value itself, so a new value needs no `requires` entry. An unknown value has this effect:
+
+| Value | Defined in | Effect of an unknown value |
+|---|---|---|
+| grid `type` | §3 | blocks the file |
+| `geometry_encoding` | §3.2 | blocks the file |
+| array `dtype` | §1.2 | blocks the array |
+| `fill_value` string | §2.4 | blocks the array |
+| crosswalk `kind` | §3.8 | blocks the crosswalk |
+| table column `type`, including timestamp and duration units and list element types | §2.5 | makes the column unreadable; the reader skips its parts, whose byte lengths are in the header |
+| overview `method` | §1.6 | none for readers, since overview values are stored; a writer MUST NOT modify the array |
+| `codec_selection` | §2.4 | none for readers; a writer MAY choose pipelines any way it likes |
+| `order.curve` | §3.3 | none: readers use the order as recorded, and grids are never modified |
+| library record `kind` | §8.3 | the client skips the record |
 
 **Names.** Features, keys, codec steps and enumeration values defined by this specification use only `a`–`z`, `0`–`9` and `_`. Extensions put a reverse-DNS prefix on theirs, such as `org.example.chunk_stats`, so they can't collide with each other or with later versions of this specification.
 
@@ -448,7 +461,7 @@ A **coverage** is a set of polygons that don't overlap and whose shared boundari
 
 ### 3.6 Fingerprint
 
-The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string.
+The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string. Each grid type defines what its fingerprint covers, so a grid type added in a later version defines its own inputs, on the same principle of content rather than encoding.
 
 The fingerprint covers the grid's content, not its encoding: BLOBs enter it through digests of their decoded content, so it doesn't depend on the compressor, its version or level, the pipelines or the row groups a writer chose, and two implementations that write the same grid get the same fingerprint.
 
@@ -822,6 +835,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Libraries (§8.3): a `gulfo-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
 - Compatibility rules (§2.6): required header flags, `requires` lists for readers and writers, unknown keys carried over by writers, strict codec steps, and namespaced extension names, so that later versions can add features that older software either ignores safely or refuses.
 - File identity and history in the manifest (§2.4): `uuid`, `generation`, `created_by`, `written_by` and optional timestamps. Collection indexes and libraries record `uuid` and `generation` to detect replaced or changed files.
+- Unknown enumeration values (§2.6): a table of each extensible value set and what software does with a value it doesn't support.
 - Pipelines can be appended to an array that already has chunks (§5), with an optional `fallback` index for writers.
 - Version semantics (§2.6): the major version marks incompatible changes and is checked in both header and manifest; the minor version is informational once the format reaches 1.0.
 
@@ -830,4 +844,6 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - After 0.2: an optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level. Not planned for 0.2; the library's distinct catalog values (§8.3) cover simple browsing.
 - A "union" axis whose values only some entries have (filled elsewhere), if dense axes prove too strict.
 - Topology for meshes with non-polygonal elements (UGRID edges and nodes as data locations).
+- Further grid types: `curvilinear` (structured `(y, x)` cells with 2-D corner coordinates, as many ocean and hydrodynamic models write) and discrete global grids (H3, HEALPix, S2), whose cells need no stored geometry.
+- Further dtypes (`float16`, complex) and table column types (`decimal128`, `struct`).
 - Registering `decimal` and `xor` as Zarr v3 codecs so the chunk encoding is interoperable.
