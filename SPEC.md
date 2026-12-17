@@ -226,6 +226,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
 ```
 
 - `fill_value` is a JSON number, one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`, or `null` for no fill value. Without a fill value, positions never written read as zero (`false` for `bool`), values at masked-out cells of a regular grid are stored as written, and overviews treat every value at an existing cell as valid.
+- `format` is always `"gulfo"`. `version` is `[major, minor]`, as in the header (§2.6).
 - `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
 - `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information.
 - `overview` gives the overview method and number of levels (§1.6). For float arrays with `mean` or `sum`, it MAY have `decimals`, the decimal places the results are rounded to (§1.6); when it is absent or `null` they are not rounded. Writers that choose `decimals` from the first data (§7) use `null` to record that the choice was made and the results are exact, and leave the key out until then. Readers don't need it, since overview values are stored.
@@ -287,7 +288,11 @@ Because part sizes are in the header, a reader can fetch a subset of columns (an
 
 The format grows by adding JSON keys, record types, codec steps, BLOBs and enumeration values. Most additions are safe for software that doesn't know them to ignore. Some aren't: ignoring them would return wrong values (as a reader that skipped `SLCE` records would), or a writer that doesn't know them would leave them wrong when it modifies the file. These rules say which is which, so that software written for one version handles files written for a later one.
 
-**Versions.** The major version (§2.1) changes only for changes that make every file unreadable to older readers. The minor version records which edition of this specification the writer followed. Readers MUST NOT reject a file because of its minor version; they rely on `requires` and the required flags instead.
+**Versions.** A file's version, `major.minor`, is stored twice: in the header (§2.1) and as `version` in the manifest (§2.4), since a reader that starts at the end of the file (§6.1) may never read the header.
+
+- The **major** version changes only for incompatible changes: to the header, the trailer or the record framing, to how the manifest is encoded, or to the meaning of anything an earlier version defined. Readers MUST reject a file whose major version they don't support, and a file whose header and manifest give different major versions.
+- The **minor** version changes when this specification adds something: keys, record types, codec steps, enumeration values or features (below). It records which edition of the specification the writer followed, for information only. Readers MUST NOT reject a file because of its minor version; they rely on `requires` and the required flags instead. A writer puts its own minor version in each manifest it writes, and MAY leave the header's unchanged, so the two can differ: for example, after newer software appends to a file that older software created.
+- **Drafts.** While the major version is 0, this specification is a draft. A new minor version MAY make incompatible changes, and readers MAY reject minor versions they don't support. The rules above apply in full from version 1.0.
 
 **Required flags.** The header's required flags (§2.1) are for features of the container that a reader needs before it reads any JSON, such as a change in how records are framed. A reader MUST reject a file with a bit set that it doesn't support. Writers set a bit only in files that use its feature.
 
@@ -641,7 +646,7 @@ Why it matters: full-size axis chunks pad the last time chunk with NaN, which us
 - To commit, the writer writes the FOOT record and trailer, flushes them to stable storage, then rewrites the header's footer pointer.
 - A file whose trailer is missing or doesn't match the header is still valid up to the header's footer. Writers resuming such a file MUST truncate it to the end of that footer's trailer first. For a file with a zero footer pointer, that footer is the one readers locate (§2.1).
 - Readers MUST check the CRC-32 of every record they read whole, and MUST report a mismatch as an error instead of returning the record's data. A partial table read (§2.5) is the only exception.
-- Readers MUST reject a file whose major version they don't support, and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes, and MUST reject a file with a required flag bit set that they don't support (§2.6).
+- Readers MUST reject a file whose major version they don't support or whose header and manifest major versions differ (§2.6), and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes, and MUST reject a file with a required flag bit set that they don't support (§2.6).
 
 The `conformance/` directory holds files that exercise this specification, with the values a reader must decode from them and the files it must reject.
 
@@ -799,6 +804,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Grid fingerprints (§3.6) over decoded content (mask bits, parent indexes, table and arc digests) instead of the stored BLOB bytes, so they are the same whatever compressor, pipelines or row groups wrote the grid.
 - Libraries (§8.3): a `gulfo-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
 - Compatibility rules (§2.6): required header flags, `requires` lists for readers and writers, unknown keys carried over by writers, strict codec steps, and namespaced extension names, so that later versions can add features that older software either ignores safely or refuses.
+- Version semantics (§2.6): the major version marks incompatible changes and is checked in both header and manifest; the minor version is informational once the format reaches 1.0.
 
 ### Open questions
 
