@@ -201,6 +201,12 @@ The FOOT record payload is a zstd frame containing a JSON object:
 {
   "format": "gulfo",
   "version": [0, 1],
+  "uuid": "0193c4e2-7a51-7c3e-9f0a-5b8d2e61f4a7",
+  "generation": 12,
+  "created_by": "gulfo-rs/0.2.0",
+  "written_by": "gulfo-rs/0.2.1 (python 3.12)",
+  "created": "2026-12-01T08:00:00Z",
+  "committed": "2026-12-14T10:00:00Z",
   "grid": { ... } | {"fingerprint": "sha256:..."},
   "arrays": {
     "sal": {
@@ -227,6 +233,11 @@ The FOOT record payload is a zstd frame containing a JSON object:
 
 - `fill_value` is a JSON number, one of the strings `"NaN"`, `"Infinity"` or `"-Infinity"`, or `null` for no fill value. Without a fill value, positions never written read as zero (`false` for `bool`), values at masked-out cells of a regular grid are stored as written, and overviews treat every value at an existing cell as valid.
 - `format` is always `"gulfo"`. `version` is `[major, minor]`, as in the header (§2.6).
+- `uuid`, `generation`, `created_by` and `written_by` identify the file and its history. Writers MUST write them.
+  - `uuid` identifies the file: a random UUID ([RFC 9562](https://www.rfc-editor.org/rfc/rfc9562), version 4 or 7) in lowercase hyphenated form, chosen when the file is created. Every later commit keeps it, including compaction (§4.3), and so does copying the file. Software that writes a new file from another file's content (a cell subset, a conversion, a query response) MUST choose a new one. A writer MAY take the UUID from its caller, so that tests can write identical files.
+  - `generation` counts commits: 1 for the file's first commit, and one more than the previous manifest's for each later one, compaction included. Together, `uuid` and `generation` identify a state of the file: two manifests with the same pair describe the same data, unless a file was copied and the copies were then written separately.
+  - `created_by` names the software that created the file, and `written_by` the software that wrote this manifest. Both are product tokens as in an HTTP `User-Agent` ([RFC 9110 §10.1.5](https://www.rfc-editor.org/rfc/rfc9110#section-10.1.5)): `name/version`, optionally followed by comments in parentheses. Later commits keep `created_by`. Readers MAY use these to work around known bugs of particular writers, and MUST NOT otherwise read a file differently because of them.
+  - `created` and `committed` (optional) are the UTC times of the file's first commit and of this one, in [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339) form with a `Z` suffix. Writers that need reproducible output leave them out.
 - `dims` names every dimension: `entry`, then the axes in order, then the grid's spatial dims. `shape` and `chunks` follow the same order.
 - `axes` lists the named axes in dimension order (it MAY be empty). `values` points to a table BLOB (§2.5) with one column, named after the axis, holding the axis values. `dtype` is that column's type, for information.
 - `overview` gives the overview method and number of levels (§1.6). For float arrays with `mean` or `sum`, it MAY have `decimals`, the decimal places the results are rounded to (§1.6); when it is absent or `null` they are not rounded. Writers that choose `decimals` from the first data (§7) use `null` to record that the choice was made and the results are exact, and leave the key out until then. Readers don't need it, since overview values are stored.
@@ -643,7 +654,7 @@ Why it matters: full-size axis chunks pad the last time chunk with NaN, which us
 ## 6. Write protocol and integrity
 
 - Records are only ever appended, never modified in place, except for the header's footer pointer (24 bytes) and an in-place tail rewrite with a journal (§4.3).
-- To commit, the writer writes the FOOT record and trailer, flushes them to stable storage, then rewrites the header's footer pointer.
+- To commit, the writer writes the FOOT record, whose manifest has the next `generation` (§2.4), and the trailer, flushes them to stable storage, then rewrites the header's footer pointer.
 - A file whose trailer is missing or doesn't match the header is still valid up to the header's footer. Writers resuming such a file MUST truncate it to the end of that footer's trailer first. For a file with a zero footer pointer, that footer is the one readers locate (§2.1).
 - Readers MUST check the CRC-32 of every record they read whole, and MUST report a mismatch as an error instead of returning the record's data. A partial table read (§2.5) is the only exception.
 - Readers MUST reject a file whose major version they don't support or whose header and manifest major versions differ (§2.6), and a file whose footer pointer lies past the end of the file or doesn't locate a `FOOT` record. They MUST ignore the reserved header bytes, and MUST reject a file with a required flag bit set that they don't support (§2.6).
@@ -706,6 +717,7 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
 "collection": {
   "members": [
     {"path": "elev_000.gulfo",                       // relative to the index file
+     "uuid": "0193c4e2-7a51-7c3e-9f0a-5b8d2e61f4a7", "generation": 7,
      "footer": {"offset": 2484012345, "length": 1873, "crc": 305419896},
      "entries": {"elev": 1}}
   ],
@@ -725,11 +737,11 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
 - `signature` is what members must share (§8.1): the array's dtype, its `fill_value` (§2.4) as JSON text (`"-2147483648"`, `"\"NaN\""` or `"null"`), the catalog's column names and table types (§2.5), and each axis as `[name, dtype, sorted]`.
 - `catalog` is the union catalog in collection entry order. It has two extra columns: `__member` (index into `members`) and `__entry` (the entry index within that member).
 - `axes` holds the collection's axis values (the longest member's, for sorted axes).
-- `footer` records each member's committed footer pointer and crc (from its header) when the index was written.
+- `footer` records each member's committed footer pointer and crc (from its header) when the index was written, and `uuid` and `generation` its manifest's (§2.4).
 - `grid` references the members' grid by fingerprint (§3.7). A reader finds it as for any reference, or uses a member that embeds it.
 - `collection` MAY have `requires` (§2.6).
 
-The members are authoritative and the index is a cache. A reader opening a member SHOULD compare the member's header footer pointer with the recorded one. If they differ, the member was appended to or compacted since the index was written. The index is still valid for that member if the member's entry counts are unchanged and each of its axes is still a prefix of the index's axis values. Otherwise the reader MUST NOT trust the index for that member and SHOULD report that the index needs rewriting.
+The members are authoritative and the index is a cache. A reader opening a member SHOULD compare the member's header footer pointer with the recorded one, which needs only the header, and MUST compare the `uuid` and `generation` of the member's manifest with the recorded ones once it has read it. If the `uuid` differs, the path now holds a different file, and the reader MUST NOT trust the index for that member. If the footer pointer or the `generation` differs, the member was appended to or compacted since the index was written. The index is still valid for that member if the member's entry counts are unchanged and each of its axes is still a prefix of the index's axis values. Otherwise the reader MUST NOT trust the index for that member and SHOULD report that the index needs rewriting.
 
 A reader MUST NOT read a member through the recorded footer without checking the header. After an append, the old footer is still a valid FOOT record at its old offset, so a crc check passes. That footer describes an older snapshot, which misses the new data. After an in-place compaction (§4.3), the old offset may hold unrelated bytes.
 
@@ -746,7 +758,8 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
     {"href": "grids/cells.gulfo", "fingerprint": "sha256:...", "type": "regular", "crs": "EPSG:26915",
      "levels": 6, "shape": [5824, 16640],            // irregular grids give "cells": n instead
      "bbox": [x0, y0, x1, y1], "bbox_wgs84": [lon0, lat0, lon1, lat1],
-     "size": 123456, "footer": {"offset": 120000, "length": 900}, "updated": "2026-12-01T08:00:00Z"}
+     "size": 123456, "footer": {"offset": 120000, "length": 900}, "updated": "2026-12-01T08:00:00Z",
+     "uuid": "...", "generation": 1}
   ],
   "datasets": [
     {"href": "stage/annual.gulfo", "kind": "file",    // or "collection" (a collection index, §8.2)
@@ -761,11 +774,12 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
                            "first": 2025, "last": 2079,
                            "data": {"count": 52, "first": 2025, "last": 2079, "values": [...]}}]}
      },
-     "size": 987654321, "footer": {"offset": 987650000, "length": 4100}, "updated": "..."}
+     "size": 987654321, "footer": {"offset": 987650000, "length": 4100}, "updated": "...",
+     "uuid": "...", "generation": 31}
   ],
   "crosswalks": [
     {"href": "xw/pixels_to_zones.gulfo", "kind": "zones", "source": "sha256:...", "target": "sha256:...",
-     "size": 1234, "footer": {...}, "updated": "..."}
+     "size": 1234, "footer": {...}, "updated": "...", "uuid": "...", "generation": 1}
   ],
   "children": [
     {"href": "archive/gulfo-library.json", "title": "...", "grids": ["sha256:..."]}
@@ -780,7 +794,7 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
   - for each axis, `first` and `last` are its first and last values;
   - `data` summarizes coverage (§2.4) across entries: the number of positions holding data in any entry, the first and last of them, and, when some positions hold no data and at most 64 do, their values. `entries_with_data` counts entries with any coverage. Collection records have no `data` and no `entries_with_data`, since they come from the index alone.
 - **Crosswalks.** One record per crosswalk file (§3.8). `source` and `target` are fingerprints. Each file serves both directions.
-- **Freshness.** `size`, `footer` (the committed footer pointer from the header, §2.1) and `updated` (modification time, UTC) let a client detect a stale record. If the header's footer pointer differs from the recorded one, the file was appended to or compacted since the library was written.
+- **Freshness.** `size`, `footer` (the committed footer pointer from the header, §2.1) and `updated` (modification time, UTC) let a client detect a stale record. If the header's footer pointer differs from the recorded one, the file was appended to or compacted since the library was written. `uuid` and `generation` are the file's (§2.4). A client that has read the file's manifest compares them too: a different `uuid` means the `href` now holds another file, and a different `generation` that the file has changed. They are also stable keys for caching what a client read from the file.
 - **Children.** A subdirectory that holds its own `gulfo-library.json` is linked as a child instead of being listed, so a large tree is indexed level by level and each level can be rewritten on its own. A child record lists every grid fingerprint reachable through it, so a client resolving a grid knows which child to fetch.
 - A writer MAY list files it couldn't read under `skipped` ({`href`, `error`}).
 - `gulfo_library` changes only when older clients couldn't use the layout at all; clients MUST reject a value they don't support. Otherwise the library follows the rules of §2.6: it MAY have `requires`, and clients ignore keys they don't recognize.
@@ -804,6 +818,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Grid fingerprints (§3.6) over decoded content (mask bits, parent indexes, table and arc digests) instead of the stored BLOB bytes, so they are the same whatever compressor, pipelines or row groups wrote the grid.
 - Libraries (§8.3): a `gulfo-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
 - Compatibility rules (§2.6): required header flags, `requires` lists for readers and writers, unknown keys carried over by writers, strict codec steps, and namespaced extension names, so that later versions can add features that older software either ignores safely or refuses.
+- File identity and history in the manifest (§2.4): `uuid`, `generation`, `created_by`, `written_by` and optional timestamps. Collection indexes and libraries record `uuid` and `generation` to detect replaced or changed files.
 - Version semantics (§2.6): the major version marks incompatible changes and is checked in both header and manifest; the minor version is informational once the format reaches 1.0.
 
 ### Open questions
