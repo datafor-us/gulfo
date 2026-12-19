@@ -10,7 +10,9 @@ Gulfo (Geospatial Unified Lattice Format) is a single-file format for data on a 
 
 The format is built for workloads that write once and read many times. A typical example is an ensemble of thousands of simulation runs on one grid, read as maps (one run, one time, all cells) and as ensemble time series (all runs, all times, one cell).
 
-The key words MUST, SHOULD and MAY are used as in RFC 2119.
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in [BCP 14](https://www.rfc-editor.org/info/bcp14) (RFC 2119, RFC 8174) when, and only when, they appear in capitals.
+
+Indented notes headed **Rationale** or **Reference writer** are non-normative. They give the reasons for a design choice, measurements on synthetic data (made with the scripts in the repository's `benchmarks/` directory), and the choices of the reference implementation where the specification leaves them open. They contain no requirements. Paragraphs headed **Guidance** are advice to writers.
 
 ---
 
@@ -60,7 +62,7 @@ The catalog is a table with exactly one row per entry, where row `i` describes e
 
 **Catalog column or axis?** A dimension SHOULD be an axis when (1) its values are shared by the entries and known up front, or extended only at the end; (2) nearly every entry has data for every value, independent of the other catalog columns; (3) the values measure the same quantity in the same units (different variables are separate arrays); and (4) reads slice across it, such as time series or all asset types at one cell. Everything else, such as run identifiers, scenarios and sparse combinations, belongs in the catalog.
 
-> Why not put time in the catalog? Time is a dense axis that is read in ranges and compresses well with delta coding (§5). A catalog row per day would multiply the catalog by tens of thousands of rows. It would also stop chunks from grouping "several runs × a year of days", which balanced reads depend on. The same holds for any dense axis.
+> **Rationale.** Why not put time in the catalog? Time is a dense axis that is read in ranges and compresses well with delta coding (§5). A catalog row per day would multiply the catalog by tens of thousands of rows. It would also stop chunks from grouping "several runs × a year of days", which balanced reads depend on. The same holds for any dense axis.
 
 ### 1.4 Axes
 
@@ -99,7 +101,11 @@ So that two writers store the same overviews:
 - *Ties.* On a regular grid, `mode` picks, among the most frequent values, the one that comes first in the child order of `nearest`. On an irregular grid, `mode` picks the smallest of the values with the largest total area, and `nearest` the child with the lowest storage index among those with the largest area.
 - *Arithmetic.* `mean` and `sum` are computed in float64, adding children in child order (upper-left to lower-right, or storage order). Writers MAY add them in another order, such as pairwise, which can change the last bits of float results; `decimals` (below) removes such differences in practice. Integer results are rounded as above, then clamped to the range of the dtype, so a `sum` that overflows its dtype stores the dtype's minimum or maximum. Writers SHOULD give `sum` arrays a dtype wide enough for the sums of the top level. Integers beyond 2^53 lose precision in float64.
 
-Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. A result of -0 is stored as +0, so `decimal` (§5) needn't mask it. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data; the reference writer uses the `decimal` exponent (§5) it detects in the first data written. Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 6.9 MB, because `decimal` then applies to them as it does to level 0. Lossless codecs can't recover this, since the low bits of an exact mean are effectively random: re-encoding each exact overview chunk with the smallest of the default pipelines and three extra ones (`xor` then `pcodec`; `pcodec` at level 12; `xor`, byte `shuffle` and `zstd` at level 19) gave 28.0 MB (`benchmarks/daily_figures.py`). So the format rounds rather than adding overview-specific pipelines.
+Float arrays whose overview declares `decimals` d (§2.4) round `mean` and `sum` results the same way, to d decimal places: `rint(v · 10^d) / 10^d`, computed in float64 with ties to even, before the cast to the array dtype. A result of -0 is stored as +0, so `decimal` (§5) needn't mask it. Parents that get the fill value are not rounded. Writers SHOULD set `decimals` to the decimal places of the data.
+
+> **Reference writer.** It sets `decimals` to the `decimal` exponent (§5) it detects in the first data written.
+>
+> **Rationale.** Digits beyond the data's own are float noise, and they make a mean incompressible: on the synthetic daily dataset of the README, rounding to the data's 2 decimals took the overview levels from 29.4 MB to 6.9 MB, because `decimal` then applies to them as it does to level 0. Lossless codecs can't recover this, since the low bits of an exact mean are effectively random: re-encoding each exact overview chunk with the smallest of the default pipelines and three extra ones (`xor` then `pcodec`; `pcodec` at level 12; `xor`, byte `shuffle` and `zstd` at level 19) gave 28.0 MB (`benchmarks/daily_figures.py`). So the format rounds rather than adding overview-specific pipelines.
 
 ### 1.7 Crosswalks
 
@@ -315,7 +321,9 @@ Null rows still have a value slot, which holds 0, an empty string or an empty li
 
 A header MAY have `requires` (§2.6). A reader skips a column of a type it doesn't recognize.
 
-Writers choose each part's pipeline; the reference writer tries `[delta(axis 0), pcodec]`, `[pcodec]`, `[decimal, pcodec]` (floats with a decimal exponent), `[bytes, shuffle, zstd]` and `[bytes, zstd]` and keeps the smallest, and uses `[bytes, zstd]` for 1-byte parts. Writers SHOULD normalize types with the same content onto these: dictionary-encoded columns to their value type, large or view strings, binaries and lists to `string`, `binary` and `list`.
+Writers choose each part's pipeline. Writers SHOULD normalize types with the same content onto the types above: dictionary-encoded columns to their value type, large or view strings, binaries and lists to `string`, `binary` and `list`.
+
+> **Reference writer.** It tries `[delta(axis 0), pcodec]`, `[pcodec]`, `[decimal, pcodec]` (floats with a decimal exponent), `[bytes, shuffle, zstd]` and `[bytes, zstd]` for each part and keeps the smallest, and uses `[bytes, zstd]` for 1-byte parts.
 
 Because part sizes are in the header, a reader can fetch a subset of columns (and of row groups) with two range reads: the start of the payload (header), then those byte ranges. Such a partial read doesn't check the record's CRC, which covers the whole payload.
 
@@ -336,7 +344,7 @@ Because part sizes are in the header, a reader can fetch a subset of columns (an
 
 A suffix `_i` stands for one column per dimension `i` in the order of the array's `dims` (§2.4), numbered from 0 for `entry`. Readers find columns by name and MUST reject a table that lacks one of these or gives it another type. They ignore other columns, so a later version can add some. A feature whose columns writers must maintain goes in the `write` list of the array's `requires` (§2.6), since a writer that doesn't know it would rewrite pages without the columns. Writers choose the pipelines as for any table; `delta` and `pcodec` suit the increasing offsets of the indexes. The topology `arcs` BLOB (§3.5) keeps its own layout, since its two arrays have different lengths.
 
-**Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.69 MB in this encoding (in row groups of 8,192 cells) against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 12 ms against 11 ms (7 ms as one group). All six levels (0–5) take 3.01 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
+> **Rationale: why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.69 MB in this encoding (in row groups of 8,192 cells) against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 12 ms against 11 ms (7 ms as one group). All six levels (0–5) take 3.01 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
 
 ### 2.6 Compatibility and extensions
 
@@ -504,13 +512,17 @@ A time axis on a calendar that `date32` and timestamps can't represent (models o
 
 A `cells` table MAY have further columns of attributes, such as zone names or basin codes. Readers ignore those they don't use, and they aren't part of the grid's identity (§3.6): two files of the same grid MAY carry different attributes, and correcting one doesn't change the fingerprint, so data on the grid stays valid. Values that vary by scenario or time belong in arrays.
 
-With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers. On the synthetic 100,000-cell grid, snapping the representative point took `x` and `y` from 0.80 MB to 0.41 MB, and the level-0 table from 3.08 MB to 2.69 MB. Integer columns would save under 0.1% more, so the columns stay float64.
+With `topology`, the bounds lie on the quantum grid, and so does the representative point when the writer follows the advice above. The `decimal` filter (§5) then stores these columns as small integers.
+
+> **Rationale.** On the synthetic 100,000-cell grid, snapping the representative point took `x` and `y` from 0.80 MB to 0.41 MB, and the level-0 table from 3.08 MB to 2.69 MB. Integer columns would save under 0.1% more, so the columns stay float64.
 
 With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to (§3.5). The `polygons` encoding has no `arcs` and stores each cell's polygon independently; it is for grids that aren't valid coverages.
 
 `bbox` is `[xmin, ymin, xmax, ymax]` over the bounding boxes of the level-0 cells, so a client can place the grid without reading its tables. Writers MUST write it.
 
-**Spatial index.** A `cells` table with row groups (§2.5) MUST have column statistics for `xmin`, `ymin`, `xmax` and `ymax`. A group's box is then the smallest `xmin` and `ymin` and the largest `xmax` and `ymax` of its cells, and is null for a group whose cells all lack geometry. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes in the table header, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The reference writer uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB (measured with the group boxes in a separate table), against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms. The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
+**Spatial index.** A `cells` table with row groups (§2.5) MUST have column statistics for `xmin`, `ymin`, `xmax` and `ymax`. A group's box is then the smallest `xmin` and `ymin` and the largest `xmax` and `ymax` of its cells, and is null for a group whose cells all lack geometry. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes in the table header, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
+
+> **Reference writer.** It uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB (measured with the group boxes in a separate table), against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms.
 
 **Id index.** Mapping an id to its cell otherwise means reading the whole level-0 `id` column, which for a grid of millions of cells is a large first read for a remote client that wants a few cells. A grid MAY have an `id_index` (level 0 only), and writers SHOULD write one when the level-0 `cells` table has row groups. `id_index` is a table BLOB (§2.5) of every level-0 cell sorted by id, with columns `id` (`int64`) and `cell` (`int32`, the storage index), in row groups, with column statistics for `id`. A reader finds an id's group by binary search in the groups' ranges in the table header, then fetches only that group.
 
@@ -522,25 +534,25 @@ Writers MUST order irregular cells by the Hilbert index (order `bits`, from 1 to
 
 **Size limits.** Storage indexes are `int32` wherever they are stored (`parent` maps, cell subsets, id indexes, crosswalk pairs and zones arrays), so each level of an irregular grid has fewer than 2^31 cells. A `zones` crosswalk (§3.8) is limited by its target grid only: its raster may be of any size. Regular grids and arrays are limited only by the `u32` chunk coordinates and 64-bit offsets and counts. Readers rely only on the order as recorded; they never recompute it.
 
-### 3.4 Default overview hierarchy for irregular grids
+### 3.4 Overview hierarchy of irregular grids
 
-Writers MAY use any nesting `parent` maps. The reference writer builds a **Hilbert quadtree hierarchy**: the cells of level `k` are the distinct values of `hilbert_index >> (2·s_k)`. Each shift `s_k` is the smallest one larger than `s_{k-1}` that reduces the cell count by at least a factor of 3. This has two useful properties:
+Writers MAY use any nesting `parent` maps, and MAY generalize the geometry of overview cells in any way. The geometry of an overview cell is for **display**; the `area` column always holds the **exact sum of child areas**, so area-weighted aggregation does not depend on how the geometry was generalized. With `topology`, each overview level is a coverage too (§3.5), so it tiles exactly with no gaps or overlaps. With `polygons`, overview cells MAY overlap slightly and need not tile exactly. An overview cell whose generalized geometry vanishes (all its parts were slivers) has null geometry but keeps its area.
 
-- children of a parent are **contiguous** in storage order, so aggregation is a segmented reduction and an overview chunk maps to a contiguous range of level-0 chunks;
-- overview cells are compact quadtree regions, so they form natural display tiles.
-
-The geometry of an overview cell is for **display**; the `area` column always holds the **exact sum of child areas**, so area-weighted aggregation does not depend on how the geometry was generalized.
-
-*Topology grids.* Overview levels are also coverages, so they tile exactly with no gaps or overlaps. For each level, the reference writer:
-
-1. dissolves each parent's children with a coverage union (taken from the previous level's generalized, unsimplified geometry);
-2. drops polygon parts and holes smaller than 1/400 of the level's mean cell area;
-3. runs a coverage clean with gap width `2·tol`, which gives the dropped areas to the neighbour with the longest shared border;
-4. runs a coverage simplification with tolerance `tol = sqrt(mean cell area) / 50`, which simplifies each shared boundary once, so neighbours stay matched.
-
-On the synthetic 100,000-polygon grid this gives valid coverages at all six levels (0–5). The top level has 40 cells, 3,105 vertices and 1.3% area displacement (the area of the symmetric difference from the union of the cell's level-0 cells). An overview cell whose generalized geometry vanishes (all its parts were slivers) has null geometry but keeps its area.
-
-*Polygon grids.* The reference writer takes the union of its children's geometry, applies a morphological closing (buffer by `+tol` then `-tol`) and simplifies with tolerance `tol = sqrt(mean cell area at that level) / 50`. The closing removes slivers, small parts and holes, which otherwise dominate the vertex count of coarse levels. On the same grid it cut the five overview levels from 3.35 MB to 2.55 MB, and the 40-cell top level from 0.41 MB to 0.02 MB. As a result, polygon-grid overview cells MAY overlap slightly and need not tile exactly.
+> **Reference writer.** It builds a **Hilbert quadtree hierarchy**: the cells of level `k` are the distinct values of `hilbert_index >> (2·s_k)`. Each shift `s_k` is the smallest one larger than `s_{k-1}` that reduces the cell count by at least a factor of 3. This has two useful properties:
+>
+> - children of a parent are **contiguous** in storage order, so aggregation is a segmented reduction and an overview chunk maps to a contiguous range of level-0 chunks;
+> - overview cells are compact quadtree regions, so they form natural display tiles.
+>
+> *Topology grids.* For each level, it:
+>
+> 1. dissolves each parent's children with a coverage union (taken from the previous level's generalized, unsimplified geometry);
+> 2. drops polygon parts and holes smaller than 1/400 of the level's mean cell area;
+> 3. runs a coverage clean with gap width `2·tol`, which gives the dropped areas to the neighbour with the longest shared border;
+> 4. runs a coverage simplification with tolerance `tol = sqrt(mean cell area) / 50`, which simplifies each shared boundary once, so neighbours stay matched.
+>
+> On the synthetic 100,000-polygon grid this gives valid coverages at all six levels (0–5). The top level has 40 cells, 3,105 vertices and 1.3% area displacement (the area of the symmetric difference from the union of the cell's level-0 cells).
+>
+> *Polygon grids.* It takes the union of its children's geometry, applies a morphological closing (buffer by `+tol` then `-tol`) and simplifies with tolerance `tol = sqrt(mean cell area at that level) / 50`. The closing removes slivers, small parts and holes, which otherwise dominate the vertex count of coarse levels. On the same grid it cut the five overview levels from 3.35 MB to 2.55 MB, and the 40-cell top level from 0.41 MB to 0.02 MB.
 
 ### 3.5 Topology encoding
 
@@ -550,13 +562,15 @@ A **coverage** is a set of polygons that don't overlap and whose shared boundari
 - **Arcs.** The boundary is split into arcs at **nodes**: vertices where three or more boundary edges meet, or where the pair of cells on either side of the boundary changes. A ring with no node is a single closed arc. The `arcs` BLOB is `u64 n_arcs`, `u64 n_vertices`, `u64 len(L)`, then `L` (the vertex count of each arc, as `int64` encoded with the pipeline `[pcodec]`), then `C` (all arc vertices concatenated, as a `(2, n_vertices)` `int64` array, x row then y row, encoded with `[delta(axis 1), pcodec]`). Codec steps are as in §5.
 - **Faces.** A cell's `faces` value lists its polygons, each a list of rings (exterior first, then holes), and each ring a list of arc references. Reference `i ≥ 0` means arc `i` forward; `i < 0` means arc `~i` (`-i-1`) reversed. A ring is the concatenation of its arcs, with each arc's last vertex dropped (it is the next arc's first) and the ring closed at the end. Exteriors are counter-clockwise and holes clockwise.
 
-**Cleaning.** Polygon layers are often *not* valid coverages: editing leaves cells slightly out of line with their neighbours, and slivers overlapping them. Making them valid is a **preprocessing** step done before the dataset is created, and its output becomes the canonical grid. The reference implementation (`clean_coverage`) runs GEOS `CoverageCleaner`, which gives overlaps and narrow gaps to the neighbour with the longest shared border, then snaps to `quantum`. In a synthetic test, the 100,000-polygon grid with 0.5% of its cells shifted by 5–50 cm and 100 slivers of under 1 m² added has 2,224 cells with mismatched edges. Cleaning leaves the boundaries of over 95% of the cells unchanged. The 100 slivers (0.04–0.92 m²) vanish; vanished cells are kept as cells with no geometry, so their ids stay valid.
+**Cleaning.** Polygon layers are often *not* valid coverages: editing leaves cells slightly out of line with their neighbours, and slivers overlapping them. Making them valid is a **preprocessing** step done before the dataset is created, and its output becomes the canonical grid.
 
-**Sizes.** Shared boundaries are stored once (here 2.23 million vertices against 3.95 million in independent polygons), and integer deltas compress well. On the synthetic 100,000-cell grid (levels 0–5) the grid file shrinks from 23.8 MB with `polygons` to 11.4 MB; level-0 arcs are 7.1 MB, about 3.2 bytes per vertex. A synthetic 2,000-cell grid shrinks from 2.85 MB to 0.92 MB. Decoding all of the larger grid's level 0 to shapely takes about 0.44 s.
+> **Reference writer.** Its `clean_coverage` runs GEOS `CoverageCleaner`, which gives overlaps and narrow gaps to the neighbour with the longest shared border, then snaps to `quantum`. In a synthetic test, the 100,000-polygon grid with 0.5% of its cells shifted by 5–50 cm and 100 slivers of under 1 m² added has 2,224 cells with mismatched edges. Cleaning leaves the boundaries of over 95% of the cells unchanged. The 100 slivers (0.04–0.92 m²) vanish; vanished cells are kept as cells with no geometry, so their ids stay valid.
+
+> **Rationale: sizes.** Shared boundaries are stored once (here 2.23 million vertices against 3.95 million in independent polygons), and integer deltas compress well. On the synthetic 100,000-cell grid (levels 0–5) the grid file shrinks from 23.8 MB with `polygons` to 11.4 MB; level-0 arcs are 7.1 MB, about 3.2 bytes per vertex. A synthetic 2,000-cell grid shrinks from 2.85 MB to 0.92 MB. Decoding all of the larger grid's level 0 to shapely takes about 0.44 s.
 
 ### 3.6 Fingerprint
 
-The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string; they never recompute it.
+The writer computes the fingerprint and stores it in the grid definition's `fingerprint` field. Readers compare it as an opaque string and needn't recompute it; one that doesn't trust the grid's source MAY (§6.3).
 
 **What it identifies.** The fingerprint covers what data on the grid depends on: the cells, their order, their geometry and area, and the overview hierarchy. It doesn't cover how the grid is encoded: the compressor, pipelines and row groups, the geometry encoding (`topology` or `polygons`), the quantization origin, or how a topology splits and numbers its arcs. Nor does it cover what a writer derives for display or search: representative points, bounding boxes, spatial and id indexes, and the geometry of overview cells (§3.4). So a grid keeps its fingerprint when it is re-encoded in any of these ways, by any implementation: two grids with the same fingerprint have the same cells in the same storage order, the same level-0 geometry and the same areas and parent maps, and data written on one is valid on the other. The converse doesn't hold for irregular grids: building a grid again from the same source data, with another implementation or another version of a geometry library, can give other representative points (so another storage order), other areas or another hierarchy, and so another grid.
 
@@ -720,7 +734,9 @@ Rewritten tails keep stream order: a moved `GRID` follows its BLOBs, each array 
 
 **Chunk order.** Readers find chunks through the index, so within the stream rules (§7) the order of chunk records is free. The order above is **entry-major**, which keeps each entry's chunks together and suits reading a map of one entry. A copy compaction MAY write the chunks **spatial-major** instead: within each level, for each spatial chunk in C order, the chunks of every entry chunk and named-axis chunk, in C order, with merged chunks in their places and the remaining slices after the chunks of every level as above. The chunks that a time series at one place reads across all entries are then adjacent, and a reader merges them into a few requests (§6.1), at the cost of spreading a map of one entry across the level. It suits files that are published and read as ensembles. Chunks written afterwards are appended entry by entry as usual, and a tail rewrite writes its tail entry-major, so a file that still gets changes in early entries loses the benefit there.
 
-Writers MAY compact automatically at the end of a session, merging full chunks only: when the session fills a chunk (its slices now cover it), or when the file is larger than a threshold times its live size. Slices count as live, so with appends the size threshold rarely triggers. The reference writer supports both as options (`merge_full`, `compact_threshold`) but does neither by default.
+Writers MAY compact automatically at the end of a session, merging full chunks only: when the session fills a chunk (its slices now cover it), or when the file is larger than a threshold times its live size. Slices count as live, so with appends the size threshold rarely triggers.
+
+> **Reference writer.** It supports both as options (`merge_full`, `compact_threshold`) but does neither by default.
 
 ### 4.4 Fill and mask
 
@@ -758,13 +774,17 @@ A commit that writes only slices into an entry chunk rewrites only its slice ind
 
 **Shared chunks.** Chunks of an array with identical values (the same decoded shape and the same bytes), such as a baseline repeated in several scenarios, MAY have index entries that point at the same `CHNK` record. The key in the record is then that of one of them: readers place a record by the index, never by its key. Records are shared only within an array, and only by a copy compaction (§4.3), which then sets `"shared_chunks": true` in the array definition. A stream reader (§7) places records by their keys and can't read such an array: it MUST report that rather than read the other chunks as fill. Since the `SCHM` precedes the chunks, it learns this before it meets them. Compaction moves a shared record once and remaps every reference to it, and a write into one of the chunks gives that chunk a record of its own.
 
-For the synthetic 3072×4096 raster of `benchmarks/raster_figures.py` (measured before index pages were tables), with chunks `(1, 15, 512, 512)`, 45 years and 5 levels, one entry has 186 chunks over its levels, 1.5 KB of chunk index pages. A run written one year per session has 2,790 slices before compaction (1,980 at level 0), 23.8 KB of slice index pages. With 300 such runs in one file, a session that writes one year of one run commits about 0.04 MB of index (0.2 MB with a single index BLOB per level, 7 MB with uncompacted slices), and a read of one run loads one page per level. Splitting runs into separate files (§8.1) is still useful for concurrent writers and for compacting a run on its own.
+> **Rationale.** For the synthetic 3072×4096 raster of `benchmarks/raster_figures.py` (measured before index pages were tables), with chunks `(1, 15, 512, 512)`, 45 years and 5 levels, one entry has 186 chunks over its levels, 1.5 KB of chunk index pages. A run written one year per session has 2,790 slices before compaction (1,980 at level 0), 23.8 KB of slice index pages. With 300 such runs in one file, a session that writes one year of one run commits about 0.04 MB of index (0.2 MB with a single index BLOB per level, 7 MB with uncompacted slices), and a read of one run loads one page per level. Splitting runs into separate files (§8.1) is still useful for concurrent writers and for compacting a run on its own.
 
 ---
 
 ## 5. Codecs
 
-All codecs are **lossless**. An array declares a list of **pipelines**. Each chunk records which pipeline encoded it (§2.3). A writer MAY try every pipeline and keep the smallest result. By default the reference writer ranks them instead: it estimates each pipeline's size with zstd at level 1 (pipelines without zstd are encoded as they are), encodes in full only those within 10% of the best estimate, and uses the fallback pipeline only when no other applies. On the synthetic raster of `benchmarks/raster_figures.py` this took 0.6× the time of trying every pipeline and was within 0.05% of its size. When compaction merges a chunk whose predecessor along the delta axis is already stored and isn't being merged, the reference writer reuses that chunk's pipeline without ranking, unless the result is more than 25% larger per value. On the same raster every chunk chose the same pipeline as the time block before it. The array's `codec_selection` (§2.4) records the mode: `"ranked"`, `"smallest"` (try every pipeline) or `"first"` (the first that applies). Slices use the first pipeline that applies (§4.2), so writers SHOULD list first the pipeline expected to win most chunks; for integer arrays with a time axis, the reference writer lists `delta` + `pcodec` first. An array MAY declare a single pipeline, which makes compaction faster at some cost in size. A pipeline is a list of steps in three phases:
+All codecs are **lossless**. An array declares a list of **pipelines**. Each chunk records which pipeline encoded it (§2.3). A writer MAY try every pipeline and keep the smallest result (`"smallest"`), rank them by an estimate of their size and encode only the most promising (`"ranked"`), or take the first that applies (`"first"`); the array's `codec_selection` (§2.4) records the mode. Slices use the first pipeline that applies (§4.2), so writers SHOULD list first the pipeline expected to win most chunks. An array MAY declare a single pipeline, which makes compaction faster at some cost in size.
+
+> **Reference writer.** By default it ranks: it estimates each pipeline's size with zstd at level 1 (pipelines without zstd are encoded as they are), encodes in full only those within 10% of the best estimate, and uses the fallback pipeline only when no other applies. On the synthetic raster of `benchmarks/raster_figures.py` this took 0.6× the time of trying every pipeline and was within 0.05% of its size. When compaction merges a chunk whose predecessor along the delta axis is already stored and isn't being merged, it reuses that chunk's pipeline without ranking, unless the result is more than 25% larger per value. On the same raster every chunk chose the same pipeline as the time block before it. For integer arrays with a time axis, it lists `delta` + `pcodec` first.
+
+A pipeline is a list of steps in three phases:
 
 1. zero or more **array → array** filters;
 2. exactly one **array → bytes** serializer;
@@ -786,7 +806,7 @@ A step's input is the output of the step before it: the array's dtype for the fi
 
 **Core and extension steps.** Every step but `pcodec` is defined completely here and is simple to implement in any language: these are the **core** steps. `pcodec` is an **extension** step: its stream format is defined by its own specification and has one implementation (in Rust, with bindings for Python and other languages). A full reader supports every step. A **core reader**, such as one written in a language without pcodec, supports only the core steps and treats `pcodec` as an unsupported step (§2.6), so it still reads the chunks and table parts encoded without it. A writer MAY restrict itself to core steps, in pipelines and tables alike, to write files that core readers can read whole. Nothing in a file records such a choice, and a later writer that appends to the file MAY use `pcodec`. The topology `arcs` BLOB (§3.5) requires `pcodec`, so such files on irregular grids use the `polygons` encoding or an external grid. A step added later whose format is defined elsewhere is an extension step too, and this specification will pin it to a versioned specification of that format.
 
-There is no Blosc step. Blosc frames carry their own block size, thread and codec settings, which every reader would have to implement or link. On synthetic chunks (`benchmarks/raster_figures.py`), `shuffle` followed by `zstd` came within 0.3% of Blosc's byte shuffle with zstd at the same level. Bit shuffle was dropped as well: it beat byte shuffle on integer data after `delta` and lost on a float field, but the smallest default pipeline was 19-59% smaller than the better of the two Blosc variants on every data set.
+> **Rationale: no Blosc.** There is no Blosc step. Blosc frames carry their own block size, thread and codec settings, which every reader would have to implement or link. On synthetic chunks (`benchmarks/raster_figures.py`), `shuffle` followed by `zstd` came within 0.3% of Blosc's byte shuffle with zstd at the same level. Bit shuffle was dropped as well: it beat byte shuffle on integer data after `delta` and lost on a float field, but the smallest default pipeline was 19-59% smaller than the better of the two Blosc variants on every data set.
 
 A conditional step that refuses a chunk makes the writer try another pipeline. The array's **fallback** pipeline, given by `fallback` (§2.4) or else the last pipeline, MUST NOT contain conditional steps, so every chunk can be encoded.
 
@@ -801,7 +821,7 @@ A step with a name or parameter that a reader doesn't recognize is unsupported, 
 - The encoder MUST refuse a chunk with a NaN whose bit pattern isn't the canonical quiet NaN (`0x7FC00000` for float32, `0x7FF8000000000000` for float64), because the decoder restores exactly that pattern. Such chunks fall through to another pipeline, so they are still stored losslessly.
 - Infinities are refused as before.
 
-Why it matters: full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 11.1 MB to 8.2 MB. -0.0 matters as much: rounding gives it for every value in (-0.005, 0) at 2 decimals, so series that cross zero have some in nearly every chunk. With the same dataset centred on 5 °C instead (1,745 -0.0 values), level 0 is 6.1 MB with -0.0 under the mask and 12.1 MB without `decimal`, which is where those chunks went before.
+> **Rationale.** Full-size axis chunks pad the last time chunk with NaN, which used to force that chunk off `decimal`. On a synthetic daily dataset (4 runs × 1,096 days × 2,000 cells; `benchmarks/daily_figures.py`) the mask takes level 0 from 8.2 MB to 6.1 MB and the file from 11.1 MB to 8.2 MB. -0.0 matters as much: rounding gives it for every value in (-0.005, 0) at 2 decimals, so series that cross zero have some in nearly every chunk. With the same dataset centred on 5 °C instead (1,745 -0.0 values), level 0 is 6.1 MB with -0.0 under the mask and 12.1 MB without `decimal`, which is where those chunks went before.
 
 ---
 
@@ -833,6 +853,22 @@ A file has at most one writer at a time; readers need no coordination with appen
 - **Readers and appends.** Appends never change bytes that a committed footer refers to (§4.2, §6), so a reader that has read a footer can keep reading through it while a writer appends. It goes on seeing that state, which stays complete and consistent, until it reads the header (or the trailer) again and finds a later commit. Readers take no lock.
 - **Readers and compaction.** A copy compaction (§4.3) writes a new file and renames it over the old one, so a reader that has the old file open keeps reading the old state, and a reader that opens the path afterwards reads the new one. An in-place tail rewrite changes bytes after `cut`, which a reader that opened the file before it began may still read. Readers that open the file while it runs read through the journal (§4.3) and are safe. Gulfo defines no reader lock, so an application that compacts in place MUST ensure that no reader opened before the compaction is still using the file, or use a copy compaction. A reader that rereads the header and finds another `generation` (§2.4) SHOULD discard what it cached from the file.
 
+### 6.3 Security considerations
+
+Gulfo files, collection indexes and libraries are often fetched from places the reader doesn't control. Readers MUST treat their contents as untrusted, and a malformed or hostile file MUST produce an error, not a crash, an unbounded allocation or access outside the file.
+
+- **Decoded sizes.** Every encoded object has a size that follows from its context: a chunk from its shape and dtype (§2.3), a slice from its box, a table part from the group's row count and the parts before it (§2.5), `decimal` side data from the element count (§5), a table header from its length field. Decoders MUST stop and fail as soon as the output of a zstd frame, a pcodec stream or any other step would exceed that size, and MUST reject output shorter than it, so a small payload can't expand without bound (a decompression bomb). Readers MUST NOT allocate memory from a count in a file (a row count, `n_vertices`, a list length) before checking it against the bytes that can hold it or against a limit. The manifest and table headers have no size known in advance: readers SHOULD cap their decoded size and the nesting depth of their JSON.
+- **Bounds.** Readers MUST reject, at least when they use the object concerned:
+  - references that lie outside the file or in its header, and records that don't fit in the file;
+  - a `CHNK` or `SLCE` whose array id, level or dimension count doesn't match the array, whose chunk coordinates lie outside the array's chunk grid, whose box lies outside the chunk, or whose pipeline index has no pipeline;
+  - index pages whose row count doesn't match their shape (§4.6), directories with more rows than entry chunks, and slice index rows whose chunk lies outside their entry chunk;
+  - table parts whose list offsets decrease or point past the values, and negative lengths;
+  - arc references (§3.5) outside the `arcs` BLOB, `parent` values outside the next level, and cell indexes in subsets, crosswalk pairs and zones rasters outside their grids (§3.7, §3.8).
+- **Paths.** Collection `path`s (§8.2) and library `href`s (§8.3) are relative references. Readers MUST resolve them against the location of the file that holds them, and MUST reject one that is absolute, has a scheme or a host, or resolves outside the directory or URL prefix of that file (through `..` segments, percent-encoded or not), unless the application has explicitly allowed it. A local reader applies the check to the resolved path, after symbolic links. Otherwise a hostile library could make a server read any of its files, or send requests to other hosts.
+- **Resource limits.** Catalogs, coverage, page directories and selections can be large, and a read can touch many chunks. Readers SHOULD let applications cap the bytes fetched and decoded for one request, and services that read files for clients (a tile server, an API) SHOULD set such caps.
+- **Integrity is not authenticity.** CRCs detect accidental corruption only, and a grid's fingerprint (§3.6) is a claim: anyone can write a file with any fingerprint and any `uuid`. Applications that need to know a file is genuine use the transport (HTTPS from a trusted host) or a signature or digest of the whole file published separately. A reader that doesn't trust a grid's source MAY recompute the fingerprint.
+- **Text.** Names, catalog strings and `attrs` (titles, legends, colours) come from the file. Applications MUST escape them before putting them into HTML, SQL, shell commands or file paths. PROJJSON objects (§3) are untrusted input to the CRS library that parses them.
+
 ## 7. Streaming
 
 A **stream** is a Gulfo file read or written sequentially, without seeking. A writer that can't go back to update the header leaves the footer pointer zero and commits only through trailers: a server sending a file while it is still being written, for example, has sent the header before the first footer exists. Streams follow these ordering rules, which a file with a zero footer pointer MUST meet and other files SHOULD meet, so that they too can be read as streams:
@@ -850,7 +886,17 @@ The reference writer meets them in every file it writes. A stream is also a rand
 
 These are not part of the binary format.
 
-- File extension: `.gulfo`. Media type (proposed): `application/vnd.gulfo`.
+- **Identification.**
+  - Gulfo files have the extension `.gulfo` (collection indexes `.gulfoc`, §8.2) and the media type `application/vnd.gulfo` (proposed; not yet registered with IANA). Libraries (§8.3) have the media type `application/vnd.gulfo.library+json`.
+  - A file starts with the magic bytes of §2.1 and ends with the trailer magic `GULF_END`. A `file(1)` / libmagic entry:
+
+    ```
+    0	string	GULF\0\r\n\x1a	Gulfo data
+    >8	uleshort	x	\b, version %u
+    >10	uleshort	x	\b.%u
+    ```
+
+  - Servers SHOULD send Gulfo files with their media type, support range requests (`Accept-Ranges: bytes`) and send a strong `ETag` (§6.1), and SHOULD NOT apply a `Content-Encoding` such as gzip, which breaks range requests and gains little on compressed chunks.
 - A **collection** is a set of Gulfo files on the same grid; §8.1 gives the rules.
 - A **library** is a JSON file listing the Gulfo files under a directory or URL prefix; §8.3 gives its layout.
 
@@ -952,7 +998,7 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
 }
 ```
 
-- `href`s are relative to the library file and use `/`.
+- `href`s are relative to the library file and use `/`. Readers check them as §6.3 says.
 - **Grids.** One record per grid fingerprint found below the prefix. A grid file (a grid and no arrays) is the preferred `href`; otherwise it is any file that embeds the grid. The CRS and box use the names of STAC and its [projection extension](https://github.com/stac-extensions/projection): `proj:code` holds a string `crs` and `proj:projjson` a PROJJSON one (§3), and `proj:bbox` is the grid's box in its CRS (a regular grid's transform corners, or an irregular grid's `bbox`). `bbox` is that box transformed to WGS 84 longitude and latitude, as STAC requires, or null if the CRS can't be transformed. These names contain `:`, an exception to the naming rule of §2.6.
 - **Datasets.** One record per data file and per collection index. Members of a listed collection index appear in its `members` list instead of as datasets of their own. `subset_cells` gives the cell count of a file on a cell subset (§1.5). For each array:
   - `catalog.values` lists the distinct values of each catalog column that has at most 64 of them (a writer MAY choose another limit);
@@ -996,6 +1042,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Metadata (§2.7, §3): well-known `attrs` keys for files, arrays, axes and table columns (from CF and STAC), including categorical legends and non-standard calendars; axis `attrs` and `bounds`; CRS as `AUTHORITY:CODE` or PROJJSON, with `crs_epoch`; planar edges; an irregular grid `bbox`; and library records that use STAC's `bbox` and projection fields.
 - Spatial semantics (§3, §1.6): all areas are planar in CRS units, with the bias this gives on geographic CRSs and a recommendation to use projected ones; pixel area accounts for rotation; partial coverage in overviews documented, with companion `sum` arrays as the remedy. Geodesic areas and curvilinear grids are open questions.
 - Performance and layout: the trailer records where the open block starts, so a remote open takes at most two requests (§2.1, §2.4); copy compaction writes all index pages together, and MAY order chunks spatial-major for ensemble time series (§4.3); guidance on entry chunks per file (§4.6); per-chunk and per-slice statistics, with which readers skip constant chunks and prune queries, and bounds per array (§4.6, §2.4); chunk records shared between index entries (§4.6); per-row-group column statistics in tables (§2.5), which replace the spatial index BLOB and the id index's group table (§3.2).
+- Security considerations (§6.3): decoded-size limits against decompression bombs, bounds a reader MUST check, safe resolution of collection paths and library hrefs, resource limits, and the limits of CRCs and fingerprints. Non-normative rationale and reference-writer notes are marked as such (introduction). Media types for files and libraries and a libmagic entry (§8).
 
 ### Open questions
 
