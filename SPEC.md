@@ -130,7 +130,7 @@ Storing the overlap area rather than a fraction keeps both fractions: a pair's s
 | ...                |
 | FOOT record        |  manifest: everything needed to read the file
 +--------------------+
-| Trailer (24 bytes) |
+| Trailer (32 bytes) |
 +--------------------+  EOF
 ```
 
@@ -153,7 +153,7 @@ All binary integers and floats (headers, records, BLOBs, and the `bytes` seriali
 | 32 | 4 | `u32` CRC-32 of the FOOT record payload |
 | 36 | 28 | reserved, zero |
 
-The **trailer** is the last 24 bytes of the file: `u64` FOOT record offset, `u64` FOOT record length, and the 8-byte magic `GULF_END`. The header's footer pointer and the trailer at EOF point to the same footer. A reader with random access SHOULD use the header. A reader that only sees the end of the file, such as an HTTP client using a suffix range, MAY use the trailer. If the two disagree (for example, the writer crashed during an append), the **header wins**, because it is updated last (§6).
+The **trailer** is the last 32 bytes of the file: `u64` FOOT record offset, `u64` FOOT record length, `u64` **open offset**, and the 8-byte magic `GULF_END`. The open offset is where the commit's open block starts (§2.4): a reader that fetches from it to the end of the file has the manifest and every BLOB that opening the file needs, except those of an embedded grid or a cell subset. A writer that doesn't follow the placement rule of §2.4 writes the FOOT record's offset. The header's footer pointer and the trailer at EOF point to the same footer. A reader with random access SHOULD use the header. A reader that only sees the end of the file, such as an HTTP client using a suffix range, MAY use the trailer. If the two disagree (for example, the writer crashed during an append), the **header wins**, because it is updated last (§6).
 
 A zero footer pointer means the file was written as a stream and its header never updated (§7). The reader then uses the trailer at EOF. If there is none, the stream was cut off, and the reader uses its last commit point (§7), or reports that the file has no committed footer if it has none.
 
@@ -265,6 +265,8 @@ The FOOT record payload is a zstd frame containing a JSON object:
 - `codec_selection` is how writers choose among `pipelines` for new and merged chunks: `"ranked"`, `"smallest"` or `"first"` (§5). It only matters to writers; readers MAY ignore it.
 - `fallback` (optional) is the index of the pipeline writers use when no other applies (§5); when it is absent, the last pipeline is the fallback. It only matters to writers.
 - `index[k]` points to the page directory BLOB of overview level `k`, which locates its chunk and slice indexes (§4.6).
+- `stats` (optional) is `{"min": v, "max": v}`, bounds on the valid values (§1.6) of level 0 in the form of `fill_value`, or `null` for both when there are none. Every valid value lies between them. Writers SHOULD write them, and MUST keep them true: a commit widens them to include every value it wrote. After overwrites they can be wider than the data; a compaction MAY recompute them exactly, for example from the chunk statistics (§4.6) once no slices are pending. Clients use them for a colour ramp or a legend before reading any data.
+- `shared_chunks` (optional, default `false`) says that some index entries share a `CHNK` record (§4.6).
 - A crosswalk file (§3.8) also has a `crosswalk` key.
 - `requires` (optional, at the top level and in each array) lists the features a reader or writer must support to use the file or the array (§2.6).
 - `coverage` points to a table BLOB (§2.5) of boxes. It says exactly which **positions** (an entry and a position on every axis) hold data. A position holds data if at least one of its values, at a cell that isn't masked out, is not the fill value and not NaN. Positions that hold no data read as fill, whether they were written or not.
@@ -272,7 +274,7 @@ The FOOT record payload is a zstd frame containing a JSON object:
   - The boxes are in a canonical form, so the same set of positions is always stored the same way. Along the entry dimension, a run of consecutive entries whose positions along the axes are identical, and not empty, forms one range. Within it, the first axis is split the same way: consecutive positions whose positions along the remaining axes are identical and not empty form one range, and so on down to the last axis, whose ranges are runs of consecutive positions. Rows are in that order. An entry with data at every position has one row, and so do consecutive entries that all do.
   - Writers MUST keep coverage exact for writes that cover every cell of the positions they write, which is how the reference writer writes: those positions hold data exactly if the write gave one of them a value. A write of only some cells can't tell whether the cells it didn't write hold data, so it can only add positions, and coverage may then include a position whose cells were all overwritten with fill. Compaction MAY recompute it exactly.
 
-**Placement.** At each commit, writers SHOULD write every BLOB that opening the file needs immediately before the FOOT record: the axis values, catalog, coverage and page directories of every array, and the index pages the commit changed. This includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Index pages a commit didn't change stay where they were written. Compaction (§4.3) keeps this order. A remote reader can then open a file with one read of its last few hundred kilobytes (§6.1). The grid is the exception: an embedded grid's BLOBs and a cell subset's `cells` BLOB stay where they were written, before the `GRID` record (§7), and an external grid is a separate file.
+**Placement.** At each commit, writers SHOULD write immediately before the FOOT record, in this order, the index pages the commit changed, then the **open block**: every other BLOB that opening the file needs, which is the axis values, catalog, coverage and page directories of every array. The trailer records where the open block starts (§2.1). The open block includes fresh copies of axis values written earlier. Earlier SCHM records keep pointing at the earlier copies. Index pages a commit didn't change stay where they were written. A copy compaction (§4.3) SHOULD write all of the file's index pages before the open block, contiguously: array by array, level by level, and within a level entry chunk by entry chunk, each chunk index page followed by its slice index page. A read that needs the pages of many entries, such as a time series across an ensemble, then fetches them with one request (§6.1). A tail rewrite keeps the order for what it writes. A remote reader can then open a file with one read of its last few hundred kilobytes, and with two whatever the size of the open block (§6.1). The grid is the exception: an embedded grid's BLOBs and a cell subset's `cells` BLOB stay where they were written, before the `GRID` record (§7), and an external grid is a separate file.
 
 ### 2.5 Tables
 
@@ -295,6 +297,8 @@ Each part is a 1-D array encoded with a pipeline (§5) and stored as `[byte leng
 
 **Row groups.** A header MAY have `"group_rows": B`, an integer with `0 < B < rows`. The rows are then split into groups of `B` (the last one holds the rest), and each column's `parts` list holds the parts of group 0, then those of group 1, and so on, each group's parts encoding just its rows. Every group has the same parts (a column with `"nulls": true` has a validity part in every group). Without `group_rows` the table is one group of `rows` rows. A column's bytes are still contiguous, and so are each group's within it, so a reader can fetch some groups of some columns. Writers use groups only for large tables that readers query in parts, such as the cells tables of large grids (§3.2).
 
+**Column statistics.** A column MAY have `"stats": {"min": [...], "max": [...]}`, with one value per row group (one in all for a table without groups): the smallest and largest of the group's non-null values, NaN excluded and -0 ordered before +0, or `null` when there are none. Values are written as `fill_value` is (§2.4) for numeric and `bool` columns, as their integer values for date, time, timestamp and duration columns, and as JSON strings, compared by their UTF-8 bytes, for `string` columns; other columns have no statistics. A reader looking for rows in a range of values fetches only the groups whose range can meet it. The spatial index and id index of irregular grids (§3.2) work this way, and so can lookups in large catalogs.
+
 The parts of a group are, in order:
 
 1. **validity**, only when `"nulls": true`: a `uint8` bit array of one bit per row of the group, 1 = valid, most significant bit first, padded with zeros to a whole byte (like the mask of `decimal` in §5);
@@ -315,24 +319,22 @@ Writers choose each part's pipeline; the reference writer tries `[delta(axis 0),
 
 Because part sizes are in the header, a reader can fetch a subset of columns (and of row groups) with two range reads: the start of the payload (header), then those byte ranges. Such a partial read doesn't check the record's CRC, which covers the whole payload.
 
-**Auxiliary tables.** The BLOBs that hold a file's masks, maps and indexes are tables with these columns, none of which has nulls. Each section defines the order of the rows.
+**Auxiliary tables.** The BLOBs that hold a file's masks, maps and indexes are tables with these columns, none of which has nulls except the statistics columns of index pages. Each section defines the order of the rows.
 
 | BLOB | Columns | One row per | § |
 |---|---|---|---|
 | regular grid `mask` | `bits`: `uint8` | byte of the mask bits | 3.1 |
 | `parent` | `parent`: `int32` | cell of the level below | 3.2 |
-| spatial `index` | `xmin`, `ymin`, `xmax`, `ymax`: `float64` | row group of the level's `cells` table | 3.2 |
-| id index `ids` | `id`: `int64`, `cell`: `int32` | level-0 cell, by id | 3.2 |
-| id index `groups` | `first`: `int64` | row group of `ids` | 3.2 |
+| `id_index` | `id`: `int64`, `cell`: `int32` | level-0 cell, by id | 3.2 |
 | cell subset `cells` | `cell`: `int32` | subset cell | 3.7 |
 | zones `pixels` | `pixels`: `int64` | target level-0 cell | 3.8 |
 | axis `bounds` | `start`, `end`: the axis's type | axis value | 2.4 |
 | `coverage` | `start_0`, `stop_0`, then `start_i`, `stop_i` for each axis: `int64` | box | 2.4 |
 | page directory | `chunks_offset`, `chunks_length`, `slices_offset`, `slices_length`, then `n_i` for each axis: `int64` | entry chunk | 4.6 |
-| chunk index page | `offset`, `length`: `uint64` | chunk | 4.6 |
-| slice index page | `chunk_i`, then `start_i`, then `shape_i` for every dimension, then `offset`, `length`: `int64` | slice | 4.6 |
+| chunk index page | `offset`, `length`: `uint64`; optionally `min`, `max`: the array's dtype, and `valid`: `int64` | chunk | 4.6 |
+| slice index page | `chunk_i`, then `start_i`, then `shape_i` for every dimension, then `offset`, `length`: `int64`; optionally `min`, `max` and `valid` as for chunk index pages | slice | 4.6 |
 
-A suffix `_i` stands for one column per dimension `i` in the order of the array's `dims` (§2.4), numbered from 0 for `entry`. Readers find columns by name and MUST reject a table that lacks one of these or gives it another type. They ignore other columns, so a later version can add some, such as statistics in chunk index pages. Such a feature goes in the `write` list of the array's `requires` (§2.6), since a writer that doesn't know it would rewrite pages without the columns. Writers choose the pipelines as for any table; `delta` and `pcodec` suit the increasing offsets of the indexes. The topology `arcs` BLOB (§3.5) keeps its own layout, since its two arrays have different lengths.
+A suffix `_i` stands for one column per dimension `i` in the order of the array's `dims` (§2.4), numbered from 0 for `entry`. Readers find columns by name and MUST reject a table that lacks one of these or gives it another type. They ignore other columns, so a later version can add some. A feature whose columns writers must maintain goes in the `write` list of the array's `requires` (§2.6), since a writer that doesn't know it would rewrite pages without the columns. Writers choose the pipelines as for any table; `delta` and `pcodec` suit the increasing offsets of the indexes. The topology `arcs` BLOB (§3.5) keeps its own layout, since its two arrays have different lengths.
 
 **Why not Parquet.** On a synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), the level-0 `cells` table is 2.69 MB in this encoding (in row groups of 8,192 cells) against 6.98 MB as Parquet with zstd (5.61 MB with Parquet's byte-stream-split and delta encodings), and decodes in about 12 ms against 11 ms (7 ms as one group). All six levels (0–5) take 3.01 MB against 7.87 MB. Catalogs of a few rows are 280–370 bytes against about 1.5 KB, since Parquet's own metadata dominates. Parquet and Arrow would also be large dependencies for small readers such as WASM builds.
 
@@ -478,13 +480,11 @@ A time axis on a calendar that `date32` and timestamps can't represent (models o
   "bbox": [499950.0, 3199950.0, 560020.0, 3260040.0],
   "cells": {"offset": ..., "length": ...},
   "arcs": {"offset": ..., "length": ...},
-  "index": {"offset": ..., "length": ...},
-  "id_index": {"ids": {"offset": ..., "length": ...}, "groups": {"offset": ..., "length": ...}},
+  "id_index": {"offset": ..., "length": ...},
   "order": {"curve": "hilbert", "bits": 16, "bounds": [x0, y0, x1, y1]},
   "levels": [
     {"count": 9267, "parent": {"offset": ..., "length": ...},
-     "cells": {"offset": ..., "length": ...}, "arcs": {"offset": ..., "length": ...},
-     "index": {"offset": ..., "length": ...}},
+     "cells": {"offset": ..., "length": ...}, "arcs": {"offset": ..., "length": ...}},
     ...
   ],
   "fingerprint": "gulfo1-sha256:..."
@@ -510,9 +510,9 @@ With `topology`, `arcs` (per level) is a BLOB of the arcs that `faces` refer to 
 
 `bbox` is `[xmin, ymin, xmax, ymax]` over the bounding boxes of the level-0 cells, so a client can place the grid without reading its tables. Writers MUST write it.
 
-**Spatial index.** A level whose `cells` table has row groups (§2.5) MUST have an `index`, and other levels MUST NOT. `index` is a table BLOB (§2.5) with one row per row group: `xmin`, `ymin`, `xmax`, `ymax` over the boxes of its cells. A group whose cells all lack geometry has four NaNs. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The reference writer uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB, against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms. The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
+**Spatial index.** A `cells` table with row groups (§2.5) MUST have column statistics for `xmin`, `ymin`, `xmax` and `ymax`. A group's box is then the smallest `xmin` and `ymin` and the largest `xmax` and `ymax` of its cells, and is null for a group whose cells all lack geometry. Because storage order follows a Hilbert curve (§3.3), the boxes are compact, and together they act as a one-level packed R-tree. A reader finds the cells intersecting a box by testing the group boxes in the table header, then fetching only the hit groups' `xmin`…`ymax` columns (and any other columns it needs for those cells, such as `id` or `geometry`). The reference writer uses groups of 8,192 cells. On the synthetic 100,000-cell topology grid (`benchmarks/grid_figures.py`), a 2 km box query that finds 48 cells and their ids reads 236 kB (measured with the group boxes in a separate table), against 1,093 kB without groups, and the cells tables of all levels grow from 2.99 MB to 3.01 MB. Groups of 4,096 cells read 195 kB for 3.08 MB; groups of 16,384 read 539 kB for 3.00 MB. Decoding a whole level-0 table takes about 12 ms instead of 7 ms. The topology `arcs` aren't grouped: a reader that draws cells decodes a level's arcs whole, and draws large areas from an overview level.
 
-**Id index.** Mapping an id to its cell otherwise means reading the whole level-0 `id` column, which for a grid of millions of cells is a large first read for a remote client that wants a few cells. A grid MAY have an `id_index` (level 0 only), and writers SHOULD write one when the level-0 `cells` table has row groups. `ids` is a table BLOB (§2.5) of every level-0 cell sorted by id, with columns `id` (`int64`) and `cell` (`int32`, the storage index), in row groups. `groups` is a table BLOB with one row per row group of `ids` and one column, `first` (`int64`), the group's smallest id. A reader finds an id's group by binary search in `groups`, then fetches only that group of `ids`.
+**Id index.** Mapping an id to its cell otherwise means reading the whole level-0 `id` column, which for a grid of millions of cells is a large first read for a remote client that wants a few cells. A grid MAY have an `id_index` (level 0 only), and writers SHOULD write one when the level-0 `cells` table has row groups. `id_index` is a table BLOB (§2.5) of every level-0 cell sorted by id, with columns `id` (`int64`) and `cell` (`int32`, the storage index), in row groups, with column statistics for `id`. A reader finds an id's group by binary search in the groups' ranges in the table header, then fetches only that group.
 
 `parent` is a table BLOB (§2.5) with one row per cell of the level below, in storage order, whose `parent` column gives the parent's storage index in this level. A value of `-1` means the cell has no parent; level-0 cells without geometry are like this. Every cell of level 1 or above has a parent at the next level.
 
@@ -564,7 +564,7 @@ The writer computes the fingerprint and stores it in the grid definition's `fing
 
 - *Regular:* the digest of the canonical JSON of the definition without `fingerprint`, with `mask` given as the hex SHA-256 of the mask's `bits` column (§3.1), or `null`.
 - *Irregular:* the digest of the canonical JSON of `{"def": D, "counts": C, "digests": H}`:
-  - `D` is the definition without `bbox`, `cells`, `arcs`, `index`, `id_index`, `levels`, `count`, `geometry_encoding`, `topology`, `order` and `fingerprint`: its `type`, its `crs` and any top-level keys an extension added (§2.6).
+  - `D` is the definition without `bbox`, `cells`, `arcs`, `id_index`, `levels`, `count`, `geometry_encoding`, `topology`, `order` and `fingerprint`: its `type`, its `crs` and any top-level keys an extension added (§2.6).
   - `C` is the list of cell counts, level 0 first.
   - `H` is a list of hex SHA-256 digests: of the level-0 `id` column, the level-0 `area` column and the level-0 geometry (below), then, for each overview level, of its `parent` column and its `area` column. A column's digest is taken over its values as little-endian bytes, without any header.
 
@@ -704,8 +704,8 @@ A record is **live** if the current manifest references it (BLOBs, including tho
 
 Compaction normally also **merges** every chunk that has pending slices: its `CHNK` (if any) and its slices are decoded, combined and written as one `CHNK`, and both count as dead. A compaction in the middle of a run SHOULD merge only **full** chunks: those whose slices together cover the chunk's whole extent (§2.3: spatial edge chunks trimmed to the grid, entry and named-axis chunks at their full size). With writes that append along an axis, a full chunk gets no more slices, so each chunk is still merged once, while chunks still filling keep their slices. The reference writer does this for automatic compaction (`merge="full"`). Two ways to compact:
 
-- **Copy.** Write every live record to a new file, then atomically rename it over the original. Readers that have the old file open keep reading it. The cost is the whole file.
-- **Tail rewrite (in place).** Find the first offset `cut` such that the dead bytes before it are within a slack (the reference writer allows 1% of the live bytes), then move `cut` back over any dead records right before it, since reclaiming them rewrites nothing more. Records before `cut` keep their offsets and are not touched. Live records from `cut` onward are rewritten contiguously starting at `cut`, followed by the axis values, catalog and coverage, index pages that changed or were in the tail, new page directories, and a new `FOOT` and trailer; references to moved records are remapped. The cost is the tail, not the file.
+- **Copy.** Write every live record to a new file, with the index pages placed as §2.4 says, then atomically rename it over the original. Readers that have the old file open keep reading it. The cost is the whole file.
+- **Tail rewrite (in place).** Find the first offset `cut` such that the dead bytes before it are within a slack (the reference writer allows 1% of the live bytes), then move `cut` back over any dead records right before it, since reclaiming them rewrites nothing more. Records before `cut` keep their offsets and are not touched. Live records from `cut` onward are rewritten contiguously starting at `cut`, followed by the index pages that changed or were in the tail, a new open block (§2.4), and a new `FOOT` and trailer; references to moved records are remapped. The cost is the tail, not the file.
 
 Since appends only add records at the end, dead space accumulates after the point where the oldest still-changing data was written. Compacting after each run completes leaves earlier runs packed, so the next compaction's tail starts near the beginning of the latest run's data. When an entry chunk is shared by several runs, the tail starts at the first such chunk rewritten.
 
@@ -718,11 +718,13 @@ A journal whose CRC checks is **complete**: it describes the file after the comp
 
 Rewritten tails keep stream order: a moved `GRID` follows its BLOBs, each array that had a `SCHM` in the tail gets one `SCHM` with its current definition (after its axis BLOBs) in place of the first, `CATL` records keep their order, and chunks follow level by level and, within a level, entry chunk by entry chunk: chunks in chunk-index order, then merged chunks. The remaining slices come after the chunks of every level, in the same order. Since they are what is still changing, the next compaction's tail can then start after the chunks.
 
+**Chunk order.** Readers find chunks through the index, so within the stream rules (§7) the order of chunk records is free. The order above is **entry-major**, which keeps each entry's chunks together and suits reading a map of one entry. A copy compaction MAY write the chunks **spatial-major** instead: within each level, for each spatial chunk in C order, the chunks of every entry chunk and named-axis chunk, in C order, with merged chunks in their places and the remaining slices after the chunks of every level as above. The chunks that a time series at one place reads across all entries are then adjacent, and a reader merges them into a few requests (§6.1), at the cost of spreading a map of one entry across the level. It suits files that are published and read as ensembles. Chunks written afterwards are appended entry by entry as usual, and a tail rewrite writes its tail entry-major, so a file that still gets changes in early entries loses the benefit there.
+
 Writers MAY compact automatically at the end of a session, merging full chunks only: when the session fills a chunk (its slices now cover it), or when the file is larger than a threshold times its live size. Slices count as live, so with appends the size threshold rarely triggers. The reference writer supports both as options (`merge_full`, `compact_threshold`) but does neither by default.
 
 ### 4.4 Fill and mask
 
-When an array has a fill value, writers MUST store it at masked-out cells, which helps compression, and readers return it there whatever is stored. An array without a fill value (`null`, §2.4) stores and returns the values written at masked-out cells, and zero where none were written. A chunk that is entirely fill MAY be omitted. Its index entry is then `(0, 0)`.
+When an array has a fill value, writers MUST store it at masked-out cells, which helps compression, and readers return it there whatever is stored. An array without a fill value (`null`, §2.4) stores and returns the values written at masked-out cells, and zero where none were written. A chunk that is entirely fill MAY be omitted. Its index entry is then `(0, 0)`. Other constant chunks are stored; chunk statistics (§4.6) let readers skip fetching them.
 
 ### 4.5 Catalog storage
 
@@ -746,7 +748,15 @@ A **chunk index page** is a table BLOB (§2.5) with one row of `offset` and `len
 
 A **slice index page** is a table BLOB (§2.5) with one row per slice: its chunk coordinates `chunk_i` (including the entry chunk), box start `start_i` and box shape `shape_i` (as in the `SLCE` record), and the record's `offset` and `length`. Rows for the same chunk are in write order. Readers apply a chunk's slices in that order on top of its `CHNK` (§2.3); a reader that only needs part of a chunk MAY skip slices whose box doesn't overlap it. The reference writer sorts the rows by chunk.
 
-A commit that writes only slices into an entry chunk rewrites only its slice index page, and the chunk index page keeps its ref and its `n_j`. The directory is rewritten at every commit; it has one small row per entry chunk.
+A commit that writes only slices into an entry chunk rewrites only its slice index page, and the chunk index page keeps its ref and its `n_j`. The directory is rewritten at every commit and read at every open; it has one small row per entry chunk, so it grows with the number of entry chunks. A file works best with up to some ten thousand entry chunks per level. For more, split the entries into the members of a collection (§8.1), which also lets runs be written concurrently and compacted on their own.
+
+**Chunk statistics.** A chunk index page MAY have the columns `min` and `max` (the array's dtype, with nulls) and `valid` (`int64`), and a slice index page the same three. They describe the values of the `CHNK` record, or of the slice's box: the number of valid values (§1.6), and the smallest and largest of them, or null when there are none. Floats are ordered with -0 before +0. A page has all three columns or none, with values in every row that refers to a record. Writers SHOULD write them. The value of a chunk with pending slices lies between the smallest `min` and the largest `max` of its record and its slices. With them, a reader:
+
+- skips chunks that can't match a query on values, such as "cells deeper than 1 m in any run";
+- doesn't fetch a **constant** chunk: one without pending slices whose `valid` equals its element count (§2.3: clipped at the spatial edges, full along the entry and named axes) and whose `min` and `max` are equal. Every value of it is that value, bit for bit. Such chunks (all dry, all one class) are common, and their records compress to a few bytes, so the gain is the request;
+- gets the range of an entry or a level from its pages, such as for a colour ramp, without reading data.
+
+**Shared chunks.** Chunks of an array with identical values (the same decoded shape and the same bytes), such as a baseline repeated in several scenarios, MAY have index entries that point at the same `CHNK` record. The key in the record is then that of one of them: readers place a record by the index, never by its key. Records are shared only within an array, and only by a copy compaction (§4.3), which then sets `"shared_chunks": true` in the array definition. A stream reader (§7) places records by their keys and can't read such an array: it MUST report that rather than read the other chunks as fill. Since the `SCHM` precedes the chunks, it learns this before it meets them. Compaction moves a shared record once and remaps every reference to it, and a write into one of the chunks gives that chunk a record of its own.
 
 For the synthetic 3072×4096 raster of `benchmarks/raster_figures.py` (measured before index pages were tables), with chunks `(1, 15, 512, 512)`, 45 years and 5 levels, one entry has 186 chunks over its levels, 1.5 KB of chunk index pages. A run written one year per session has 2,790 slices before compaction (1,980 at level 0), 23.8 KB of slice index pages. With 300 such runs in one file, a session that writes one year of one run commits about 0.04 MB of index (0.2 MB with a single index BLOB per level, 7 MB with uncompacted slices), and a read of one run loads one page per level. Splitting runs into separate files (§8.1) is still useful for concurrent writers and for compacting a run on its own.
 
@@ -809,8 +819,8 @@ The `conformance/` directory holds files that exercise this specification, with 
 
 Readers over HTTP range requests (or object-store GETs) SHOULD:
 
-- **Read the tail first.** Fetch the last N bytes of the file (a suffix range such as `bytes=-1048576`) instead of the 64-byte header. If the file ends with a trailer whose footer ends exactly at the trailer, a reader MAY use that footer. This sees one more state than the header when a writer died between writing the trailer and updating the header. That state is complete: its records were flushed before the trailer. With the placement rule (§2.4), the same request usually also holds the axis values, catalog, coverage, page directories and recently written index pages; older pages are fetched when a read needs them.
-- **Batch chunk reads.** Merge ranges separated by small gaps into one request, and issue independent requests in parallel. Cap the size of a merged request, so that a large read is spread over parallel requests.
+- **Read the tail first.** Fetch the last N bytes of the file (a suffix range such as `bytes=-1048576`) instead of the 64-byte header. If the file ends with a trailer whose footer ends exactly at the trailer, a reader MAY use that footer. This sees one more state than the header when a writer died between writing the trailer and updating the header. That state is complete: its records were flushed before the trailer. With the placement rule (§2.4), the same request usually also holds the open block and recently written index pages. If the trailer's open offset lies before the start of what it fetched, a second request fetches the rest of the open block. Older pages are fetched when a read needs them.
+- **Batch chunk reads.** Merge ranges separated by small gaps into one request, and issue independent requests in parallel. Cap the size of a merged request, so that a large read is spread over parallel requests. A read across many entries SHOULD first fetch the index pages it needs as merged ranges; after a copy compaction those of a level are contiguous (§2.4), and with spatial-major order (§4.3) so are the chunks of one place across all entries.
 - **Cache chunk ranges.** A chunk usually covers several positions of the named axes (several years, say), so successive reads along them hit the same ranges.
 - **Pin the version they opened.** A file can be replaced while a remote reader uses it, by a copy compaction (§4.3) or a new upload, and ranges from two versions of a file don't fit together. A reader SHOULD remember the strong `ETag` of its first response and send it as `If-Match` with every later range request of the session, or, when the server gives only a weak `ETag` or none, send its `Last-Modified` time as `If-Unmodified-Since`. A `412 Precondition Failed` means the file changed: the reader discards what it cached from the file and opens it again, and can then compare `uuid` and `generation` (§2.4) with the version it had. (`If-Range` is not a substitute: a server answers a failed `If-Range` with the whole file.)
 - **Not read files while they are compacted in place.** The journal that makes an in-place tail rewrite safe for readers (§4.3) is only available to local readers. Publish remote files after compacting them, or use a copy compaction to a new name.
@@ -828,13 +838,13 @@ A file has at most one writer at a time; readers need no coordination with appen
 A **stream** is a Gulfo file read or written sequentially, without seeking. A writer that can't go back to update the header leaves the footer pointer zero and commits only through trailers: a server sending a file while it is still being written, for example, has sent the header before the first footer exists. Streams follow these ordering rules, which a file with a zero footer pointer MUST meet and other files SHOULD meet, so that they too can be read as streams:
 
 - a `GRID` record (and the BLOBs it references) MUST come before any `SCHM`;
-- the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `coverage` and `index`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
+- the `SCHM` for an array MUST come before its `CHNK` and `SLCE` records; it contains the array definition (§2.4) plus a `name` key, without `shape`, `catalog`, `coverage`, `index` and `stats`. The shape follows from the axis values, the grid and, for the entry axis, the catalog rows (`CATL`);
 - `CATL` records carry catalog rows and MAY come before or after the chunks of those entries.
 - A later `SCHM` with the same array id replaces the earlier one. Axis values may change only by extending them (§4.2). `pipelines` and the overview's `decimals` may change freely only while no `CHNK` or `SLCE` of the array precedes the new `SCHM`. After that, pipelines may only be appended (§5), so every chunk's pipeline index refers to the same pipeline in the `SCHM` before it and in every later one. `fallback` may change at any time. Writers use this to choose them from the first data when catalog rows were appended before it: the reference writer picks the `decimal` exponent (§5) from a sample. `requires` (§2.6) may change, so that it lists what the records that follow need. Other keys MUST NOT change.
 - A chunk key (array, level, coordinates) MAY appear more than once, for example after a merge or after overviews are recomputed, and `SLCE` records write parts of chunks. A reader applies `CHNK` and `SLCE` records in stream order: a `CHNK` replaces the whole chunk, a `SLCE` its box. Writers keep a chunk's live slices after its live `CHNK`, including through compaction (§4.3).
 - A `FOOT` record followed by a trailer that points at it is a commit point. A stream reader MAY stop at the last commit point, or continue reading records that follow it, such as an append in progress.
 
-The reference writer meets them in every file it writes. A stream is also a random-access file, whose footer is found as §2.1 describes. A random-access reader finds the last commit point of a cut-off stream by walking the record headers from offset 64: each gives the next record's offset, and a `FOOT` record is followed by its 24-byte trailer. The walk stops at the first record that doesn't fit in the file, or at a `FOOT` not followed by a matching trailer. Appending to a stream with random access, a writer truncates it after that commit point (§6) and MAY then update the header as usual.
+The reference writer meets them in every file it writes. A stream is also a random-access file, whose footer is found as §2.1 describes. A random-access reader finds the last commit point of a cut-off stream by walking the record headers from offset 64: each gives the next record's offset, and a `FOOT` record is followed by its 32-byte trailer. The walk stops at the first record that doesn't fit in the file, or at a `FOOT` not followed by a matching trailer. Appending to a stream with random access, a writer truncates it after that commit point (§6) and MAY then update the header as usual.
 
 ## 8. Conventions for referencing data
 
@@ -960,7 +970,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 
 ### Done since the last draft
 
-- Row groups in tables (§2.5) and a spatial index of group bounding boxes for irregular grids (§3.2).
+- Row groups in tables (§2.5) and a spatial index of group bounding boxes for irregular grids (§3.2), now kept as column statistics in the table header.
 - `decimal` with a mask for NaN and -0.0 (`"mask": true`, §5).
 - Collections and the collection index (§8.1, §8.2).
 - Metadata placement for one-request opens, and remote reading (§2.4, §6.1).
@@ -974,7 +984,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Libraries (§8.3): a `gulfo-library.json` listing the datasets, grids and crosswalks under a prefix, with child libraries, used to browse datasets and to resolve grid references.
 - Compatibility rules (§2.6): required header flags, `requires` lists for readers and writers, unknown keys carried over by writers, strict codec steps, and namespaced extension names, so that later versions can add features that older software either ignores safely or refuses.
 - File identity and history in the manifest (§2.4): `uuid`, `generation`, `created_by`, `written_by` and optional timestamps. Collection indexes and libraries record `uuid` and `generation` to detect replaced or changed files.
-- Auxiliary BLOBs (masks, parent maps, spatial indexes, cell subsets, zone pixel counts, coverage, page directories and index pages) are tables (§2.5) with named columns, instead of zstd-compressed raw arrays with layouts implied by context.
+- Auxiliary BLOBs (masks, parent maps, cell subsets, zone pixel counts, coverage, page directories and index pages) are tables (§2.5) with named columns, instead of zstd-compressed raw arrays with layouts implied by context.
 - Unknown enumeration values (§2.6): a table of each extensible value set and what software does with a value it doesn't support.
 - Pipelines can be appended to an array that already has chunks (§5), with an optional `fallback` index for writers.
 - Version semantics (§2.6): the major version marks incompatible changes and is checked in both header and manifest; the minor version is informational once the format reaches 1.0.
@@ -985,10 +995,15 @@ A client resolves a grid reference through a library by looking up the fingerpri
 - Data-model gaps: masked cells of arrays without a fill value (§4.4), catalogs with no columns (§1.3), unique cell ids and an optional id index for large grids (§1.1, §3.2), and size limits and the range of `order.bits` (§3.3).
 - Metadata (§2.7, §3): well-known `attrs` keys for files, arrays, axes and table columns (from CF and STAC), including categorical legends and non-standard calendars; axis `attrs` and `bounds`; CRS as `AUTHORITY:CODE` or PROJJSON, with `crs_epoch`; planar edges; an irregular grid `bbox`; and library records that use STAC's `bbox` and projection fields.
 - Spatial semantics (§3, §1.6): all areas are planar in CRS units, with the bias this gives on geographic CRSs and a recommendation to use projected ones; pixel area accounts for rotation; partial coverage in overviews documented, with companion `sum` arrays as the remedy. Geodesic areas and curvilinear grids are open questions.
+- Performance and layout: the trailer records where the open block starts, so a remote open takes at most two requests (§2.1, §2.4); copy compaction writes all index pages together, and MAY order chunks spatial-major for ensemble time series (§4.3); guidance on entry chunks per file (§4.6); per-chunk and per-slice statistics, with which readers skip constant chunks and prune queries, and bounds per array (§4.6, §2.4); chunk records shared between index entries (§4.6); per-row-group column statistics in tables (§2.5), which replace the spatial index BLOB and the id index's group table (§3.2).
 
 ### Open questions
 
 - After 0.2: an optional tree index over the catalog (rows grouped by a column hierarchy, with child lists per node) for UIs that browse choices level by level. Not planned for 0.2; the library's distinct catalog values (§8.3) cover simple browsing.
+- A per-level consolidated index ordered spatial-major (each spatial chunk's entries across every entry chunk adjacent), for ensemble reads over many entries, if contiguous pages (§2.4) and spatial-major chunks (§4.3) prove not enough; and a two-level page directory, if collections (§8.1) prove awkward for files with many entries.
+- zstd dictionaries for small objects (slices, small chunks, catalogs, index pages): a dictionary BLOB per array, named by a `zstd` step parameter. This would relax the one-frame, no-dictionary rule of §2. Measure first.
+- Richer statistics: per-entry summaries in the manifest, means and histograms, and bloom filters for string key columns of large tables.
+- A second level of spatial index (a packed Hilbert R-tree, as in FlatGeobuf) for grids too large for the group boxes in one table header.
 - A "union" axis whose values only some entries have (filled elsewhere), if dense axes prove too strict.
 - Topology for meshes with non-polygonal elements (UGRID edges and nodes as data locations).
 - Further grid types, which the enumeration rule of §2.6 lets a later version add (an unknown grid `type` blocks the file):
