@@ -1616,6 +1616,20 @@ fn set_lock_wait(wait: bool) {
     gulfo::container::set_lock_wait(wait);
 }
 
+/// Set the process-wide reader limits (SPEC §6.3); None keeps a limit as it is. Returns the
+/// previous (json_bytes, table_bytes, chunk_bytes).
+#[pyfunction]
+#[pyo3(signature = (json_bytes=None, table_bytes=None, chunk_bytes=None))]
+fn set_limits(json_bytes: Option<usize>, table_bytes: Option<usize>, chunk_bytes: Option<usize>) -> (usize, usize, usize) {
+    let old = gulfo::container::limits();
+    gulfo::set_limits(gulfo::Limits {
+        json_bytes: json_bytes.unwrap_or(old.json_bytes),
+        table_bytes: table_bytes.unwrap_or(old.table_bytes),
+        chunk_bytes: chunk_bytes.unwrap_or(old.chunk_bytes),
+    });
+    (old.json_bytes, old.table_bytes, old.chunk_bytes)
+}
+
 /// The library record of `root` as JSON text. `bbox_wgs84(crs, bbox)` returns the WGS84 box
 /// of a grid record, or None.
 #[pyfunction]
@@ -1686,6 +1700,7 @@ fn _gulfo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(open_library, m)?)?;
     m.add_function(wrap_pyfunction!(allow_outside_paths, m)?)?;
     m.add_function(wrap_pyfunction!(set_lock_wait, m)?)?;
+    m.add_function(wrap_pyfunction!(set_limits, m)?)?;
     m.add_function(wrap_pyfunction!(build_library, m)?)?;
     m.add_function(wrap_pyfunction!(write_library, m)?)?;
     Ok(())

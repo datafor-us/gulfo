@@ -1336,3 +1336,20 @@ def test_stream_read_errors_pass_through(tmp_path):
 
     with pytest.raises(ConnectionResetError, match="gone"):
         list(gulfo.stream.iter_stream(Flaky()))
+
+
+def test_set_limits(tmp_path):
+    path = tmp_path / "limits.gulfo"
+    _build_regular(path)
+    old = gulfo.set_limits(chunk_bytes=1000)  # under the 8 kB chunks of "depth"
+    try:
+        assert old == {"json_bytes": 256 << 20, "table_bytes": 2 << 30, "chunk_bytes": 1 << 30}
+        with pytest.raises(gulfo.FormatError, match="exceed the limit"), gulfo.open(path) as f:
+            f["depth"].read()
+        gulfo.set_limits(chunk_bytes=old["chunk_bytes"], json_bytes=64)
+        with pytest.raises(gulfo.FormatError):
+            gulfo.open(path)
+    finally:
+        assert gulfo.set_limits(**old)["json_bytes"] == 64
+    with gulfo.open(path) as f:
+        assert f["depth"].read().data.shape == (3, 4, 70, 90)

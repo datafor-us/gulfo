@@ -56,6 +56,7 @@ __all__ = [
     "open_crosswalk",
     "open_file",
     "open_library",
+    "set_limits",
     "set_lock_wait",
     "snap",
     "write_collection_index",
@@ -1307,6 +1308,19 @@ def allow_outside_paths(allow: bool = True) -> None:
     outside the directory of the file that holds them (SPEC §6.3). Off by default; only
     allow it for indexes and libraries you trust."""
     _gulfo.allow_outside_paths(bool(allow))
+
+
+def set_limits(*, json_bytes: int | None = None, table_bytes: int | None = None,
+               chunk_bytes: int | None = None) -> dict:
+    """Set the process-wide caps on what a reader decodes from one object of a file (SPEC
+    §6.3), so that a hostile file fails instead of exhausting memory: decoded bytes of the
+    manifest, a table header or other JSON (``json_bytes``, default 256 MiB), of one table at
+    8 bytes per value (``table_bytes``, default 2 GiB), and of one chunk (``chunk_bytes``,
+    default 1 GiB). Files over them raise FormatError. None keeps a limit as it is.
+
+    Returns the previous limits as a dict, so ``set_limits(**old)`` restores them."""
+    old = _gulfo.set_limits(json_bytes, table_bytes, chunk_bytes)
+    return dict(zip(("json_bytes", "table_bytes", "chunk_bytes"), old, strict=True))
 
 
 def set_lock_wait(wait: bool = True) -> None:
