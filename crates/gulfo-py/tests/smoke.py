@@ -21,7 +21,8 @@ def regular(d: Path):
         a = f.create_array("v", "float32", chunks=(1, 128, 128), fill_value=-1.0, overview="mean")
         a.append(pl.DataFrame({"run": [1, 2]}), data)
     with gulfo.open(d / "r.gulfo") as f:
-        assert f.grid.levels == 1
+        assert f.grid.levels == 9  # up to the first level of shape 1x1 (SPEC §1.2)
+        assert f["v"].levels == 1
         assert (f["v"].read().data == data).all()
 
 

@@ -36,6 +36,16 @@ jobs:
       - run: cargo clippy -p gulfo --all-targets --no-default-features
       - run: cargo test
 
+  rust-windows:
+    name: Rust (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # the core crate only: the C and Fortran ABI tests need a Unix toolchain
+      - run: cargo test -p gulfo
+
   msrv:
     name: Rust (minimum version)
     runs-on: ubuntu-latest
@@ -50,12 +60,16 @@ jobs:
       - run: cargo +"$MSRV" check --workspace --all-targets
 
   python:
-    name: Python ${{ matrix.python }}
-    runs-on: ubuntu-latest
+    name: Python ${{ matrix.python }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python: ["3.12", "3.14"]
+        include:
+          - { os: windows-latest, python: "3.12" }
+          - { os: macos-latest, python: "3.12" }
     env:
       UV_PYTHON: ${{ matrix.python }}
     steps:
@@ -71,6 +85,9 @@ jobs:
       - name: Bindings (checked by the independent reader)
         working-directory: crates/gulfo-py
         run: uv run --locked pytest
+      - name: Smoke test (the wheel builds run it on the installed wheel)
+        working-directory: crates/gulfo-py
+        run: uv run --locked python tests/smoke.py --geo
 
   conformance:
     name: Conformance and lint
