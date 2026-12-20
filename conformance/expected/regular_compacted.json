@@ -326,7 +326,7 @@
  },
  "grid": {
   "type": "regular",
-  "fingerprint": "sha256:93e89189574369b055cdbcfef99e97fc51ded7abcbf9f5ee9db19e8c8123fa71",
+  "fingerprint": "gulfo1-sha256:d9347855c23bd4fc55c6e4e8390cf12f4fcb68617c13ce3ceae0b4cf19631c27",
   "levels": [
    {
     "shape": [
@@ -348,6 +348,34 @@
      14
     ],
     "mask": "expected/regular_compacted.mask.L2.npy"
+   },
+   {
+    "shape": [
+     5,
+     7
+    ],
+    "mask": "expected/regular_compacted.mask.L3.npy"
+   },
+   {
+    "shape": [
+     3,
+     4
+    ],
+    "mask": "expected/regular_compacted.mask.L4.npy"
+   },
+   {
+    "shape": [
+     2,
+     2
+    ],
+    "mask": "expected/regular_compacted.mask.L5.npy"
+   },
+   {
+    "shape": [
+     1,
+     1
+    ],
+    "mask": "expected/regular_compacted.mask.L6.npy"
    }
   ]
  }

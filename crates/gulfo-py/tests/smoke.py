@@ -1,4 +1,4 @@
-"""Check an installed gulfo (a wheel, say) without the reference implementation: write and read
+"""Check an installed gulfo (a wheel, say) without the independent reader: write and read
 a regular grid file and, with the geo extra, an irregular one; run the command.
 
     python tests/smoke.py [--geo]

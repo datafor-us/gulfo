@@ -31,3 +31,9 @@ dist/
 
 # Native extension built by maturin in place (crates/gulfo-py)
 *.so
+
+# Fuzzing
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/Cargo.lock

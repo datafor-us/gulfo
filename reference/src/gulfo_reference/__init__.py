@@ -1,15 +1,10 @@
-"""gulfo_reference: the Python reference implementation of Gulfo (Geospatial Unified Lattice
-Format), a single-file format for many attribute sets on one regular or irregular grid."""
+"""An independent reader and checker for Gulfo files (SPEC.md), written from the specification
+alone. It reads and validates; it doesn't write. The corpus in ``conformance/`` takes its expected
+values from it."""
 
-from .collection import Collection, CollectionError, open_collection, write_collection_index
-from .container import FormatError
-from .crosswalk import Crosswalk, open_crosswalk, write_crosswalk
-from .file import Array, Axis, File, GridNotFound, Grids, Selection, compact, create, open_file, write_grid
-from .grid import IrregularGrid, RegularGrid, SubsetGrid
-from .library import Library, LibraryError, build_library, open_library, write_library
+from .check import Report, check
+from .collection import CollectionError, open_collection
+from .container import FormatError, Unsupported
+from .file import File, GridNotFound, open
 
-open = open_file  # gulfo_reference.open(path), shadowing the builtin on purpose
-
-__all__ = ["Array", "Axis", "Collection", "CollectionError", "Crosswalk", "File", "FormatError", "GridNotFound", "Grids", "IrregularGrid",
-           "Library", "LibraryError", "RegularGrid", "Selection", "SubsetGrid",
-           "build_library", "compact", "create", "open", "open_collection", "open_crosswalk", "open_file", "open_library", "write_collection_index", "write_crosswalk", "write_grid", "write_library"]
+__all__ = ["CollectionError", "File", "FormatError", "GridNotFound", "Report", "Unsupported", "check", "open", "open_collection"]

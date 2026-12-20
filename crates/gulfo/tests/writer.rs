@@ -1,260 +1,95 @@
-//! Cross-language checks of the writer: the Rust writer and the Python one (run with
-//! `uv run` in `reference/`) write the same files through the same operations, and
-//! each language reads both. Reads must agree exactly, overviews included, as must grid
-//! fingerprints and catalogs. Compaction is checked both ways too.
+//! Checks of the writer through its own reader: what a session writes reads back as written,
+//! and append sessions, compaction modes and copies keep the content the same. Files are
+//! also checked by the independent Python reader (`reference/`) in the bindings' tests and the
+//! conformance corpus.
 
 mod common;
 
 use common::*;
 
-use std::path::Path;
-use std::process::Command;
+use serde_json::json;
 
-use serde_json::{Value, json};
-
+use gulfo::data::Data;
 use gulfo::{File, Grids, Merge, compact};
 
-const SCRIPT: &str = r#"
-import hashlib, json, sys
-import numpy as np
-import polars as pl
-import gulfo_reference
-from gulfo_reference import coverage as cov, table as T
-
-NAN = np.float32(np.nan)
-
-
-def V(e0, n, ys, r0, h, c0, w):
-    e = np.arange(e0, e0 + n)[:, None, None, None]
-    y = np.asarray(ys)[None, :, None, None]
-    r = np.arange(r0, r0 + h)[None, None, :, None]
-    c = np.arange(c0, c0 + w)[None, None, None, :]
-    v = ((e * 7 + y * 13 + r * 31 + c * 17) % 1000).astype(np.float32) / np.float32(10)
-    hole = (e == 1) & (r < 64) & (c < 64)
-    return np.where(np.broadcast_to(hole, v.shape), NAN, v).astype(np.float32)
-
-
-def N(e0, n, h, w):
-    e = np.arange(e0, e0 + n)[:, None, None]
-    r = np.arange(h)[None, :, None]
-    c = np.arange(w)[None, None, :]
-    v = ((e * 5 + r * 3 + c) % 200).astype(np.int16)
-    return np.where((r + c) % 5 == 0, np.int16(-1), v).astype(np.int16)
-
-
-def W(e0, n, k, m):
-    e = np.arange(e0, e0 + n)[:, None, None]
-    j = np.arange(k)[None, :, None]
-    i = np.arange(m)[None, None, :]
-    v = ((e * 11 + j * 7 + i * 13) % 500).astype(np.float64) / 4
-    return np.where(np.broadcast_to(i % 9 == 0, v.shape), np.nan, v)
-
-
-def mask():
-    r = np.arange(300)[:, None]
-    c = np.arange(200)[None, :]
-    return ~((r >= 250) & (c >= 150)) & ((r * 3 + c) % 11 != 0)
-
-
-def write_regular(p, stream):
-    g = gulfo_reference.RegularGrid("EPSG:32615", [0, 10, 0, 3000, 0, -10], (300, 200), mask=mask())
-    f = gulfo_reference.create(p, g, attrs={"title": "t"}, stream=stream)
-    v = f.create_array("v", "float32", axes={"year": [2020, 2030, 2040]}, chunks=(1, 2, 64, 64), overview="mean")
-    n = f.create_array("n", "int16", chunks=(2, 128, 128), fill_value=-1, overview="max")
-    v.append(pl.DataFrame({"scenario": ["a", "b"], "n": [1, 2]}), V(0, 2, [0, 1, 2], 0, 300, 0, 200))
-    n.append(pl.DataFrame({"id": [1, 2, 3]}), N(0, 3, 300, 200))
-    v.append(pl.DataFrame({"scenario": ["c"], "n": [3]}))
-    v.write(V(2, 1, [0, 1, 2], 100, 40, 30, 50), entry=2, window_origin=(100, 30))
-    v.write(V(2, 1, [1], 5, 10, 5, 10), entry=2, window_origin=(5, 5), year=1)
-    v.extend_axis("year", [2050])
-    v.write(V(0, 1, [3], 0, 300, 0, 200), entry=0, year=3)
-    f.close()
-
-
-def append_regular(p, threshold=None, merge_full=False):
-    f = gulfo_reference.open_file(p, "a", compact_threshold=threshold, merge_full=merge_full)
-    f["v"].append(pl.DataFrame({"scenario": ["d"], "n": [4]}), V(3, 1, [0, 1, 2, 3], 0, 300, 0, 200))
-    f["v"].write(V(1, 1, [3], 200, 64, 64, 64), entry=1, window_origin=(200, 64), year=3)
-    f.close()
-
-
-def write_irregular(p, how, topo):
-    g = gulfo_reference.open_file(topo).grid
-    if how == "embed":
-        f = gulfo_reference.create(p, g)
-    elif how == "reference":
-        f = gulfo_reference.create(p, grid_file=g)
-    else:
-        f = gulfo_reference.create(p, grid_file=g, cells=g.ids(0)[::3])
-    m = f.grid.spatial_shape(0)[0]
-    ov = {} if how == "subset" else {"overview": "mean"}
-    w = f.create_array("w", "float64", axes={"k": ["x", "z", "y"]}, chunks=(1, 2, 64), **ov)
-    w.append(pl.DataFrame({"run": [10, 20]}), W(0, 2, 3, m))
-    f.close()
-
-
-def summary(p, topo):
-    f = gulfo_reference.open_file(p, grids=topo)
-    out = {"fingerprint": f.grid.fingerprint, "attrs": f.attrs, "arrays": {}}
-    for name, a in sorted(f.arrays.items()):
-        levels = []
-        for lv in range(a.levels + 1):
-            d = np.ascontiguousarray(a.read(level=lv).data)
-            levels.append([list(d.shape), hashlib.sha256(d.astype(d.dtype.newbyteorder("<")).tobytes()).hexdigest()])
-        k = len(a.axes)
-        rows = np.asarray(cov.encode(a._cov[: a.n_entries], k), np.int64).reshape(-1, 2 + 2 * k).tolist()
-        out["arrays"][name] = {
-            "levels": levels,
-            "coverage": rows,
-            "catalog": T.digest(a.catalog) if len(a.catalog) else None,
-            "axes": {x.name: x.values.tolist() for x in a.axes},
-        }
-    return out
-
-
-cmd = sys.argv[1]
-if cmd == "regular":
-    write_regular(sys.argv[2], sys.argv[3] == "stream")
-elif cmd == "append":
-    threshold = float(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] != "-" else None
-    append_regular(sys.argv[2], threshold, len(sys.argv) > 4 and sys.argv[4] == "full")
-elif cmd == "irregular":
-    write_irregular(sys.argv[2], sys.argv[3], sys.argv[4])
-elif cmd == "compact":
-    merge = {"all": True, "none": False, "full": "full"}[sys.argv[4]]
-    gulfo_reference.compact(sys.argv[2], None if sys.argv[3] == "-" else sys.argv[3], merge=merge, grids=sys.argv[5])
-elif cmd == "summary":
-    print(json.dumps(summary(sys.argv[2], sys.argv[3])))
-"#;
-
-/// Run the Python script with `args`; returns its stdout.
-fn py(dir: &Path, args: &[&str]) -> String {
-    let script = dir.join("interop.py");
-    if !script.exists() {
-        std::fs::write(&script, SCRIPT).unwrap();
+/// Level 0 of `n` is what was written, with masked-out cells at the fill value.
+fn check_n(p: &std::path::Path) {
+    let f = File::open(p, &Grids::none()).unwrap();
+    let got = f.array("n").unwrap().read(0).unwrap();
+    let want = n_data(0, 3, 300, 200);
+    let m = mask();
+    let (Data::Int16(g), Data::Int16(w)) = (&got.data, &want.data) else { panic!("dtype") };
+    for (i, (a, b)) in g.iter().zip(w).enumerate() {
+        assert_eq!(*a, if m[i % m.len()] { *b } else { -1 }, "n at {i}");
     }
-    let out = Command::new("uv")
-        .current_dir(repo())
-        .args(["run", "--quiet", "--project", "reference", "python"])
-        .arg(&script)
-        .args(args)
-        .output()
-        .expect("running uv");
-    assert!(out.status.success(), "python {args:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
-    String::from_utf8(out.stdout).unwrap()
-}
-
-fn s(p: &Path) -> &str {
-    p.to_str().unwrap()
-}
-
-fn py_summary(dir: &Path, p: &Path) -> Value {
-    serde_json::from_str(&py(dir, &["summary", s(p), s(&topo())])).unwrap()
-}
-
-// --- reading ------------------------------------------------------------------------------
-
-/// Python's summary without the fields the Rust one lacks.
-fn comparable(mut v: Value) -> Value {
-    for a in v["arrays"].as_object_mut().unwrap().values_mut() {
-        a.as_object_mut().unwrap().remove("axes");
-    }
-    v
-}
-
-/// Both readers agree on both files, which hold the same content.
-fn check_pair(dir: &Path, rs: &Path, pyf: &Path) -> Value {
-    let a = rust_summary(rs);
-    let b = rust_summary(pyf);
-    assert_eq!(a, b, "Rust reads the Rust-written and Python-written files differently");
-    let c = py_summary(dir, rs);
-    let d = py_summary(dir, pyf);
-    assert_eq!(c, d, "Python reads the Rust-written and Python-written files differently");
-    assert_eq!(comparable(c.clone()), a, "Rust and Python read the same file differently");
-    c
 }
 
 #[test]
 fn regular() {
     let dir = scratch("regular");
-    let (rs, pyf) = (dir.join("rs.gulfo"), dir.join("py.gulfo"));
+    let rs = dir.join("rs.gulfo");
     write_regular(&rs, false);
-    py(&dir, &["regular", s(&pyf), "file"]);
-    let sum = check_pair(&dir, &rs, &pyf);
-    assert_eq!(sum["arrays"]["v"]["axes"]["year"], json!([2020, 2030, 2040, 2050]));
+    check_n(&rs);
+    let sum = rust_summary(&rs);
     assert_eq!(sum["arrays"]["v"]["levels"].as_array().unwrap().len(), 2);
     assert!(sum["fingerprint"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(sum["attrs"]["title"], json!("t"));
 
-    // An append session in each language, on each file.
-    let (rs2, py2) = (dir.join("rs2.gulfo"), dir.join("py2.gulfo"));
-    std::fs::copy(&rs, &rs2).unwrap();
-    std::fs::copy(&pyf, &py2).unwrap();
-    let (rs3, py3) = (dir.join("rs3.gulfo"), dir.join("py3.gulfo"));
-    std::fs::copy(&rs, &rs3).unwrap();
-    std::fs::copy(&pyf, &py3).unwrap();
-    append_regular(&rs);
-    py(&dir, &["append", s(&pyf)]);
-    append_regular(&py2);
-    py(&dir, &["append", s(&rs2)]);
-    let sum = check_pair(&dir, &rs, &pyf);
-    assert_eq!(check_pair(&dir, &rs2, &py2), sum);
-
-    // Append sessions that compact in place on close (merging full chunks only).
-    for (name, threshold, full) in [("threshold", Some(1.0), false), ("merge_full", None, true)] {
-        let r = dir.join(format!("rs-{name}.gulfo"));
-        std::fs::copy(&rs3, &r).unwrap();
-        append_regular_with(&r, threshold, full);
-        let q = dir.join(format!("py-{name}.gulfo"));
-        std::fs::copy(&py3, &q).unwrap();
-        let t = threshold.map_or("-".to_string(), |t| t.to_string());
-        py(&dir, &["append", s(&q), &t, if full { "full" } else { "-" }]);
-        assert_eq!(check_pair(&dir, &r, &q), sum, "{name}");
-        let (a, b) = (file_len(&r) as f64, file_len(&q) as f64);
-        assert!((a - b).abs() <= 0.01 * b, "{name}: {a} vs {b} bytes");
-        // the same session without compaction (`rs`) leaves another layout
-        assert_ne!(file_len(&r), file_len(&rs), "{name}: not compacted");
-    }
-
-    // Compaction: Rust compacts its own file and Python's, in place and to a copy, and
-    // Python compacts Rust's; every result reads the same.
+    // Compaction keeps the content, in every merge mode, in place and to a copy.
     for (merge, name) in [(Merge::All, "all"), (Merge::Full, "full"), (Merge::None, "none")] {
         let rd = dir.join(format!("rs-{name}.gulfo"));
-        let pd = dir.join(format!("py-{name}.gulfo"));
         compact(&rs, Some(&rd), 0.01, merge, &Grids::none()).unwrap();
-        py(&dir, &["compact", s(&pyf), s(&pd), name, s(&topo())]);
-        assert_eq!(check_pair(&dir, &rd, &pd), sum, "merge={name}");
-        // Not byte-identical (JSON layout, codec ties), but the same size within a little.
-        let (a, b) = (file_len(&rd) as f64, file_len(&pd) as f64);
-        assert!((a - b).abs() <= 0.01 * b, "merge={name}: {a} vs {b} bytes");
+        assert_eq!(rust_summary(&rd), sum, "merge={name}");
+        let ip = dir.join(format!("in-place-{name}.gulfo"));
+        std::fs::copy(&rs, &ip).unwrap();
+        let st = compact(&ip, None, 0.01, merge, &Grids::none()).unwrap();
+        assert_eq!(st.size_after, file_len(&ip));
+        assert_eq!(rust_summary(&ip), sum, "in place, merge={name}");
     }
-    let before = file_len(&py2);
-    let st = compact(&py2, None, 0.01, Merge::All, &Grids::none()).unwrap();
-    assert_eq!(st.size_before, before);
-    assert_eq!(st.size_after, file_len(&py2));
-    py(&dir, &["compact", s(&rs2), "-", "all", s(&topo())]);
-    assert_eq!(check_pair(&dir, &rs2, &py2), sum);
+
+    // An append session; the same session compacting on close gives the same content.
+    let base = dir.join("base.gulfo");
+    std::fs::copy(&rs, &base).unwrap();
+    append_regular(&rs);
+    let after = rust_summary(&rs);
+    assert_ne!(after, sum);
+    for (name, threshold, full) in [("threshold", Some(1.0), false), ("merge_full", None, true)] {
+        let r = dir.join(format!("rs-{name}.gulfo"));
+        std::fs::copy(&base, &r).unwrap();
+        append_regular_with(&r, threshold, full);
+        assert_eq!(rust_summary(&r), after, "{name}");
+        assert_ne!(file_len(&r), file_len(&rs), "{name}: not compacted");
+    }
+    // Appending to a compacted file gives the same content as appending to the original.
+    let c = dir.join("compacted.gulfo");
+    compact(&base, Some(&c), 0.01, Merge::All, &Grids::none()).unwrap();
+    append_regular(&c);
+    assert_eq!(rust_summary(&c), after);
     // Merged files compacted again: nothing left to merge, still the same content.
-    compact(&rs2, None, 0.01, Merge::All, &Grids::none()).unwrap();
-    assert_eq!(rust_summary(&rs2), rust_summary(&py2));
+    compact(&c, None, 0.01, Merge::All, &Grids::none()).unwrap();
+    assert_eq!(rust_summary(&c), after);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn stream() {
     let dir = scratch("stream");
-    let (rs, pyf) = (dir.join("rs.gulfo"), dir.join("py.gulfo"));
+    let (rs, plain) = (dir.join("rs.gulfo"), dir.join("plain.gulfo"));
     write_regular(&rs, true);
-    py(&dir, &["regular", s(&pyf), "stream"]);
-    let sum = check_pair(&dir, &rs, &pyf);
+    write_regular(&plain, false);
+    let sum = rust_summary(&rs);
+    assert_eq!(sum, rust_summary(&plain));
     // A stream's header has no footer pointer (SPEC §7).
-    let b = std::fs::read(&rs).unwrap();
     let f = File::open(&rs, &Grids::none()).unwrap();
-    assert_eq!(f.header().unwrap().footer_offset, 0, "{} bytes", b.len());
-    // Appending to a stream commits normally, in either language.
+    assert_eq!(f.header().unwrap().footer_offset, 0);
+    drop(f);
+    // Appending to a stream commits normally.
     append_regular(&rs);
-    py(&dir, &["append", s(&pyf)]);
-    let after = check_pair(&dir, &rs, &pyf);
+    append_regular(&plain);
+    let after = rust_summary(&rs);
     assert_ne!(after, sum);
+    assert_eq!(after, rust_summary(&plain));
+    assert_ne!(File::open(&rs, &Grids::none()).unwrap().header().unwrap().footer_offset, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -262,19 +97,22 @@ fn stream() {
 fn irregular() {
     let dir = scratch("irregular");
     let grid_fp = File::open(topo(), &Grids::none()).unwrap().grid.fingerprint().unwrap().to_string();
+    let mut full = None;
     for how in ["embed", "reference", "subset"] {
-        let (rs, pyf) = (dir.join(format!("rs-{how}.gulfo")), dir.join(format!("py-{how}.gulfo")));
+        let rs = dir.join(format!("rs-{how}.gulfo"));
         write_irregular(&rs, how);
-        py(&dir, &["irregular", s(&pyf), how, s(&topo())]);
-        let sum = check_pair(&dir, &rs, &pyf);
+        let sum = rust_summary(&rs);
         let levels = sum["arrays"]["w"]["levels"].as_array().unwrap().len();
         assert_eq!(levels, if how == "subset" { 1 } else { 3 }, "{how}");
         if how != "subset" {
             assert_eq!(sum["fingerprint"], json!(grid_fp), "{how}");
+            // embedding or referencing the grid doesn't change the arrays
+            let arrays = sum["arrays"].clone();
+            assert_eq!(full.get_or_insert(arrays.clone()), &arrays, "{how}");
         }
         let rd = dir.join(format!("rs-{how}-c.gulfo"));
-        compact(&pyf, Some(&rd), 0.01, Merge::All, &grids()).unwrap();
-        assert_eq!(py_summary(&dir, &rd), sum, "{how}");
+        compact(&rs, Some(&rd), 0.01, Merge::All, &grids()).unwrap();
+        assert_eq!(rust_summary(&rd), sum, "{how}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -338,5 +176,710 @@ fn regular_mask_is_read_on_first_use() {
         Grid::Regular(g) => g.mask(1).unwrap().is_some(),
         _ => false,
     }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Everything an open reads (axis values, catalogs, coverage, page directories) is after the
+/// trailer's open-block offset; the index pages, chunks and slices are before it (SPEC §2.4).
+fn check_open_block(p: &std::path::Path) {
+    use gulfo::container::{FileSource, Ref, read_manifest, read_record, read_trailer};
+    use gulfo::table::decode_i64;
+
+    let src = FileSource::open(p).unwrap();
+    let (man, foot) = read_manifest(&src).unwrap();
+    let t = read_trailer(&src).unwrap().expect("a trailer");
+    assert_eq!(t.footer, foot);
+    let mut opened = 0;
+    for (name, a) in man["arrays"].as_object().unwrap() {
+        let mut refs: Vec<Ref> = Vec::new();
+        for x in a["axes"].as_array().unwrap() {
+            refs.push(Ref::from_json(&x["values"]).unwrap());
+            if let Some(b) = x.get("bounds") {
+                refs.push(Ref::from_json(b).unwrap());
+            }
+        }
+        for key in ["catalog", "coverage"] {
+            if !a[key].is_null() {
+                refs.push(Ref::from_json(&a[key]).unwrap());
+            }
+        }
+        let k = a["axes"].as_array().unwrap().len();
+        let mut names: Vec<String> = ["chunks_offset", "chunks_length", "slices_offset", "slices_length"].map(String::from).to_vec();
+        names.extend((1..=k).map(|i| format!("n_{i}")));
+        for d in a["index"].as_array().unwrap() {
+            let d = Ref::from_json(d).unwrap();
+            refs.push(d);
+            let rows = decode_i64(&read_record(&src, d).unwrap(), &names).unwrap();
+            for r in rows.chunks_exact(4 + k) {
+                for (o, l) in [(r[0], r[1]), (r[2], r[3])] {
+                    assert!(l == 0 || (o as u64) + (l as u64) <= t.open, "{name}: index page after the open block");
+                }
+            }
+        }
+        for r in refs {
+            assert!(r.offset >= t.open && r.offset + r.length <= foot.offset, "{name}: {r:?} outside the open block");
+            opened += r.length;
+        }
+    }
+    // nothing else is in the open block
+    assert_eq!(opened, foot.offset - t.open, "{}", p.display());
+}
+
+#[test]
+fn open_block() {
+    let dir = scratch("open-block");
+    let p = dir.join("a.gulfo");
+    write_regular(&p, false);
+    check_open_block(&p);
+    append_regular(&p);
+    check_open_block(&p);
+    let c = dir.join("c.gulfo");
+    compact(&p, Some(&c), 0.01, Merge::All, &Grids::none()).unwrap();
+    check_open_block(&c);
+    compact(&p, None, 0.0, Merge::All, &Grids::none()).unwrap();
+    check_open_block(&p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn axis_bounds_and_names() {
+    use gulfo::data::{DType, Scalar};
+    use gulfo::{ArraySpec, AxisSpec, NewGrid, RegularGrid};
+    use serde_json::Map;
+
+    let dir = scratch("axis-bounds");
+    let keep = std::env::var("KEEP").is_ok();
+    let p = dir.join("b.gulfo");
+    let g = || NewGrid::Regular(RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 30.0, 0.0, -10.0], (3, 2), None, None).unwrap());
+    let mut f = File::create(&p, g(), json!({}), false).unwrap();
+    let mut attrs = Map::new();
+    attrs.insert("long_name".into(), json!("water year"));
+    let wy = AxisSpec::new("wy", ints("wy", &[2020, 2021]), None)
+        .bounds(ints("s", &[20191001, 20201001]), ints("e", &[20200930, 20210930]))
+        .attrs(attrs.clone());
+    f.create_array("v", ArraySpec::new(DType::Int16, &[1, 2, 3, 2]).fill(Scalar::Int(-1)).axis_spec(wy)).unwrap();
+    let v = f.array_mut("v").unwrap();
+    v.append(&table(vec![ints("run", &[1])]), None).unwrap();
+    // an axis with bounds is extended with bounds
+    assert!(v.extend_axis("wy", &ints("wy", &[2022])).is_err());
+    v.extend_axis_with_bounds("wy", &ints("wy", &[2022]), Some((&ints("s", &[20211001]), &ints("e", &[20220930])))).unwrap();
+    // reserved and invalid names, and catalog rules (SPEC §1.2)
+    for bad in ["x", "entry", "cell", "a\u{7}", "e\u{301}"] {
+        assert!(f.create_array("w", ArraySpec::new(DType::Int16, &[1, 1, 3, 2]).axis(bad, ints(bad, &[1]), None)).is_err(), "{bad:?}");
+    }
+    assert!(f.create_array("", ArraySpec::new(DType::Int16, &[1, 3, 2])).is_err());
+    let v = f.array_mut("v").unwrap();
+    assert!(v.append(&table(vec![ints("run", &[2]), ints("wy", &[1])]), None).is_err());
+    assert!(v.append(&table(vec![ints("__run", &[2])]), None).is_err());
+    f.close().unwrap();
+
+    let check = |p: &std::path::Path| {
+        let f = File::open(p, &Grids::none()).unwrap();
+        let a = f.array("v").unwrap().axis("wy").unwrap();
+        let (s, e) = a.bounds.as_ref().expect("bounds");
+        assert_eq!(s.values.as_i64().unwrap(), vec![20191001, 20201001, 20211001]);
+        assert_eq!(e.values.as_i64().unwrap(), vec![20200930, 20210930, 20220930]);
+        assert_eq!(a.attrs, attrs);
+    };
+    check(&p);
+    let c = dir.join("c.gulfo");
+    compact(&p, Some(&c), 0.0, Merge::All, &Grids::none()).unwrap();
+    check(&c);
+    check_open_block(&p);
+    check_open_block(&c);
+    if !keep {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn identity_requires_and_unknown_keys() {
+    use gulfo::container::{FileSource, read_manifest};
+
+    let dir = scratch("identity");
+    let p = dir.join("a.gulfo");
+    write_regular(&p, false);
+    let man = |p: &std::path::Path| read_manifest(&FileSource::open(p).unwrap()).unwrap().0;
+    let m1 = man(&p);
+    let uuid = m1["uuid"].as_str().unwrap().to_string();
+    assert!(gulfo::file::valid_uuid(&uuid));
+    assert_eq!(m1["generation"], json!(1));
+    assert_eq!(m1["created_by"], json!(gulfo::SOFTWARE));
+    assert_eq!(m1["written_by"], json!(gulfo::SOFTWARE));
+    append_regular(&p);
+    let m2 = man(&p);
+    assert_eq!((m2["uuid"].as_str().unwrap(), &m2["generation"]), (uuid.as_str(), &json!(2)));
+    // compaction keeps the uuid and counts a commit, in place and into a copy
+    let c = dir.join("c.gulfo");
+    compact(&p, Some(&c), 0.0, Merge::All, &Grids::none()).unwrap();
+    assert_eq!((man(&c)["uuid"].as_str().unwrap(), &man(&c)["generation"]), (uuid.as_str(), &json!(3)));
+    compact(&p, None, 0.0, Merge::All, &Grids::none()).unwrap();
+    assert_eq!(man(&p)["generation"], json!(3));
+
+    // seeded UUIDs repeat
+    let (s1, s2) = (dir.join("s1.gulfo"), dir.join("s2.gulfo"));
+    gulfo::set_uuid_seed(Some(7));
+    write_regular(&s1, false);
+    gulfo::set_uuid_seed(Some(7));
+    write_regular(&s2, false);
+    gulfo::set_uuid_seed(None);
+    assert_eq!(man(&s1)["uuid"], man(&s2)["uuid"]);
+    assert_ne!(man(&s1)["uuid"], json!(uuid));
+
+    // unknown keys survive a commit; unknown features block reading or writing (SPEC §2.6)
+    let edit = |p: &std::path::Path, f: &dyn Fn(&mut serde_json::Value)| {
+        let f2 = File::open_append(p, &Grids::none()).unwrap();
+        let mut m = f2.manifest.clone();
+        f(&mut m);
+        f2.close().unwrap();
+        rewrite_manifest(p, &m);
+    };
+    edit(&c, &|m| {
+        m["org.example.note"] = json!({"a": 1});
+        m["arrays"]["v"]["org.example.k"] = json!(true);
+        m["arrays"]["v"]["axes"][0]["org.example.a"] = json!(2);
+    });
+    append_regular(&c);
+    let m = man(&c);
+    assert_eq!(m["org.example.note"], json!({"a": 1}));
+    assert_eq!(m["arrays"]["v"]["org.example.k"], json!(true));
+    assert_eq!(m["arrays"]["v"]["axes"][0]["org.example.a"], json!(2));
+    edit(&c, &|m| m["requires"] = json!({"write": ["org.example.x"]}));
+    assert!(File::open(&c, &Grids::none()).is_ok());
+    let e = File::open_append(&c, &Grids::none()).err().unwrap().to_string();
+    assert!(e.contains("org.example.x"), "{e}");
+    assert!(compact(&c, None, 0.0, Merge::All, &Grids::none()).is_err());
+    edit_raw(&c, &|m| m["arrays"]["n"]["requires"] = json!({"read": ["org.example.y"]}));
+    let e = File::open(&c, &Grids::none()).err().unwrap().to_string();
+    assert!(e.contains("org.example.y"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Commit `m` as the file's manifest, without any checks (a test's raw edit).
+fn rewrite_manifest(p: &std::path::Path, m: &serde_json::Value) {
+    let w = gulfo::container::Writer::append(p).unwrap();
+    w.commit(m).unwrap();
+}
+
+fn edit_raw(p: &std::path::Path, f: &dyn Fn(&mut serde_json::Value)) {
+    use gulfo::container::{FileSource, read_manifest};
+    let mut m = read_manifest(&FileSource::open(p).unwrap()).unwrap().0;
+    f(&mut m);
+    rewrite_manifest(p, &m);
+}
+
+#[test]
+fn array_stats() {
+    use gulfo::container::{FileSource, read_manifest};
+    use gulfo::data::{DType, NdArray, Scalar};
+    use gulfo::{ArraySpec, NewGrid, RegularGrid};
+
+    let dir = scratch("stats");
+    let p = dir.join("s.gulfo");
+    let mask = vec![true, true, true, true, true, false];
+    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 30.0, 0.0, -10.0], (3, 2), Some(mask), None).unwrap();
+    let mut f = File::create(&p, NewGrid::Regular(g), json!({}), true).unwrap();
+    f.create_array("n", ArraySpec::new(DType::Int16, &[1, 3, 2]).fill(Scalar::Int(-1))).unwrap();
+    f.create_array("e", ArraySpec::new(DType::Float32, &[1, 3, 2])).unwrap();
+    // fill (-1) and the masked-out cell (900) are not valid values
+    let d = NdArray::new(vec![1, 3, 2], Data::Int16(vec![5, -1, 7, 3, 9, 900])).unwrap();
+    f.array_mut("n").unwrap().append(&table(vec![ints("id", &[1])]), Some(&d)).unwrap();
+    f.array_mut("e").unwrap().append(&table(vec![ints("id", &[1])]), None).unwrap();
+    f.close().unwrap();
+    let man = |p: &std::path::Path| read_manifest(&FileSource::open(p).unwrap()).unwrap().0;
+    assert_eq!(man(&p)["arrays"]["n"]["stats"], json!({"min": 3, "max": 9}));
+    assert_eq!(man(&p)["arrays"]["e"]["stats"], json!({"min": null, "max": null}));
+
+    let mut f = File::open_append(&p, &Grids::none()).unwrap();
+    let d = NdArray::new(vec![1, 3, 2], Data::Int16(vec![-7, 2, 2, 2, 2, 2])).unwrap();
+    f.array_mut("n").unwrap().append(&table(vec![ints("id", &[2])]), Some(&d)).unwrap();
+    f.close().unwrap();
+    assert_eq!(man(&p)["arrays"]["n"]["stats"], json!({"min": -7, "max": 9}));
+    let c = dir.join("c.gulfo");
+    compact(&p, Some(&c), 0.0, Merge::All, &Grids::none()).unwrap();
+    assert_eq!(man(&c)["arrays"]["n"]["stats"], json!({"min": -7, "max": 9}));
+
+    // a file whose array has no statistics gains none from a commit (they would not be true)
+    edit_raw(&c, &|m| {
+        m["arrays"]["n"].as_object_mut().unwrap().remove("stats");
+    });
+    let mut f = File::open_append(&c, &Grids::none()).unwrap();
+    let d = NdArray::new(vec![1, 3, 2], Data::Int16(vec![1; 6])).unwrap();
+    f.array_mut("n").unwrap().append(&table(vec![ints("id", &[3])]), Some(&d)).unwrap();
+    f.close().unwrap();
+    assert!(man(&c)["arrays"]["n"].get("stats").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn crs_forms_and_regular_levels() {
+    use gulfo::container::{FileSource, read_manifest};
+    use gulfo::{NewGrid, RegularGrid};
+
+    let t = [0.0, 10.0, 0.0, 30.0, 0.0, -10.0];
+    for bad in ["epsg:4326", "EPSG 4326", "+proj=longlat", "PROJCS[\"x\"]", "EPSG:", ""] {
+        assert!(RegularGrid::new(bad, t, (3, 2), None, None).is_err(), "{bad}");
+    }
+    let dir = scratch("crs");
+    let p = dir.join("c.gulfo");
+    // a PROJJSON CRS is stored as an object and read back as its canonical JSON
+    let pj = r#"{"type": "GeographicCRS", "name": "local", "id": {"code": 1, "authority": "X"}}"#;
+    let mut g = RegularGrid::new(pj, t, (300, 1000), None, None).unwrap();
+    g.crs_epoch = Some(2024.5);
+    File::create(&p, NewGrid::Regular(g), json!({}), false).unwrap().close().unwrap();
+    let m = read_manifest(&FileSource::open(&p).unwrap()).unwrap().0;
+    let gd = &m["grid"];
+    assert_eq!(gd["crs"]["type"], json!("GeographicCRS"));
+    assert_eq!(gd["crs_epoch"], json!(2024.5));
+    // a regular grid doesn't record its levels: they run to the first 1×1 level
+    assert!(gd.get("levels").is_none());
+    let f = File::open(&p, &Grids::none()).unwrap();
+    assert_eq!(f.grid.crs(), r#"{"id":{"authority":"X","code":1},"name":"local","type":"GeographicCRS"}"#);
+    assert_eq!(f.grid.crs_epoch(), Some(2024.5));
+    assert_eq!(f.grid.levels(), 10);
+    assert_eq!(f.grid.spatial_shape(10), vec![1, 1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn same(a: &gulfo::data::NdArray, b: &gulfo::data::NdArray) -> bool {
+    a.shape == b.shape && format!("{:?}", a.data) == format!("{:?}", b.data)
+}
+
+/// The table headers and pipelines of every record of a file, as JSON text.
+fn codec_texts(p: &std::path::Path) -> Vec<String> {
+    use gulfo::container::{RECORD_HEADER_SIZE, unpack_record_header, zstd_decompress};
+    let b = std::fs::read(p).unwrap();
+    let mut out = Vec::new();
+    let mut pos = 64;
+    while pos + RECORD_HEADER_SIZE as usize <= b.len() {
+        let (t, n, _) = unpack_record_header(&b[pos..]);
+        let start = pos + RECORD_HEADER_SIZE as usize;
+        let Some(payload) = b.get(start..start + n as usize) else { break };
+        let table = match &t {
+            b"BLOB" => Some(payload),
+            b"CATL" => payload.get(10..),
+            _ => None,
+        };
+        if let Some(t) = table
+            && t.len() >= 4
+        {
+            let hl = u32::from_le_bytes(t[..4].try_into().unwrap()) as usize;
+            if let Some(h) = t.get(4..4 + hl).and_then(|h| zstd_decompress(h).ok()) {
+                out.push(String::from_utf8_lossy(&h).into_owned());
+            }
+        }
+        if &t == b"SCHM" {
+            out.push(String::from_utf8_lossy(payload).into_owned());
+        }
+        pos = start + n as usize;
+    }
+    out
+}
+
+#[test]
+fn core_only_files() {
+    use gulfo::container::{FileSource, read_manifest};
+    use gulfo::data::{DType, NdArray};
+    use gulfo::{ArraySpec, CreateOptions, NewGrid, RegularGrid};
+
+    let dir = scratch("core");
+    let p = dir.join("c.gulfo");
+    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 30.0, 0.0, -10.0], (3, 2), None, None).unwrap();
+    let mut f = File::create_with(&p, NewGrid::Regular(g), json!({}), CreateOptions { core_only: true, ..Default::default() }).unwrap();
+    assert!(f.core_only());
+    let t = ints("t", &[1, 2, 3, 4]);
+    f.create_array("n", ArraySpec::new(DType::Int32, &[1, 4, 3, 2]).axis("t", t.clone(), Some(true))).unwrap();
+    f.create_array("x", ArraySpec::new(DType::Float64, &[1, 4, 3, 2]).axis("t", t, Some(true))).unwrap();
+    let n = NdArray::new(vec![2, 4, 3, 2], Data::Int32((0..48).map(|i| i * 7 % 13).collect())).unwrap();
+    let x = NdArray::new(vec![2, 4, 3, 2], Data::Float64((0..48).map(|i| f64::from(i) * 0.25).collect())).unwrap();
+    let rows = table(vec![ints("id", &[1, 2])]);
+    f.array_mut("n").unwrap().append(&rows, Some(&n)).unwrap();
+    f.array_mut("x").unwrap().append(&rows, Some(&x)).unwrap();
+    f.close().unwrap();
+    let c = dir.join("cc.gulfo");
+    compact(&p, Some(&c), 0.0, Merge::All, &Grids::none()).unwrap();
+    for q in [&p, &c] {
+        let texts = codec_texts(q);
+        assert!(texts.len() > 5);
+        assert!(texts.iter().all(|t| !t.contains("pcodec")), "{q:?}");
+        let m = read_manifest(&FileSource::open(q).unwrap()).unwrap().0;
+        assert!(!m["arrays"].to_string().contains("pcodec"));
+        // the decimal pipeline survives without pcodec
+        assert!(m["arrays"]["x"]["pipelines"].to_string().contains("decimal"));
+        let f = File::open(q, &Grids::none()).unwrap();
+        assert!(same(&f.array("n").unwrap().read(0).unwrap(), &n));
+        assert!(same(&f.array("x").unwrap().read(0).unwrap(), &x));
+    }
+    // an ordinary file uses pcodec, for comparison
+    let o = dir.join("o.gulfo");
+    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 30.0, 0.0, -10.0], (3, 2), None, None).unwrap();
+    let mut f = File::create(&o, NewGrid::Regular(g), json!({}), false).unwrap();
+    f.create_array("n", ArraySpec::new(DType::Int32, &[1, 4, 3, 2]).axis("t", ints("t", &[1, 2, 3, 4]), Some(true))).unwrap();
+    f.array_mut("n").unwrap().append(&rows, Some(&n)).unwrap();
+    f.close().unwrap();
+    assert!(codec_texts(&o).iter().any(|t| t.contains("pcodec")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn appended_and_unsupported_pipelines() {
+    use gulfo::codecs::Pipeline;
+    use gulfo::container::{FileSource, read_manifest};
+    use gulfo::data::{DType, NdArray};
+    use gulfo::{ArraySpec, NewGrid, RegularGrid};
+
+    let dir = scratch("pipes");
+    let p = dir.join("p.gulfo");
+    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 30.0, 0.0, -10.0], (3, 2), None, None).unwrap();
+    let mut f = File::create(&p, NewGrid::Regular(g), json!({}), false).unwrap();
+    let zstd = Pipeline::from_json(&json!([{"name": "bytes"}, {"name": "zstd"}])).unwrap();
+    let mut spec = ArraySpec::new(DType::Int16, &[1, 3, 2]);
+    spec.pipelines = Some(vec![zstd]);
+    f.create_array("n", spec).unwrap();
+    let d = |e: i16| NdArray::new(vec![1, 3, 2], Data::Int16((0..6).map(|i| i + e * 10).collect())).unwrap();
+    f.array_mut("n").unwrap().append(&table(vec![ints("id", &[1])]), Some(&d(1))).unwrap();
+    f.close().unwrap();
+
+    // append a pipeline, keeping the first as the fallback: ranking then prefers the new one
+    let mut f = File::open_append(&p, &Grids::none()).unwrap();
+    let raw = Pipeline::from_json(&json!([{"name": "bytes"}])).unwrap();
+    let a = f.array_mut("n").unwrap();
+    let conditional = Pipeline::from_json(&json!([{"name": "decimal", "exponent": 1}, {"name": "bytes"}])).unwrap();
+    assert!(a.append_pipeline(conditional, true).is_err(), "a conditional fallback");
+    assert_eq!(a.append_pipeline(raw, false).unwrap(), 1);
+    a.append(&table(vec![ints("id", &[2])]), Some(&d(2))).unwrap();
+    f.close().unwrap();
+    let m = read_manifest(&FileSource::open(&p).unwrap()).unwrap().0;
+    assert_eq!(m["arrays"]["n"]["fallback"], json!(0));
+    assert_eq!(m["arrays"]["n"]["pipelines"].as_array().unwrap().len(), 2);
+    let f = File::open(&p, &Grids::none()).unwrap();
+    assert!(same(&f.array("n").unwrap().read_chunk(&[1, 0, 0], 0).unwrap(), &d(2)));
+
+    // a pipeline this reader doesn't know blocks only the chunks that use it
+    edit_raw(&p, &|m| {
+        m["arrays"]["n"]["pipelines"][1] = json!([{"name": "org.example.lz"}]);
+    });
+    let f = File::open(&p, &Grids::none()).unwrap();
+    let a = f.array("n").unwrap();
+    assert!(same(&a.read_chunk(&[0, 0, 0], 0).unwrap(), &d(1)));
+    let e = a.read_chunk(&[1, 0, 0], 0).unwrap_err().to_string();
+    assert!(e.contains("org.example.lz"), "{e}");
+    assert!(File::open_append(&p, &Grids::none()).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A 4 × 5 coverage of unit squares (ids 100 + 7·i), with one overview level of 2 × 1
+/// rectangles, as topology or as WKB polygons.
+fn small_grid(topology: bool, origin: [f64; 2], area_scale: f64, attributes: bool) -> gulfo::NewIrregular {
+    use gulfo::table::{ColType, Column, Values};
+    use gulfo::{NewCells, NewLevel};
+    let level = |w: f64, nx: usize, ny: usize, parent: Option<Vec<i32>>, ids: Vec<i64>| {
+        let n = nx * ny;
+        let mut rings = Vec::new();
+        let (mut x0, mut y0, mut x1, mut y1, mut x, mut y) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        for i in 0..n {
+            let (cx, cy) = ((i % nx) as f64 * w, (i / nx) as f64);
+            rings.push(vec![[cx, cy], [cx + w, cy], [cx + w, cy + 1.0], [cx, cy + 1.0], [cx, cy]]);
+            x0.push(cx);
+            y0.push(cy);
+            x1.push(cx + w);
+            y1.push(cy + 1.0);
+            x.push(cx + w / 2.0);
+            y.push(cy + 0.5);
+        }
+        let cells = if topology {
+            NewCells::Topology {
+                coords: rings.concat(),
+                coord_ring: (0..n * 5).map(|i| i / 5).collect(),
+                ring_part: (0..n).collect(),
+                ring_face: (0..n).collect(),
+                present: vec![true; n],
+            }
+        } else {
+            NewCells::Wkb(rings.iter().map(|r| Some(gulfo::topology::to_wkb(&vec![vec![r.clone()]]))).collect())
+        };
+        NewLevel { ids, area: vec![w * area_scale; n], x, y, bounds: [x0, y0, x1, y1], parent, cells, attributes: vec![] }
+    };
+    let mut l0 = level(1.0, 4, 5, None, (0..20).map(|i| 100 + 7 * (19 - i)).collect());
+    if attributes {
+        let names: Vec<String> = (0..20).map(|i| format!("zone {}", i % 3)).collect();
+        let lens = names.iter().map(|s| s.len() as i32).collect();
+        l0.attributes.push(Column::new("zone", ColType::String, Values::Bytes { lens, data: names.concat().into_bytes() }));
+    }
+    let l1 = level(2.0, 2, 5, Some((0..20).map(|i| i / 2).collect()), (0..10).collect());
+    gulfo::NewIrregular {
+        crs: "EPSG:32615".into(),
+        crs_epoch: None,
+        topology: topology.then(|| json!({"quantum": 0.5, "origin": origin})),
+        order: json!({"curve": "hilbert", "bits": 8, "bounds": [0.0, 0.0, 5.0, 5.0]}),
+        group_rows: 4,
+        levels: vec![l0, l1],
+    }
+}
+
+#[test]
+fn irregular_grid_identity() {
+    use gulfo::NewGrid;
+    let dir = scratch("grid-identity");
+    let write = |name: &str, g: gulfo::NewIrregular| {
+        let p = dir.join(name);
+        File::create(&p, NewGrid::Irregular(g), json!({}), false).unwrap().close().unwrap();
+        let f = File::open(&p, &Grids::none()).unwrap();
+        let fp = f.grid.fingerprint().unwrap().to_string();
+        assert_eq!(f.grid.compute_fingerprint(&*gulfo_source(&p)).unwrap(), fp, "{name}");
+        (f, fp)
+    };
+    let (f, fp) = write("topo.gulfo", small_grid(true, [0.0, 0.0], 1.0, false));
+    assert!(fp.starts_with("gulfo1-sha256:"), "{fp}");
+    // the encoding, the quantization origin and attribute columns aren't part of the identity
+    assert_eq!(write("poly.gulfo", small_grid(false, [0.0, 0.0], 1.0, false)).1, fp);
+    assert_eq!(write("origin.gulfo", small_grid(true, [-3.0, 1.5], 1.0, false)).1, fp);
+    let (fa, fpa) = write("attrs.gulfo", small_grid(true, [0.0, 0.0], 1.0, true));
+    assert_eq!(fpa, fp);
+    // areas are
+    assert_ne!(write("area.gulfo", small_grid(true, [0.0, 0.0], 2.0, false)).1, fp);
+
+    let gulfo::Grid::Irregular(g) = &*f.grid else { panic!() };
+    assert_eq!(g.bbox().unwrap(), Some([0.0, 0.0, 4.0, 5.0]));
+    assert!(g.def.get("id_index").is_some() && g.def.get("index").is_none());
+    let gb = g.group_bounds(0).unwrap().unwrap();
+    assert_eq!(gb.len(), 5);
+    assert_eq!(gb[1], [0.0, 1.0, 4.0, 2.0]);
+    // cells 5, 6 (row 1) and 9, 10 (row 2) meet the box; rows 3 and 4 aren't decoded
+    assert_eq!(g.cells_in_bbox(0, [1.2, 1.2, 2.5, 2.5]).unwrap(), vec![5, 6, 9, 10]);
+    assert_eq!(g.find_ids(&[100 + 7 * 19, 100 + 7 * 4, 101]).unwrap(), vec![Some(0), Some(15), None]);
+    let gulfo::Grid::Irregular(ga) = &*fa.grid else { panic!() };
+    assert_eq!(ga.cells(0).unwrap().column("zone").unwrap().values.as_strings().unwrap()[4], "zone 1");
+
+    // writers reject duplicate ids, bad order bits and attributes named like format columns
+    let mut bad = small_grid(true, [0.0, 0.0], 1.0, false);
+    bad.levels[0].ids[3] = bad.levels[0].ids[4];
+    assert!(File::create(dir.join("dup.gulfo"), NewGrid::Irregular(bad), json!({}), false).is_err());
+    let mut bad = small_grid(true, [0.0, 0.0], 1.0, false);
+    bad.order["bits"] = json!(32);
+    assert!(File::create(dir.join("bits.gulfo"), NewGrid::Irregular(bad), json!({}), false).is_err());
+    let mut bad = small_grid(true, [0.0, 0.0], 1.0, true);
+    bad.levels[0].attributes[0].name = "area".into();
+    assert!(File::create(dir.join("clash.gulfo"), NewGrid::Irregular(bad), json!({}), false).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn gulfo_source(p: &std::path::Path) -> std::sync::Arc<dyn gulfo::container::Source> {
+    std::sync::Arc::new(gulfo::container::FileSource::open(p).unwrap())
+}
+
+/// Overwrite the payload of a record, keeping its header: reading it fails its CRC.
+fn spoil(p: &std::path::Path, r: gulfo::container::Ref) {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+    f.seek(SeekFrom::Start(r.offset + 16)).unwrap();
+    f.write_all(&vec![0xAB; (r.length - 16) as usize]).unwrap();
+}
+
+#[test]
+fn chunk_statistics() {
+    use gulfo::data::{DType, NdArray, Scalar};
+    use gulfo::{ArraySpec, NewGrid, RegularGrid};
+
+    let dir = scratch("chunk-stats");
+    let p = dir.join("s.gulfo");
+    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 40.0, 0.0, -10.0], (4, 2), None, None).unwrap();
+    let mut f = File::create(&p, NewGrid::Regular(g), json!({}), false).unwrap();
+    f.create_array("n", ArraySpec::new(DType::Int16, &[1, 2, 2])).unwrap();
+    f.create_array("z", ArraySpec::new(DType::Float32, &[1, 2, 2])).unwrap();
+    // the top chunk is constant; the bottom one isn't
+    let n = NdArray::new(vec![1, 4, 2], Data::Int16(vec![7, 7, 7, 7, 1, 2, 3, 7])).unwrap();
+    let z = NdArray::new(vec![1, 4, 2], Data::Float32(vec![-0.0, -0.0, -0.0, -0.0, -0.0, 0.0, -0.0, -0.0])).unwrap();
+    let rows = table(vec![ints("id", &[1])]);
+    f.array_mut("n").unwrap().append(&rows, Some(&n)).unwrap();
+    f.array_mut("z").unwrap().append(&rows, Some(&z)).unwrap();
+    f.close().unwrap();
+    let c = dir.join("c.gulfo");
+    compact(&p, Some(&c), 0.0, Merge::All, &Grids::none()).unwrap();
+    for q in [&p, &c] {
+        let f = File::open(q, &Grids::none()).unwrap();
+        let a = f.array("n").unwrap();
+        assert_eq!(a.index_range(0, None).unwrap(), Some(Some((Scalar::Int(1), Scalar::Int(7)))));
+        assert_eq!(a.index_range(0, Some(0)).unwrap(), Some(Some((Scalar::Int(1), Scalar::Int(7)))));
+        assert_eq!(a.chunks_meeting_range(0, None, 0.0, 3.0).unwrap(), Some(vec![vec![0, 1, 0]]));
+        assert_eq!(a.chunks_meeting_range(0, None, 7.0, 7.0).unwrap().unwrap().len(), 2);
+        assert_eq!(a.chunks_meeting_range(0, None, 8.0, 9.0).unwrap(), Some(vec![]));
+        let top =
+            [a.chunk_records(&[0, 0, 0], 0).unwrap().0.unwrap(), f.array("z").unwrap().chunk_records(&[0, 0, 0], 0).unwrap().0.unwrap()];
+        let bottom = a.chunk_records(&[0, 1, 0], 0).unwrap().0.unwrap();
+        drop(f);
+        // constant chunks are never fetched: spoiling their records changes nothing
+        for r in top {
+            spoil(q, r);
+        }
+        let f = File::open(q, &Grids::none()).unwrap();
+        assert!(same(&f.array("n").unwrap().read(0).unwrap(), &n), "{q:?}");
+        let zr = f.array("z").unwrap().read(0).unwrap();
+        assert!(zr.data.bit_eq(&z.data), "{q:?}: -0 stays -0");
+        drop(f);
+        // the others are
+        spoil(q, bottom);
+        let f = File::open(q, &Grids::none()).unwrap();
+        assert!(f.array("n").unwrap().read(0).is_err());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn copy_layouts() {
+    use gulfo::data::{DType, NdArray};
+    use gulfo::{ArraySpec, CompactOptions, NewGrid, RegularGrid, compact_opts};
+
+    let dir = scratch("layouts");
+    let p = dir.join("l.gulfo");
+    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 40.0, 0.0, -10.0], (4, 2), None, None).unwrap();
+    let mut f = File::create(&p, NewGrid::Regular(g), json!({}), false).unwrap();
+    f.create_array("n", ArraySpec::new(DType::Int16, &[1, 2, 2])).unwrap();
+    // entries 0 and 2 are the same (a repeated baseline); entry 1 differs
+    let base = NdArray::new(vec![1, 4, 2], Data::Int16(vec![1, 2, 3, 4, 5, 6, 7, 8])).unwrap();
+    let other = NdArray::new(vec![1, 4, 2], Data::Int16(vec![9, 8, 7, 6, 5, 4, 3, 2])).unwrap();
+    for (id, d) in [(1, &base), (2, &other), (3, &base)] {
+        f.array_mut("n").unwrap().append(&table(vec![ints("id", &[id])]), Some(d)).unwrap();
+    }
+    f.close().unwrap();
+    let offsets = |q: &std::path::Path| -> Vec<Vec<u64>> {
+        let f = File::open(q, &Grids::none()).unwrap();
+        let a = f.array("n").unwrap();
+        (0..3).map(|e| (0..2).map(|y| a.chunk_records(&[e, y, 0], 0).unwrap().0.unwrap().offset).collect()).collect()
+    };
+    // entry-major by default
+    let em = dir.join("em.gulfo");
+    compact(&p, Some(&em), 0.0, Merge::All, &Grids::none()).unwrap();
+    let o = offsets(&em);
+    assert!(o[0][0] < o[0][1] && o[0][1] < o[1][0] && o[1][0] < o[1][1], "{o:?}");
+    // spatial-major: one place across every entry, then the next
+    let sm = dir.join("sm.gulfo");
+    let opts = CompactOptions { spatial_major: true, ..Default::default() };
+    compact_opts(&p, Some(&sm), 0.0, Merge::All, &Grids::none(), &opts).unwrap();
+    let o = offsets(&sm);
+    assert!(o[0][0] < o[1][0] && o[1][0] < o[2][0] && o[2][0] < o[0][1] && o[0][1] < o[1][1], "{o:?}");
+    // shared: entries 0 and 2 point at the same records
+    let sh = dir.join("sh.gulfo");
+    let opts = CompactOptions { share_chunks: true, ..Default::default() };
+    compact_opts(&p, Some(&sh), 0.0, Merge::All, &Grids::none(), &opts).unwrap();
+    let o = offsets(&sh);
+    assert_eq!(o[0], o[2]);
+    assert_ne!(o[0], o[1]);
+    assert!(std::fs::metadata(&sh).unwrap().len() < std::fs::metadata(&em).unwrap().len());
+    {
+        let f = File::open(&sh, &Grids::none()).unwrap();
+        let a = f.array("n").unwrap();
+        assert!(a.shared_chunks);
+        let all = a.read(0).unwrap();
+        let Data::Int16(v) = &all.data else { panic!() };
+        assert_eq!(v[..8], v[16..]);
+        assert_eq!(v[8..16], [9, 8, 7, 6, 5, 4, 3, 2]);
+    }
+    // a stream reader reports shared chunks rather than misplace them
+    let r = std::io::BufReader::new(std::fs::File::open(&sh).unwrap());
+    let events: Vec<_> = gulfo::stream::StreamReader::new(r, std::sync::Arc::new(Grids::none()), true).collect();
+    assert!(events.iter().any(|e| e.as_ref().is_err_and(|e| e.to_string().contains("shared chunks"))));
+    // compacting again moves each shared record once
+    let again = dir.join("again.gulfo");
+    compact(&sh, Some(&again), 0.0, Merge::All, &Grids::none()).unwrap();
+    let o = offsets(&again);
+    assert_eq!(o[0], o[2]);
+    // a write into one of them gives it a record of its own
+    let mut f = File::open_append(&sh, &Grids::none()).unwrap();
+    f.array_mut("n").unwrap().write(&other, 2, &[], (0, 0)).unwrap();
+    f.close().unwrap();
+    let f = File::open(&sh, &Grids::none()).unwrap();
+    let all = f.array("n").unwrap().read(0).unwrap();
+    let Data::Int16(v) = &all.data else { panic!() };
+    assert_eq!(v[..8], [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(v[16..], [9, 8, 7, 6, 5, 4, 3, 2]);
+    assert!(compact_opts(&p, None, 0.0, Merge::All, &Grids::none(), &opts).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_lock_and_journal_overlay() {
+    use gulfo::container::journal_path;
+    use gulfo::data::{DType, NdArray};
+    use gulfo::{ArraySpec, NewGrid, RegularGrid, compact_journal_only};
+
+    let dir = scratch("lock");
+    let p = dir.join("j.gulfo");
+    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 40.0, 0.0, -10.0], (4, 2), None, None).unwrap();
+    let mut f = File::create(&p, NewGrid::Regular(g), json!({}), false).unwrap();
+    f.create_array("n", ArraySpec::new(DType::Int16, &[1, 4, 2])).unwrap();
+    let d = |x: i16| NdArray::new(vec![1, 4, 2], Data::Int16((0..8).map(|i| i + x).collect())).unwrap();
+    f.array_mut("n").unwrap().append(&table(vec![ints("id", &[1])]), Some(&d(0))).unwrap();
+    // one writer at a time: a second one fails at once
+    assert!(File::open_append(&p, &Grids::none()).err().unwrap().to_string().contains("locked"));
+    assert!(gulfo::compact(&p, None, 0.0, Merge::All, &Grids::none()).is_err());
+    f.close().unwrap();
+    // a session that overwrites the entry, leaving a slice and a dead chunk to compact
+    let mut f = File::open_append(&p, &Grids::none()).unwrap();
+    f.array_mut("n").unwrap().write(&NdArray::new(vec![1, 1, 2], Data::Int16(vec![50, 51])).unwrap(), 0, &[], (0, 0)).unwrap();
+    f.close().unwrap();
+    let mut want = d(0);
+    if let Data::Int16(v) = &mut want.data {
+        v[0] = 50;
+        v[1] = 51;
+    }
+    compact_journal_only(&p, 0.0, Merge::All, &Grids::none()).unwrap();
+    let jp = journal_path(&p);
+    assert!(jp.exists());
+    let (file, journal) = (std::fs::read(&p).unwrap(), std::fs::read(&jp).unwrap());
+    // readers see the compacted state through the journal and change nothing
+    let r = File::open(&p, &Grids::none()).unwrap();
+    assert!(same(&r.array("n").unwrap().read(0).unwrap(), &want));
+    assert!(r.array("n").unwrap().chunk_records(&[0, 0, 0], 0).unwrap().1.is_empty(), "merged");
+    assert_eq!(std::fs::read(&p).unwrap(), file);
+    assert_eq!(std::fs::read(&jp).unwrap(), journal);
+    // an incomplete journal is ignored by readers, and left alone
+    let mut bad = journal.clone();
+    let k = bad.len() - 1;
+    bad[k] ^= 0xFF;
+    std::fs::write(&jp, &bad).unwrap();
+    let r2 = File::open(&p, &Grids::none()).unwrap();
+    assert!(same(&r2.array("n").unwrap().read(0).unwrap(), &want));
+    assert!(!r2.array("n").unwrap().chunk_records(&[0, 0, 0], 0).unwrap().1.is_empty(), "not merged");
+    assert!(jp.exists());
+    // a writer replays a complete journal; the reader opened before goes on reading
+    std::fs::write(&jp, &journal).unwrap();
+    let f = File::open_append(&p, &Grids::none()).unwrap();
+    assert!(!jp.exists());
+    drop(f);
+    assert!(same(&r.array("n").unwrap().read(0).unwrap(), &want));
+    assert!(same(&File::open(&p, &Grids::none()).unwrap().array("n").unwrap().read(0).unwrap(), &want));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hostile_shapes_and_limits() {
+    use gulfo::data::DType;
+    use gulfo::{ArraySpec, NewGrid, RegularGrid};
+
+    let dir = scratch("hostile-shapes");
+    let p = dir.join("h.gulfo");
+    write_regular(&p, false);
+    // a shape that doesn't follow from the catalog, axes and grid is rejected (SPEC §6.3)
+    for (k, v) in [(0, json!(1u64 << 53)), (1, json!(5)), (2, json!(301))] {
+        let q = dir.join(format!("shape{k}.gulfo"));
+        std::fs::copy(&p, &q).unwrap();
+        edit_raw(&q, &|m| m["arrays"]["v"]["shape"][k] = v.clone());
+        let e = File::open(&q, &Grids::none()).err().expect("shape accepted").to_string();
+        assert!(e.contains("shape") || e.contains("catalog rows"), "{e}");
+    }
+    let q = dir.join("dims.gulfo");
+    std::fs::copy(&p, &q).unwrap();
+    edit_raw(&q, &|m| m["arrays"]["v"]["dims"][2] = json!("z"));
+    assert!(File::open(&q, &Grids::none()).err().unwrap().to_string().contains("dims"));
+    // chunks over the reader limit, in a file and from a writer
+    let q = dir.join("chunks.gulfo");
+    std::fs::copy(&p, &q).unwrap();
+    edit_raw(&q, &|m| m["arrays"]["n"]["chunks"] = json!([1u64 << 20, 1 << 10, 1 << 10]));
+    assert!(File::open(&q, &Grids::none()).err().unwrap().to_string().contains("limit"));
+    let g = RegularGrid::new("EPSG:32615", [0.0, 1.0, 0.0, 8.0, 0.0, -1.0], (8, 8), None, None).unwrap();
+    let mut f = File::create(dir.join("w.gulfo"), NewGrid::Regular(g), json!({}), false).unwrap();
+    let e = f.create_array("big", ArraySpec::new(DType::Float64, &[1 << 20, 1 << 6, 1 << 6])).err().unwrap();
+    assert!(e.to_string().contains("limit"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

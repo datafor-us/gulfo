@@ -3,16 +3,91 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::container::{FileSource, Ref, Source};
-use crate::error::Result;
+use crate::container::{Ref, Source};
+use crate::error::{Result, format_err};
 
 /// Whether `p` is an `http://` or `https://` URL.
 pub fn is_url(p: impl AsRef<Path>) -> bool {
     p.as_ref().to_str().is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
 }
 
-/// `href` resolved relative to the file `base` (a path or a URL).
+static ALLOW_OUTSIDE: AtomicBool = AtomicBool::new(false);
+
+/// Let collection paths and library hrefs be absolute, have a scheme or host, or lead
+/// outside the directory or URL prefix of the file that holds them (SPEC §6.3). Off by
+/// default: only an application that trusts its indexes and libraries should allow it.
+pub fn allow_outside_paths(allow: bool) {
+    ALLOW_OUTSIDE.store(allow, Ordering::Relaxed);
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (b.get(i + 1).and_then(|&c| hex(c)), b.get(i + 2).and_then(|&c| hex(c)))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `href`, a relative reference held by the collection index or library at `base`, resolved
+/// against it (SPEC §6.3). Unless `allow_outside_paths` is set, it is an error for `href` to
+/// be absolute, to have a scheme or host, or to lead outside `base`'s directory or URL
+/// prefix, by `..` segments (percent-encoded or not) or, for local files, symbolic links.
+pub fn resolve(base: impl AsRef<Path>, href: &str) -> Result<PathBuf> {
+    let base = base.as_ref();
+    let out = join(base, href);
+    if ALLOW_OUTSIDE.load(Ordering::Relaxed) {
+        return Ok(out);
+    }
+    let bad = |why: &str| Err(format_err(format!("reference {href:?} {why} (SPEC §6.3)")));
+    let path = &href[..href.find(['?', '#']).unwrap_or(href.len())];
+    let decoded = percent_decode(path);
+    if decoded.iter().any(|&c| c == b'\\' || c == 0) {
+        return bad("has a backslash or NUL");
+    }
+    if decoded.first() == Some(&b'/') {
+        return bad("is absolute or has a host");
+    }
+    if decoded.split(|&c| c == b'/').next().is_some_and(|s| s.contains(&b':')) {
+        return bad("has a scheme");
+    }
+    let mut depth = 0usize;
+    for seg in decoded.split(|&c| c == b'/') {
+        match seg {
+            b"" | b"." => {}
+            b".." => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return bad("leads outside its directory"),
+            },
+            _ => depth += 1,
+        }
+    }
+    if !is_url(base) {
+        // symbolic links may still lead out: compare the real paths
+        let dir = std::path::absolute(base)?.parent().map(Path::to_path_buf).unwrap_or_default();
+        if let (Ok(d), Ok(o)) = (dir.canonicalize(), out.canonicalize())
+            && !o.starts_with(&d)
+        {
+            return bad("leads outside its directory through a symbolic link");
+        }
+    }
+    Ok(out)
+}
+
+/// `href` resolved relative to the file `base` (a path or a URL), without the checks of
+/// `resolve`.
 pub fn join(base: impl AsRef<Path>, href: &str) -> PathBuf {
     let base = base.as_ref();
     if let (true, Some(b)) = (is_url(base), base.to_str()) {
@@ -78,7 +153,7 @@ pub fn open_source(p: impl AsRef<Path>) -> Result<Arc<dyn Source>> {
 /// A source for a path or URL; URLs are read with `opts`.
 pub fn open_source_with(p: impl AsRef<Path>, opts: &HttpOptions) -> Result<Arc<dyn Source>> {
     let p = p.as_ref();
-    Ok(if is_url(p) { Arc::new(HttpSource::open(url_of(p)?, opts.clone())?) } else { Arc::new(FileSource::open(p)?) })
+    if is_url(p) { Ok(Arc::new(HttpSource::open(url_of(p)?, opts.clone())?)) } else { crate::container::open_local(p) }
 }
 
 /// The whole of a small file at a path or URL (a library's JSON).
@@ -150,7 +225,7 @@ mod http {
 
     use super::{HttpOptions, coalesce};
     use crate::container::IoStats;
-    use crate::container::{Ref, Source};
+    use crate::container::{Ref, Source, TRAILER_SIZE, Trailer};
     use crate::error::Result;
 
     fn agent(opts: &HttpOptions) -> ureq::Agent {
@@ -210,8 +285,9 @@ mod http {
     }
 
     /// A file read over HTTP range requests (SPEC §6.1). Opening fetches the last `tail`
-    /// bytes in one request: commits write the metadata just before the footer, so that
-    /// request usually holds everything an open needs. `read_many` merges nearby ranges and
+    /// bytes in one request: commits write the open block (the metadata an open needs) just
+    /// before the footer, so that request usually holds it all; when it doesn't, the
+    /// trailer's open-block offset gives the rest, fetched in a second request. `read_many` merges nearby ranges and
     /// issues them in parallel; ranges read are kept in an LRU cache.
     pub struct HttpSource {
         url: String,
@@ -250,7 +326,21 @@ mod http {
             };
             let (start, body, total) = src.fetch(&format!("bytes=-{}", src.opts.tail.max(1)))?;
             src.size = total.ok_or_else(|| io_err(url, "server did not give the file's size"))?;
-            src.tail = (start, body);
+            // the trailer says where the open block starts (SPEC §2.4): if the tail read
+            // missed some of it, fetch the rest in one more request
+            let open = (start + body.len() as u64 == src.size && body.len() as u64 >= TRAILER_SIZE)
+                .then(|| Trailer::unpack(&body[body.len() - TRAILER_SIZE as usize..], src.size))
+                .flatten()
+                .map(|t| t.open);
+            let mut tail = (start, body);
+            if let Some(open) = open.filter(|&o| o < start && start - o <= src.opts.cache) {
+                let mut head = src.fetch_range(open, start - open)?;
+                if head.len() as u64 == start - open {
+                    head.extend_from_slice(&tail.1);
+                    tail = (open, head);
+                }
+            }
+            src.tail = tail;
             Ok(src)
         }
 
@@ -469,6 +559,39 @@ mod http {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn references_stay_inside() {
+        let b = "https://h.example/a/b/c.gulfoc";
+        assert_eq!(resolve(b, "d/m0.gulfo").unwrap(), PathBuf::from("https://h.example/a/b/d/m0.gulfo"));
+        assert!(resolve(b, "d/../m0.gulfo").is_ok());
+        for h in [
+            "../m.gulfo",
+            "d/../../m.gulfo",
+            "%2e%2E/m.gulfo",
+            "d/%2e%2e/%2e%2e/m.gulfo",
+            "/m.gulfo",
+            "//o.example/m",
+            "http://o.example/m",
+            "file:///etc/passwd",
+            "c:/m.gulfo",
+            "d\\..\\..\\m",
+            "%2fetc/passwd",
+        ] {
+            assert!(resolve(b, h).is_err(), "{h}");
+            assert!(resolve("/srv/lib/gulfo-library.json", h).is_err(), "{h}");
+        }
+        let dir = std::env::temp_dir().join(format!("gulfo-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        std::fs::write(dir.join("secret.gulfo"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("secret.gulfo"), dir.join("lib/link.gulfo")).unwrap();
+            assert!(resolve(dir.join("lib/gulfo-library.json"), "link.gulfo").is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn urls_join() {

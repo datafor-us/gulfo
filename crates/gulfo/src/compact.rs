@@ -3,15 +3,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use serde_json::{Map, Value};
 
-use crate::array::{Array, Page, covers, write_page};
+use crate::array::{Array, Page, StatWords, covers, write_page};
 use crate::codecs::{self, Selection, encode_best};
 use crate::container::{
-    HEADER_SIZE, RECORD_HEADER_SIZE, Ref, Source, TRAILER_SIZE, Writer, chunk_payload, dumps, read_record, replay_journal,
-    unpack_record_header,
+    HEADER_SIZE, RECORD_HEADER_SIZE, Ref, Source, TRAILER_SIZE, Writer, chunk_payload, dumps, parse_chunk_payload, read_typed,
+    replay_journal, unpack_record_header,
 };
-use crate::error::{Result, format_err};
+use crate::error::{Result, format_err, value_err};
 use crate::file::{File, Grids, iter_refs, map_refs};
 
 /// One entry chunk's index page as the rewrite builds it: the settled page, its new chunk
@@ -40,12 +42,44 @@ pub struct CompactStats {
     pub rewritten: u64,
 }
 
+/// Options of a compaction (`compact_opts`).
+#[derive(Clone, Copy, Debug)]
+pub struct CompactOptions {
+    /// Threads that rebuild merged chunks.
+    pub workers: usize,
+    /// Fewer chunks in flight if needed to stay within this many bytes (see
+    /// `File::set_max_memory`).
+    pub max_memory: Option<u64>,
+    /// Copies only: write the chunks of each level spatial-major, so a time series at one
+    /// place across every entry reads adjacent records (SPEC §4.3).
+    pub spatial_major: bool,
+    /// Copies only: give chunks of an array level with the same shape, pipeline and bytes one
+    /// shared record, and set `shared_chunks` on every array (SPEC §4.6). Stream readers
+    /// can't read such arrays.
+    pub share_chunks: bool,
+}
+
+impl Default for CompactOptions {
+    fn default() -> Self {
+        CompactOptions { workers: crate::pool::default_workers(), max_memory: None, spatial_major: false, share_chunks: false }
+    }
+}
+
 /// A hinted pipeline is kept unless its bytes per value exceed the hint's by this factor.
 const HINT_SLACK: f64 = 1.25;
 
+static PIPELINE_HINTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Turn pipeline reuse from the neighbouring chunk on or off for this process (on by default),
+/// so benchmarks can measure what it saves.
+#[doc(hidden)]
+pub fn set_pipeline_hints(on: bool) {
+    PIPELINE_HINTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// (offset, length, type) of every record up to `end`; a FOOT's trailer is folded in.
 /// A merged chunk: (key in its page, coords, (pipeline, bytes) or None if all fill).
-type Rebuilt = (usize, Vec<usize>, Option<(usize, Vec<u8>)>);
+type Rebuilt = (usize, Vec<usize>, Option<(usize, Vec<u8>)>, StatWords);
 
 fn records(src: &dyn Source, end: u64) -> Result<Vec<(u64, u64, [u8; 4])>> {
     let (mut pos, mut out) = (HEADER_SIZE, Vec::new());
@@ -220,7 +254,7 @@ fn hint(
 /// before `cut` stay where they are. Stream order is kept: GRID after its BLOBs, a current
 /// SCHM (after its axis BLOBs) before the array's chunks; chunks follow in index order, then
 /// the remaining slices, then the metadata an open needs, then the footer (SPEC §2.4).
-fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
+fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer, opts: &CompactOptions) -> Result<()> {
     let src = &**s.source();
     let mut moved: HashMap<u64, Ref> = HashMap::new();
     let copy = |moved: &mut HashMap<u64, Ref>, off: u64, ln: u64| -> Result<Ref> {
@@ -253,23 +287,27 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
                 w.write_raw(&src.read_at(off, ln)?)?;
             }
             b"GRID" => {
-                let g: Value = serde_json::from_slice(&read_record(src, Ref::new(off, ln))?)?;
+                let g: Value = serde_json::from_slice(&read_typed(src, Ref::new(off, ln), b"GRID")?)?;
                 w.write_record(b"GRID", &dumps(&remap(&moved, &g)?))?;
             }
             b"SCHM" => {
-                let sc: Value = serde_json::from_slice(&read_record(src, Ref::new(off, ln))?)?;
+                let sc: Value = serde_json::from_slice(&read_typed(src, Ref::new(off, ln), b"SCHM")?)?;
                 let name = sc.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
                 let Some(a) = s.array(&name) else { continue };
                 if !schm_done.insert(name.clone()) {
                     continue; // superseded by the current schema, already written
                 }
                 for ax in &a.axes {
-                    if let Some(r) = ax.values_ref.filter(|r| r.offset >= cut) {
+                    for r in [ax.values_ref, ax.bounds_ref].into_iter().flatten().filter(|r| r.offset >= cut) {
                         copy(&mut moved, r.offset, r.length)?;
                     }
                 }
                 let mut m = remap(&moved, &a.meta_json(true))?;
                 m["name"] = Value::String(name);
+                if opts.share_chunks {
+                    // the stream order puts the SCHM before the chunks it would share (SPEC §4.6)
+                    m["shared_chunks"] = Value::Bool(true);
+                }
                 w.write_record(b"SCHM", &dumps(&m))?;
             }
             _ => {}
@@ -288,12 +326,13 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
         mset: HashSet<usize>,
         shape: Vec<usize>,
     }
+    // Copy(page, chunk): copy the page's chunk, or all its chunks that aren't merged
     enum Job {
-        Page(usize),
+        Copy(usize, Option<usize>),
         Chunk(usize, usize, Vec<usize>, Option<Ref>),
     }
     enum Done {
-        Page(usize),
+        Copy(usize, Option<usize>),
         Chunk(usize, Rebuilt),
     }
     let mut todo: Vec<PageJob> = Vec::new();
@@ -310,51 +349,102 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
         }
     }
     let mut cs: Vec<Vec<u64>> = todo.iter().map(|j| j.p.c.clone()).collect();
+    let mut sts: Vec<Vec<i64>> = todo.iter().map(|j| j.p.cs.clone()).collect();
     let rebuild = |job: Job| -> Result<Done> {
         let (pi, k, coords, base) = match job {
-            Job::Page(pi) => return Ok(Done::Page(pi)),
+            Job::Copy(pi, k) => return Ok(Done::Copy(pi, k)),
             Job::Chunk(pi, k, coords, base) => (pi, k, coords, base),
         };
         let j = &todo[pi];
         let (a, lv, p) = (&s.arrays[j.ai], j.lv, &j.p);
         let pipelines = a.pipelines.as_deref().unwrap_or_default(); // checked above
-        let block = a.assemble(&coords, lv, base, &p.slices(&coords))?;
+        let block = a.assemble(&coords, lv, base, &p.slices(&coords), None)?;
         if a.is_all_fill(&block) {
-            return Ok(Done::Chunk(pi, (k, coords, None)));
+            return Ok(Done::Chunk(pi, (k, coords, None, [0, 0, 0])));
         }
+        let st = a.chunk_stats(&block, &coords, lv)?;
         if a.codec_selection == Selection::Ranked
+            && PIPELINE_HINTS.load(std::sync::atomic::Ordering::Relaxed)
             && let Some((i, per_value)) = hint(src, a, lv, p, &coords, &j.mset, &j.shape)?
+            && !(w.core_only() && codecs::uses_extension(&pipelines[i]))
             && let Some(b) = codecs::encode(&block.data, &block.shape, &pipelines[i])?
             && b.len() as f64 <= HINT_SLACK * per_value * block.len() as f64
         {
-            return Ok(Done::Chunk(pi, (k, coords, Some((i, b)))));
+            return Ok(Done::Chunk(pi, (k, coords, Some((i, b)), st)));
         }
-        Ok(Done::Chunk(pi, (k, coords, Some(encode_best(&block.data, &block.shape, pipelines, a.codec_selection)?))))
+        Ok(Done::Chunk(
+            pi,
+            (k, coords, Some(encode_best(&block.data, &block.shape, pipelines, a.codec_selection, a.fallback(), w.core_only())?), st),
+        ))
+    };
+    // with `share`: (array, level, chunk shape, digest of pipeline and bytes) -> record written
+    let mut seen: HashMap<(usize, usize, Vec<usize>, [u8; 32]), Ref> = HashMap::new();
+    let digest = |i: u8, b: &[u8]| -> [u8; 32] { Sha256::new().chain_update([i]).chain_update(b).finalize().into() };
+    let coords_of = |j: &PageJob, k: usize| -> Vec<usize> {
+        let mut coords = vec![j.e];
+        coords.extend(unravel(k, &j.shape));
+        coords
     };
     let sink = |done: Done| -> Result<()> {
         match done {
-            Done::Page(pi) => {
-                let (c, mset) = (&mut cs[pi], &todo[pi].mset);
-                for i in 0..c.len() / 2 {
+            Done::Copy(pi, which) => {
+                let j = &todo[pi];
+                let (c, mset) = (&mut cs[pi], &j.mset);
+                let range = match which {
+                    Some(i) => i..i + 1,
+                    None => 0..c.len() / 2,
+                };
+                for i in range {
                     if c[2 * i + 1] > 0 && c[2 * i] >= cut && !mset.contains(&i) {
                         let off = c[2 * i];
-                        let r = copy(&mut moved, off, by_off.get(&off).copied().unwrap_or(c[2 * i + 1]))?;
+                        let ln = by_off.get(&off).copied().unwrap_or(c[2 * i + 1]);
+                        let r = if opts.share_chunks && !moved.contains_key(&off) {
+                            let bytes = src.read_at(off, ln)?;
+                            let (_, pidx, data) = parse_chunk_payload(&bytes[RECORD_HEADER_SIZE as usize..])?;
+                            let key = (j.ai, j.lv, s.arrays[j.ai].chunk_shape(&coords_of(j, i), j.lv), digest(pidx as u8, data));
+                            match seen.get(&key) {
+                                Some(&r) => {
+                                    moved.insert(off, r);
+                                    r
+                                }
+                                None => {
+                                    let r = w.write_raw(&bytes)?;
+                                    moved.insert(off, r);
+                                    seen.insert(key, r);
+                                    r
+                                }
+                            }
+                        } else {
+                            copy(&mut moved, off, ln)?
+                        };
                         c[2 * i] = r.offset;
                         c[2 * i + 1] = r.length;
                     }
                 }
             }
-            Done::Chunk(pi, (k, coords, enc)) => {
-                let (a, lv) = (&s.arrays[todo[pi].ai], todo[pi].lv);
+            Done::Chunk(pi, (k, coords, enc, st)) => {
+                let (ai, lv) = (todo[pi].ai, todo[pi].lv);
+                let a = &s.arrays[ai];
                 let r = match enc {
                     None => Ref::new(0, 0),
                     Some((i, b)) => {
-                        let c32: Vec<u32> = coords.iter().map(|&x| x as u32).collect();
-                        w.write_record(b"CHNK", &chunk_payload(a.id, lv as u8, &c32, i as u8, &b))?
+                        let key = opts.share_chunks.then(|| (ai, lv, a.chunk_shape(&coords, lv), digest(i as u8, &b)));
+                        match key.as_ref().and_then(|key| seen.get(key)) {
+                            Some(&r) => r,
+                            None => {
+                                let c32: Vec<u32> = coords.iter().map(|&x| x as u32).collect();
+                                let r = w.write_record(b"CHNK", &chunk_payload(a.id, lv as u8, &c32, i as u8, &b))?;
+                                if let Some(key) = key {
+                                    seen.insert(key, r);
+                                }
+                                r
+                            }
+                        }
                     }
                 };
                 cs[pi][2 * k] = r.offset;
                 cs[pi][2 * k + 1] = r.length;
+                sts[pi][3 * k..3 * k + 3].copy_from_slice(&st);
             }
         }
         Ok(())
@@ -362,20 +452,45 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
     // a merge holds about 8 chunks' worth (base, slices, every candidate pipeline)
     let workers = s.arrays.iter().map(|a| a.workers).max().unwrap_or(1);
     let item = todo.iter().map(|j| 8 * s.arrays[j.ai].chunk_bytes()).max().unwrap_or(1);
+    // merged chunks are not copied, so their refs are unchanged
+    let merge_job = |pi: usize, k: usize| {
+        let (j, c) = (&todo[pi], &todo[pi].p.c);
+        Job::Chunk(pi, k, coords_of(j, k), (c[2 * k + 1] != 0).then(|| Ref::new(c[2 * k], c[2 * k + 1])))
+    };
     crate::pool::ordered(crate::pool::lanes(workers, s.max_memory(), item), rebuild, sink, |push| {
-        for (pi, j) in todo.iter().enumerate() {
-            push(Job::Page(pi))?;
-            for &k in j.merged {
-                let mut coords = vec![j.e];
-                coords.extend(unravel(k, &j.shape));
-                let c = &j.p.c; // merged chunks are not copied, so their refs are unchanged
-                push(Job::Chunk(pi, k, coords, (c[2 * k + 1] != 0).then(|| Ref::new(c[2 * k], c[2 * k + 1]))))?;
+        if !opts.spatial_major {
+            for (pi, j) in todo.iter().enumerate() {
+                push(Job::Copy(pi, None))?;
+                for &k in j.merged {
+                    push(merge_job(pi, k))?;
+                }
             }
+            return Ok(());
+        }
+        // spatial-major (SPEC §4.3): per level, for each spatial chunk, every entry chunk and
+        // named-axis chunk, with merged chunks in their places
+        let mut at = 0;
+        while at < todo.len() {
+            let (ai, lv) = (todo[at].ai, todo[at].lv);
+            let end = at + todo[at..].iter().take_while(|j| j.ai == ai && j.lv == lv).count();
+            let k = s.arrays[ai].k();
+            let pshape = &todo[at].p.pshape;
+            let (named, spatial): (usize, usize) = (pshape[..k].iter().product(), pshape[k..].iter().product());
+            for sp in 0..spatial {
+                for (pi, job) in todo.iter().enumerate().take(end).skip(at) {
+                    for n in 0..named {
+                        let i = n * spatial + sp;
+                        push(if job.mset.contains(&i) { merge_job(pi, i) } else { Job::Copy(pi, Some(i)) })?;
+                    }
+                }
+            }
+            at = end;
         }
         Ok(())
     })?;
     let mut out: Vec<Vec<Vec<PageState>>> = s.arrays.iter().map(|a| (0..=a.levels).map(|_| Vec::new()).collect()).collect();
-    for (j, c) in todo.into_iter().zip(cs) {
+    for ((mut j, c), st) in todo.into_iter().zip(cs).zip(sts) {
+        j.p.cs = st;
         let rows = if j.merged.is_empty() {
             j.p.rows.clone()
         } else {
@@ -413,27 +528,10 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
         }
         keeps.push(kl);
     }
-    let man = &plan.manifest;
-    let mut arrays = Map::new();
+    // every changed index page, then the open block (SPEC §2.4)
+    let mut pages = Vec::new();
     for (ai, a) in s.arrays.iter().enumerate() {
-        let src_meta = &man["arrays"][&a.name];
-        let fresh = |v: &Value| -> Result<Value> {
-            let r = Ref::from_json(v)?;
-            Ok(w.write_raw(&src.read_at(r.offset, r.length)?)?.to_json())
-        };
-        let mut m = src_meta.clone();
-        if let Some(axes) = m.get_mut("axes").and_then(Value::as_array_mut) {
-            for ax in axes {
-                let v = fresh(&ax["values"])?;
-                ax["values"] = v;
-            }
-        }
-        for key in ["catalog", "coverage"] {
-            if src_meta.get(key).is_some_and(|v| !v.is_null()) {
-                m[key] = fresh(&src_meta[key])?;
-            }
-        }
-        let mut index = Vec::new();
+        let mut per = Vec::new();
         for lv in 0..=a.levels {
             let d = a.directory(lv)?;
             let wd = 4 + a.k();
@@ -441,10 +539,39 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
             for (e, (p, c, r)) in out[ai][lv].iter().enumerate() {
                 let (kc, ks) = keeps[ai][lv][e];
                 let counts: &[i64] = if kc.is_some() { &d[e * wd + 4..(e + 1) * wd] } else { &[] };
-                rows.insert(e, write_page(w, c, &p.pshape, r, a.k(), (kc, ks), counts)?);
+                rows.insert(e, write_page(w, a.dtype, c, &p.cs, &p.pshape, r, a.k(), (kc, ks), counts)?);
             }
-            index.push(a.commit_level(w, lv, Some(rows))?.to_json());
+            per.push(rows);
         }
+        pages.push(per);
+    }
+    w.begin_open_block();
+    let man = &plan.manifest;
+    let mut arrays = Map::new();
+    for ((a, per), src_meta) in s.arrays.iter().zip(pages).zip(s.arrays.iter().map(|a| &man["arrays"][&a.name])) {
+        let fresh = |v: &Value| -> Result<Value> {
+            let r = Ref::from_json(v)?;
+            Ok(w.write_raw(&src.read_at(r.offset, r.length)?)?.to_json())
+        };
+        let mut m = src_meta.clone();
+        if let Some(axes) = m.get_mut("axes").and_then(Value::as_array_mut) {
+            for ax in axes {
+                for key in ["values", "bounds"] {
+                    if ax.get(key).is_some_and(|v| !v.is_null()) {
+                        ax[key] = fresh(&ax[key])?;
+                    }
+                }
+            }
+        }
+        for key in ["catalog", "coverage"] {
+            if src_meta.get(key).is_some_and(|v| !v.is_null()) {
+                m[key] = fresh(&src_meta[key])?;
+            }
+        }
+        if opts.share_chunks {
+            m["shared_chunks"] = Value::Bool(true);
+        }
+        let index = per.into_iter().enumerate().map(|(lv, rows)| Ok(a.commit_level(w, lv, rows)?.to_json())).collect::<Result<Vec<_>>>()?;
         m["index"] = Value::Array(index);
         arrays.insert(a.name.clone(), m);
     }
@@ -454,6 +581,8 @@ fn rewrite(s: &File, plan: &Plan, cut: u64, w: &Writer) -> Result<()> {
     }
     man["grid"] = remap(&moved, &man["grid"])?;
     man["arrays"] = Value::Object(arrays);
+    // a compaction is a commit: same file, next generation (SPEC §2.4)
+    crate::file::Identity::from_manifest(&man).stamp(&mut man, crate::file::SOFTWARE);
     w.commit(&man)?;
     Ok(())
 }
@@ -480,11 +609,47 @@ pub fn compact_with(
     workers: usize,
     max_memory: Option<u64>,
 ) -> Result<CompactStats> {
-    let src = src.as_ref();
-    replay_journal(src, true)?;
+    compact_opts(src, dst, slack, merge, grids, &CompactOptions { workers, max_memory, ..Default::default() })
+}
+
+/// `compact` with options; the layout options need `dst`.
+pub fn compact_opts(
+    src: impl AsRef<Path>,
+    dst: Option<&Path>,
+    slack: f64,
+    merge: Merge,
+    grids: &Grids,
+    opts: &CompactOptions,
+) -> Result<CompactStats> {
+    if dst.is_none() && (opts.spatial_major || opts.share_chunks) {
+        return Err(value_err("spatial-major order and shared chunks are for copy compactions"));
+    }
+    compact_inner(src.as_ref(), dst, slack, merge, grids, opts, true)
+}
+
+/// An in-place compaction that stops once its journal is complete, before replaying it: the
+/// state a crash at that point leaves (SPEC §4.3). For building test files.
+#[doc(hidden)]
+pub fn compact_journal_only(src: impl AsRef<Path>, slack: f64, merge: Merge, grids: &Grids) -> Result<CompactStats> {
+    compact_inner(src.as_ref(), None, slack, merge, grids, &CompactOptions::default(), false)
+}
+
+fn compact_inner(
+    src: &Path,
+    dst: Option<&Path>,
+    slack: f64,
+    merge: Merge,
+    grids: &Grids,
+    opts: &CompactOptions,
+    replay: bool,
+) -> Result<CompactStats> {
+    // a copy only reads `src` (through any journal); an in-place compaction locks it, which
+    // finishes an interrupted one first
+    let lock = if dst.is_none() { Some(std::sync::Arc::new(crate::container::WriteLock::acquire(src, false)?)) } else { None };
     let mut s = File::open(src, grids)?;
-    s.set_workers(workers);
-    s.set_max_memory(max_memory);
+    s.check_writable()?;
+    s.set_workers(opts.workers);
+    s.set_max_memory(opts.max_memory);
     let plan = plan(&s, merge)?;
     let size = s.source().size();
     let (w, cut) = match dst {
@@ -515,15 +680,18 @@ pub fn compact_with(
                 }
                 return Ok(CompactStats { size_before: size, size_after: plan.end, rewritten: 0 });
             };
-            (Writer::tail(src, cut)?, cut)
+            (Writer::tail(src, cut, lock.clone().unwrap())?, cut)
         }
     };
-    rewrite(&s, &plan, cut, &w)?;
+    // a file whose pipelines avoid extension steps stays readable by core readers (SPEC §5)
+    w.set_core_only(!s.arrays.iter().flat_map(|a| a.pipelines.iter().flatten()).any(codecs::uses_extension));
+    rewrite(&s, &plan, cut, &w, opts)?;
     let after = w.pos();
     drop(w);
     drop(s);
-    if dst.is_none() {
-        replay_journal(src, false)?; // we have just written it
+    if dst.is_none() && replay {
+        replay_journal(src, false)?; // we have just written it, and still hold the lock
     }
+    drop(lock);
     Ok(CompactStats { size_before: size, size_after: after, rewritten: after - cut })
 }

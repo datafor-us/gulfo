@@ -206,6 +206,7 @@ class IrregularGrid:
 
     def __init__(self):
         self.crs = None
+        self.crs_epoch = None
         self.geometry_encoding = "polygons"
         self.topology = None
         self.group_rows = GROUP_ROWS
@@ -243,7 +244,8 @@ class IrregularGrid:
 
     @classmethod
     def from_geometries(cls, ids, geometries, crs: str, levels="auto", min_cells=64, reduction=3.0,
-                        simplify=True, geometry_encoding="auto", quantum=None, group_rows=GROUP_ROWS):
+                        simplify=True, geometry_encoding="auto", quantum=None, group_rows=GROUP_ROWS,
+                        attributes=None):
         """Build a grid from cell ids and shapely geometries (None allowed).
         Cells are put in Hilbert storage order and a quadtree overview hierarchy is built.
 
@@ -253,7 +255,12 @@ class IrregularGrid:
         (default: the input's decimal precision, so the encoding is lossless).
 
         Cells tables with more than ``group_rows`` cells are stored in row groups of that many
-        cells, with a bounding box per group, so bbox queries read only the groups they hit."""
+        cells, with a bounding box per group, so bbox queries read only the groups they hit.
+
+        ``attributes`` (optional) maps column names to per-cell values (anything
+        ``pyarrow.array`` accepts, in the order of ``ids``), such as zone names or basin codes.
+        They are stored as further columns of the level-0 cells table and aren't part of the
+        grid's fingerprint."""
         if geometry_encoding not in ("auto", "topology", "polygons"):
             raise ValueError(f"geometry_encoding must be 'auto', 'topology' or 'polygons', not {geometry_encoding!r}")
         if int(group_rows) < 1:
@@ -308,6 +315,15 @@ class IrregularGrid:
         g.order = {"curve": "hilbert", "bits": HILBERT_BITS, "bounds": [x0, y0, x0 + side, y0 + side]}
         ids, geoms, pts, bounds, area, h, missing = (a[order] for a in (ids, geoms, pts, bounds, area, h, missing))
         g._levels = [{"ids": ids, "geoms": geoms, "pts": pts, "bounds": bounds, "area": area}]
+        if attributes:
+            import pyarrow as pa
+            cols = {}
+            for name, v in attributes.items():
+                a = v if isinstance(v, (pa.Array, pa.ChunkedArray)) else pa.array(v)
+                if len(a) != len(ids):
+                    raise ValueError(f"attribute {name!r} has {len(a)} values for {len(ids)} cells")
+                cols[str(name)] = a.take(pa.array(order))
+            g._levels[0]["attributes"] = cols
         g.counts = [len(ids)]
         if levels:
             g._build_hierarchy(h, missing, min_cells, reduction, simplify, levels)
@@ -382,7 +398,7 @@ class IrregularGrid:
             self.counts.append(len(geoms))
             prev_area, prev_keys, prev_count, shift = area, uniq, len(geoms), s
 
-    def _create(self, path, attrs: str, stream: bool):
+    def _create(self, path, attrs: str, stream: bool, core_only: bool = False):
         """Write the grid into a new file (the native ``File``)."""
         def f64(a):
             return np.ascontiguousarray(a, np.float64)
@@ -395,10 +411,15 @@ class IrregularGrid:
                 e[c] = f64(lv["bounds"][:, j])
             if "parent" in lv:
                 e["parent"] = np.ascontiguousarray(lv["parent"], np.int32)
+            if lv.get("attributes"):
+                from ._table import to_native
+                e["attributes"] = [to_native(k, a) for k, a in lv["attributes"].items()]
             if self.topology is not None:
                 e["rings"] = _rings(lv["geoms"])
             else:
                 e["wkb"] = list(shapely.to_wkb(lv["geoms"], include_srid=False, byte_order=1))
             levels.append(e)
         topo = None if self.topology is None else json.dumps(self.topology)
-        return _gulfo.create_irregular(path, self.crs, topo, json.dumps(self.order), self.group_rows, levels, attrs, stream)
+        from . import _crs_arg
+        return _gulfo.create_irregular(path, _crs_arg(self.crs), topo, json.dumps(self.order), self.group_rows, levels, attrs, stream,
+                                       self.crs_epoch, core_only)

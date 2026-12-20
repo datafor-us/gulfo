@@ -13,7 +13,7 @@ use crate::data::{DType, Data, NdArray, Scalar};
 use crate::error::{Error, Result, format_err, value_err};
 use crate::file::{File, Grids, open_grid};
 use crate::grid::Grid;
-use crate::remote::{HttpOptions, join, open_source_with};
+use crate::remote::{HttpOptions, open_source_with, resolve};
 use crate::table::{self, ColType, Column, Table, Values};
 
 pub const INDEX_KEY: &str = "collection";
@@ -26,6 +26,8 @@ struct Member {
     path: PathBuf,
     /// (offset, length, crc) of the footer when the index was written.
     footer: Option<(u64, u64, u32)>,
+    /// `uuid` and `generation` of the member's manifest when the index was written.
+    identity: (Option<String>, Option<u64>),
     /// Entry count per array when the index was written.
     entries: BTreeMap<String, usize>,
     file: Mutex<Option<Arc<File>>>,
@@ -83,10 +85,36 @@ fn is_prefix(short: &Column, long: &Column) -> bool {
 fn signature(a: &crate::array::Array, cat: &Table) -> Value {
     json!({
         "dtype": a.dtype.name(),
-        "fill_value": String::from_utf8_lossy(&dumps(&a.fill_json)),
+        "fill_value": a.fill_json.clone(),
         "catalog": cat.columns.iter().map(|c| json!([c.name, c.ty.name()])).collect::<Vec<_>>(),
         "axes": a.axes.iter().map(|x| json!([x.name, x.values.ty.name(), x.sorted])).collect::<Vec<_>>(),
     })
+}
+
+/// Whether two signatures match (SPEC §8.2): equal but for the fill values, which match when
+/// they are the same value (NaN matches NaN, and a decimal-string int64 the number it spells).
+fn same_signature(a: &Value, b: &Value) -> bool {
+    let float = a.get("dtype").and_then(Value::as_str).is_some_and(|d| d.starts_with("float"));
+    let fill = |v: &Value| -> Result<Option<i128>> {
+        let Some(f) = v.get("fill_value").filter(|f| !f.is_null()) else { return Ok(None) };
+        Ok(Some(match Scalar::from_json(f)? {
+            Scalar::Bool(b) => b as i128,
+            Scalar::Int(i) if !float => i as i128,
+            Scalar::UInt(u) if !float => u as i128,
+            Scalar::Int(i) => (i as f64).to_bits() as i128,
+            Scalar::UInt(u) => (u as f64).to_bits() as i128,
+            Scalar::Float(x) if x.is_nan() => f64::NAN.to_bits() as i128,
+            Scalar::Float(x) => x.to_bits() as i128,
+        }))
+    };
+    let strip = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("fill_value");
+        }
+        v
+    };
+    strip(a) == strip(b) && matches!((fill(a), fill(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 impl Collection {
@@ -121,17 +149,14 @@ impl Collection {
                 .and_then(Value::as_object)
                 .map(|e| e.iter().filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n as usize))).collect())
                 .unwrap_or_default();
-            members.push(Member { path: join(path, rel), footer, entries, file: Mutex::new(None) });
+            let identity = (m.get("uuid").and_then(Value::as_str).map(String::from), m.get("generation").and_then(Value::as_u64));
+            members.push(Member { path: resolve(path, rel)?, footer, identity, entries, file: Mutex::new(None) });
         }
         let mut arrays = Vec::new();
         for (name, d) in ci.get("arrays").and_then(Value::as_object).into_iter().flatten() {
             let sig = &d["signature"];
             let dtype = DType::parse(sig.get("dtype").and_then(Value::as_str).ok_or_else(|| format_err("signature has no dtype"))?)?;
-            let fill_json: Value = match sig.get("fill_value") {
-                Some(Value::String(s)) => serde_json::from_str(s)?,
-                Some(v) => v.clone(),
-                None => Value::Null,
-            };
+            let fill_json: Value = sig.get("fill_value").cloned().unwrap_or(Value::Null);
             let mut cat = table::decode(&read_record(&*src, crate::container::Ref::from_json(&d["catalog"])?)?)?;
             let take = |cat: &mut Table, col: &str| -> Result<Vec<usize>> {
                 let i =
@@ -223,7 +248,7 @@ impl Collection {
                 let sig = signature(a, &cat);
                 let ca = match arrays.iter_mut().find(|c| c.name == a.name) {
                     Some(ca) => {
-                        if ca.signature != sig {
+                        if !same_signature(&ca.signature, &sig) {
                             return Err(coll_err(format!("{}: array {:?} differs ({sig} != {})", p.display(), a.name, ca.signature)));
                         }
                         ca
@@ -272,7 +297,13 @@ impl Collection {
         let members = paths
             .iter()
             .zip(files)
-            .map(|(p, f)| Member { path: p.clone(), footer: None, entries: BTreeMap::new(), file: Mutex::new(Some(f)) })
+            .map(|(p, f)| Member {
+                path: p.clone(),
+                footer: None,
+                identity: (None, None),
+                entries: BTreeMap::new(),
+                file: Mutex::new(Some(f)),
+            })
             .collect();
         let grid = grid.unwrap();
         grids.add(&grid);
@@ -313,7 +344,14 @@ impl Collection {
         }
         if self.from_index {
             let h = f.header()?;
-            if Some((h.footer_offset, h.footer_length, h.footer_crc)) != m.footer {
+            let id = f.identity();
+            // another uuid: the path holds another file (SPEC §8.2)
+            if m.identity.0.as_deref().is_some_and(|u| u != id.uuid) {
+                return Err(coll_err(format!("{}: another file than the collection index recorded; rewrite it", m.path.display())));
+            }
+            let moved =
+                Some((h.footer_offset, h.footer_length, h.footer_crc)) != m.footer || m.identity.1.is_some_and(|g| g != id.generation);
+            if moved {
                 // appended to or compacted since: still usable if nothing indexed changed
                 if f.grid.fingerprint() != self.grid.fingerprint() {
                     return Err(coll_err(format!("{}: grid changed since the collection index was written", m.path.display())));
@@ -444,12 +482,22 @@ pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids
         let f = coll.member_file(mi)?;
         let h = f.header()?;
         let entries: Map<String, Value> = f.arrays.iter().map(|a| (a.name.clone(), json!(a.n_entries))).collect();
+        let rel = relpath(&abspath(&m.path)?, base);
+        if rel.split('/').next() == Some("..") {
+            return Err(value_err(format!(
+                "member {} is outside the index's directory, so readers wouldn't follow its path (SPEC §6.3)",
+                m.path.display()
+            )));
+        }
         mem.push(json!({
-            "path": relpath(&abspath(&m.path)?, base),
+            "path": rel,
             "footer": {"offset": h.footer_offset, "length": h.footer_length, "crc": h.footer_crc},
+            "uuid": f.identity().uuid,
+            "generation": f.identity().generation,
             "entries": entries,
         }));
     }
+    w.begin_open_block(); // axis values and catalogs are read on open (SPEC §2.4)
     let mut arrays = Map::new();
     for ca in &coll.arrays {
         let mut cat = ca.catalog.clone();
@@ -459,16 +507,17 @@ pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids
         cat.columns.push(Column::new("__entry", ColType::Prim(DType::Int64), Values::Prim(Data::Int64(local))));
         let mut axes = Vec::new();
         for a in &ca.axes {
-            let r = w.write_record(b"BLOB", &a.bytes()?)?;
+            let r = w.write_record(b"BLOB", &a.bytes(&w)?)?;
             axes.push(json!({"name": a.name, "sorted": a.sorted, "values": r.to_json()}));
         }
-        let catalog = w.write_record(b"BLOB", &table::encode(&cat, None)?)?;
+        let catalog = w.write_record(b"BLOB", &table::encode_for(&w, &cat, None)?)?;
         arrays.insert(ca.name.clone(), json!({"signature": ca.signature, "levels": ca.levels, "axes": axes, "catalog": catalog.to_json()}));
     }
-    let manifest = json!({
+    let mut manifest = json!({
         "format": "gulfo", "version": [VERSION.0, VERSION.1], "grid": gdef, "arrays": {},
         INDEX_KEY: {"members": mem, "arrays": arrays}, "attrs": {},
     });
+    crate::file::Identity::new().stamp(&mut manifest, crate::file::SOFTWARE);
     w.commit(&manifest)?;
     Ok(manifest)
 }

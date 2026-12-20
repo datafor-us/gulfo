@@ -9,20 +9,26 @@ import sys
 from . import CollectionError, FormatError, GridNotFound, open_library, write_library
 
 
+def _safe(s) -> str:
+    """Text from a file, with control characters escaped so that it can't move the cursor,
+    recolour the terminal or start a new line of output (SPEC §6.3)."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in str(s))
+
+
 def _library(args) -> int:
     path = write_library(args.dir, title=args.title, description=args.description)
     lib = open_library(path)
     print(f"{path}: {len(lib.datasets)} datasets, {len(lib.grids)} grids, "
           f"{len(lib.crosswalks)} crosswalks, {len(lib.children)} children")
     for s in lib.data.get("skipped", []):
-        print(f"  skipped {s['href']}: {s['error']}", file=sys.stderr)
+        print(f"  skipped {_safe(s['href'])}: {_safe(s['error'])}", file=sys.stderr)
     return 0
 
 
 def _stale(args) -> int:
     stale = open_library(args.library).stale()
     for rec in stale:
-        print(rec["href"])
+        print(_safe(rec["href"]))
     return 1 if stale else 0
 
 
@@ -41,7 +47,7 @@ def main(argv=None) -> int:
     try:
         return args.func(args)
     except (OSError, ValueError, FormatError, CollectionError, GridNotFound) as e:
-        print(f"gulfo: {e}", file=sys.stderr)
+        print(f"gulfo: {_safe(e)}", file=sys.stderr)
         return 2
 
 

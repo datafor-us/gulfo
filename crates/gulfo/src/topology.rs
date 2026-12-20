@@ -66,22 +66,164 @@ pub fn read_arcs(blob: &[u8]) -> Result<Arcs> {
     Ok(Arcs { coords, offsets })
 }
 
-/// Digest of an arcs BLOB's content (SPEC §3.6): SHA-256 of `u64 n_arcs, u64 n_vertices`,
-/// the int64 arc lengths, then the x row and the y row as int64.
-pub fn arcs_digest(blob: &[u8]) -> Result<String> {
-    let a = read_arcs(blob)?;
-    let mut h = Sha256::new();
-    h.update(((a.offsets.len() - 1) as u64).to_le_bytes());
-    h.update((a.coords.len() as u64).to_le_bytes());
-    for w in a.offsets.windows(2) {
-        h.update(((w[1] - w[0]) as i64).to_le_bytes());
+/// Parse ISO WKB (either byte order) of a Polygon or MultiPolygon, without Z or M.
+pub fn from_wkb(b: &[u8]) -> Result<MultiPolygon> {
+    struct R<'a> {
+        b: &'a [u8],
+        pos: usize,
+        le: bool,
     }
-    for k in 0..2 {
-        for c in &a.coords {
-            h.update(c[k].to_le_bytes());
+    impl R<'_> {
+        fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+            let Some(s) = self.b.get(self.pos..self.pos + N) else { bail!("truncated WKB") };
+            self.pos += N;
+            Ok(s.try_into().unwrap())
+        }
+        fn order(&mut self) -> Result<()> {
+            self.le = match self.take::<1>()?[0] {
+                0 => false,
+                1 => true,
+                o => bail!("WKB byte order {o}"),
+            };
+            Ok(())
+        }
+        fn u32(&mut self) -> Result<u32> {
+            let a = self.take::<4>()?;
+            Ok(if self.le { u32::from_le_bytes(a) } else { u32::from_be_bytes(a) })
+        }
+        fn f64(&mut self) -> Result<f64> {
+            let a = self.take::<8>()?;
+            Ok(if self.le { f64::from_le_bytes(a) } else { f64::from_be_bytes(a) })
+        }
+        /// A count of items of at least `size` bytes each, bounded by the bytes left.
+        fn count(&mut self, size: usize) -> Result<usize> {
+            let n = self.u32()? as usize;
+            if n.saturating_mul(size) > self.b.len() - self.pos {
+                bail!("WKB count {n} exceeds its length");
+            }
+            Ok(n)
+        }
+        fn polygon(&mut self) -> Result<Polygon> {
+            let rings = self.count(4)?;
+            let mut p = Vec::with_capacity(rings);
+            for _ in 0..rings {
+                let n = self.count(16)?;
+                p.push((0..n).map(|_| Ok([self.f64()?, self.f64()?])).collect::<Result<Ring>>()?);
+            }
+            Ok(p)
         }
     }
-    Ok(hex(&h.finalize()))
+    let mut r = R { b, pos: 0, le: true };
+    r.order()?;
+    let mp = match r.u32()? {
+        3 => vec![r.polygon()?],
+        6 => {
+            let n = r.count(9)?;
+            let mut mp = Vec::with_capacity(n);
+            for _ in 0..n {
+                r.order()?;
+                if r.u32()? != 3 {
+                    bail!("WKB MultiPolygon part is not a Polygon");
+                }
+                mp.push(r.polygon()?);
+            }
+            mp
+        }
+        t => bail!("WKB geometry type {t} is not a Polygon or MultiPolygon"),
+    };
+    if r.pos != b.len() {
+        bail!("{} bytes after the WKB geometry", b.len() - r.pos);
+    }
+    Ok(mp)
+}
+
+/// A cell's geometry in the canonical form of the fingerprint (SPEC §3.6): rings open
+/// (no closing vertex) and without repeated vertices, exteriors counter-clockwise and holes
+/// clockwise, each ring rotated to its smallest vertex sequence, holes and polygons sorted.
+pub fn canonical_geometry(mp: &MultiPolygon) -> MultiPolygon {
+    fn key(p: &[f64; 2]) -> (u64, u64) {
+        // order by x, then y; -0 is already +0, and NaN doesn't occur in valid geometry
+        let k = |v: f64| {
+            let b = v.to_bits();
+            if b >> 63 == 1 { !b } else { b | 1 << 63 }
+        };
+        (k(p[0]), k(p[1]))
+    }
+    fn cmp_seq(a: &[[f64; 2]], b: &[[f64; 2]]) -> std::cmp::Ordering {
+        a.iter().map(key).cmp(b.iter().map(key))
+    }
+    fn ring(r: &Ring, exterior: bool) -> Ring {
+        let mut v: Ring = Vec::with_capacity(r.len());
+        for p in r {
+            let p = [p[0] + 0.0, p[1] + 0.0];
+            if v.last() != Some(&p) {
+                v.push(p);
+            }
+        }
+        while v.len() > 1 && v.first() == v.last() {
+            v.pop();
+        }
+        let n = v.len();
+        let mut a2 = 0.0;
+        for i in 0..n {
+            let (p, q) = (v[i], v[(i + 1) % n]);
+            a2 += p[0] * q[1] - q[0] * p[1];
+        }
+        if (exterior && a2 < 0.0) || (!exterior && a2 > 0.0) {
+            v.reverse();
+        }
+        // smallest rotation: among the rotations starting at the smallest vertex
+        let Some(min) = v.iter().map(key).min() else { return v };
+        let mut best = 0;
+        let mut first = true;
+        for i in 0..n {
+            if key(&v[i]) != min {
+                continue;
+            }
+            if first || v[i..].iter().chain(&v[..i]).map(key).cmp(v[best..].iter().chain(&v[..best]).map(key)).is_lt() {
+                best = i;
+                first = false;
+            }
+        }
+        v.rotate_left(best);
+        v
+    }
+    let mut out: MultiPolygon = mp
+        .iter()
+        .map(|p| {
+            let mut rings: Polygon = p.iter().enumerate().map(|(i, r)| ring(r, i == 0)).collect();
+            if rings.len() > 2 {
+                rings[1..].sort_by(|a, b| cmp_seq(a, b));
+            }
+            rings
+        })
+        .collect();
+    out.sort_by(|a, b| cmp_seq(a.first().map_or(&[][..], |r| r), b.first().map_or(&[][..], |r| r)));
+    out
+}
+
+/// The geometry digest of the fingerprint (SPEC §3.6) over cells in storage order.
+pub fn geometry_digest<'a>(cells: impl IntoIterator<Item = Option<&'a MultiPolygon>>) -> String {
+    let mut h = Sha256::new();
+    for c in cells {
+        let Some(mp) = c else {
+            h.update(u32::MAX.to_le_bytes());
+            continue;
+        };
+        let mp = canonical_geometry(mp);
+        h.update((mp.len() as u32).to_le_bytes());
+        for p in &mp {
+            h.update((p.len() as u32).to_le_bytes());
+            for r in p {
+                h.update((r.len() as u32).to_le_bytes());
+                for v in r {
+                    h.update(v[0].to_le_bytes());
+                    h.update(v[1].to_le_bytes());
+                }
+            }
+        }
+    }
+    hex(&h.finalize())
 }
 
 /// Integer units → coordinates. For decimal quanta (0.1, 1e-4, ...) the integer is divided by
@@ -91,7 +233,7 @@ pub fn to_float(q: [i64; 2], origin: [f64; 2], quantum: f64) -> [f64; 2] {
     let div = if quantum < 1.0 && (inv - inv.round_ties_even()).abs() < 1e-9 * inv { Some(inv.round_ties_even()) } else { None };
     let mut out = [0.0; 2];
     for k in 0..2 {
-        let n = q[k] + (origin[k] / quantum).round_ties_even() as i64;
+        let n = q[k].saturating_add((origin[k] / quantum).round_ties_even() as i64);
         out[k] = match div {
             Some(d) => n as f64 / d,
             None => n as f64 * quantum,
@@ -304,7 +446,7 @@ pub fn faces_column(faces: &Faces) -> Column {
 }
 
 /// Little-endian WKB of a cell's geometry: a Polygon for one part, otherwise a
-/// MultiPolygon (as the reference implementation decodes it).
+/// MultiPolygon.
 pub fn to_wkb(mp: &MultiPolygon) -> Vec<u8> {
     fn polygon(out: &mut Vec<u8>, p: &Polygon) {
         out.push(1);
@@ -427,6 +569,30 @@ mod tests {
         let two = to_wkb(&vec![sq.clone(), sq]);
         assert_eq!(&two[..9], &[1, 6, 0, 0, 0, 2, 0, 0, 0]);
         assert_eq!(&two[9..], [one.as_slice(), one.as_slice()].concat());
+    }
+
+    #[test]
+    fn canonical_form() {
+        // a clockwise exterior with a repeated vertex, and two holes out of order
+        let ext = vec![[0.0, 4.0], [4.0, 4.0], [4.0, 4.0], [4.0, 0.0], [-0.0, 0.0], [0.0, 4.0]];
+        let h1 = vec![[1.0, 1.0], [1.0, 2.0], [2.0, 2.0], [1.0, 1.0]];
+        let h2 = vec![[3.0, 3.0], [2.5, 3.0], [2.5, 2.5], [3.0, 3.0]];
+        let a = vec![vec![ext.clone(), h2.clone(), h1.clone()]];
+        let c = canonical_geometry(&a);
+        assert_eq!(c[0][0], vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]);
+        assert_eq!(c[0][1], vec![[1.0, 1.0], [1.0, 2.0], [2.0, 2.0]]);
+        assert_eq!(c[0][2][0], [2.5, 2.5]);
+        assert!(c[0][0][0][0].is_sign_positive());
+        // the same cell as counter-clockwise WKB with other starting points and part order
+        let far = vec![vec![[9.0, 9.0], [10.0, 9.0], [10.0, 10.0], [9.0, 9.0]]];
+        let b = vec![far.clone(), vec![vec![[4.0, 0.0], [4.0, 4.0], [0.0, 4.0], [0.0, 0.0], [4.0, 0.0]], h1, h2]];
+        let b = from_wkb(&to_wkb(&b)).unwrap();
+        let a = vec![a[0].clone(), far];
+        assert_eq!(geometry_digest([Some(&a), None]), geometry_digest([Some(&b), None]));
+        assert_ne!(geometry_digest([Some(&a)]), geometry_digest([Some(&a), None]));
+        let one = to_wkb(&vec![vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]]]);
+        assert!(from_wkb(&one[..one.len() - 1]).is_err());
+        assert!(from_wkb(&[one.clone(), vec![0]].concat()).is_err());
     }
 
     #[test]

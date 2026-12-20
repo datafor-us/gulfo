@@ -1,0 +1,190 @@
+{
+ "arrays": {
+  "big": {
+   "dtype": "int64",
+   "dims": [
+    "entry",
+    "year",
+    "y",
+    "x"
+   ],
+   "fill_value": "-9223372036854775807",
+   "shape": [
+    [
+     2,
+     3,
+     24,
+     24
+    ],
+    [
+     2,
+     3,
+     12,
+     12
+    ]
+   ],
+   "catalog": {
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {
+    "year": {
+     "type": "int16",
+     "values": [
+      2001,
+      2002,
+      2003
+     ]
+    }
+   },
+   "coverage": [
+    [
+     0,
+     2,
+     0,
+     3
+    ]
+   ],
+   "data": [
+    "expected/features.big.L0.npy",
+    "expected/features.big.L1.npy"
+   ]
+  },
+  "const": {
+   "dtype": "float32",
+   "dims": [
+    "entry",
+    "y",
+    "x"
+   ],
+   "fill_value": "NaN",
+   "shape": [
+    [
+     3,
+     24,
+     24
+    ],
+    [
+     3,
+     12,
+     12
+    ]
+   ],
+   "catalog": {
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2,
+      3
+     ]
+    }
+   },
+   "axes": {},
+   "coverage": [
+    [
+     0,
+     3
+    ]
+   ],
+   "data": [
+    "expected/features.const.L0.npy",
+    "expected/features.const.L1.npy"
+   ]
+  },
+  "nofill": {
+   "dtype": "uint16",
+   "dims": [
+    "entry",
+    "y",
+    "x"
+   ],
+   "fill_value": null,
+   "shape": [
+    [
+     2,
+     24,
+     24
+    ],
+    [
+     2,
+     12,
+     12
+    ]
+   ],
+   "catalog": {
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {},
+   "coverage": [
+    [
+     0,
+     2
+    ]
+   ],
+   "data": [
+    "expected/features.nofill.L0.npy",
+    "expected/features.nofill.L1.npy"
+   ]
+  }
+ },
+ "grid": {
+  "type": "regular",
+  "fingerprint": "gulfo1-sha256:13566bf1e5637918928a321975d202cb5cd09df95bb7cea4bc9552902a172ee7",
+  "levels": [
+   {
+    "shape": [
+     24,
+     24
+    ],
+    "mask": "expected/features.mask.L0.npy"
+   },
+   {
+    "shape": [
+     12,
+     12
+    ],
+    "mask": "expected/features.mask.L1.npy"
+   },
+   {
+    "shape": [
+     6,
+     6
+    ],
+    "mask": "expected/features.mask.L2.npy"
+   },
+   {
+    "shape": [
+     3,
+     3
+    ],
+    "mask": "expected/features.mask.L3.npy"
+   },
+   {
+    "shape": [
+     2,
+     2
+    ],
+    "mask": "expected/features.mask.L4.npy"
+   },
+   {
+    "shape": [
+     1,
+     1
+    ],
+    "mask": "expected/features.mask.L5.npy"
+   }
+  ]
+ }
+}

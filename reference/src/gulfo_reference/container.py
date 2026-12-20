@@ -1,7 +1,12 @@
-"""Low-level container: header, typed records, footer, trailer (SPEC §2, §6)."""
+"""The container (SPEC §2.1–2.4, §4.3, §6, §7): header, records, footer, journal overlay.
+
+Read-only. Every check here is one the specification makes a MUST for readers; a failure raises
+``FormatError`` (or ``Unsupported`` for a feature this reader doesn't know).
+"""
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -15,54 +20,119 @@ TRAILER_MAGIC = b"GULF_END"
 VERSION = (0, 1)
 HEADER_SIZE = 64
 RECORD_HEADER = struct.Struct("<4sQI")  # type, payload length, crc32
-TRAILER = struct.Struct("<QQ8s")  # footer offset, footer length, magic
-SCAN_BLOCK = 1 << 20  # bytes read at a time when scanning an unfinished stream
-
+TRAILER = struct.Struct("<QQQ8s")  # footer offset, footer length, open offset, magic
+HEADER_FIELDS = struct.Struct("<HHIQQI")  # major, minor, required flags, footer offset/length/crc
 CHUNK_KEY = struct.Struct("<HBB")  # array id, level, ndim
+JOURNAL_MAGIC = b"GULFJRNL"
+JOURNAL_HEADER = struct.Struct("<8sQQIQQI")  # magic, cut, tail length, tail crc, footer offset/length/crc
+JOURNAL_BLOCK = 4096
+SUPPORTED_FLAGS = 0  # required flag bits this reader supports (§2.6): none are defined
+
+# Resource limits (§6.3). Readers SHOULD cap the decoded size of JSON; these are generous.
+MAX_JSON = 256 << 20
+MAX_JSON_DEPTH = 64
 
 
 class FormatError(Exception):
-    pass
+    """The file breaks the specification, or is damaged."""
 
 
-def ref(offset: int, length: int) -> dict:
-    return {"offset": offset, "length": length}
+class Unsupported(FormatError):
+    """The file needs a feature, enumeration value or codec step this reader doesn't support."""
 
 
-# --- JSON with non-finite floats --------------------------------------------------------
+# --- JSON ---------------------------------------------------------------------------------------
 
 
-def _jsonable(v):
-    if isinstance(v, float) and not math.isfinite(v):
-        return "NaN" if math.isnan(v) else ("Infinity" if v > 0 else "-Infinity")
+def _depth(v, d=0):
+    if d > MAX_JSON_DEPTH:
+        raise FormatError("JSON nested too deeply")
     if isinstance(v, dict):
-        return {k: _jsonable(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple)):
-        return [_jsonable(x) for x in v]
+        for x in v.values():
+            _depth(x, d + 1)
+    elif isinstance(v, list):
+        for x in v:
+            _depth(x, d + 1)
+
+
+def loads(b: bytes):
+    try:
+        v = json.loads(bytes(b).decode("utf-8"), parse_constant=_no_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise FormatError(f"invalid JSON: {e}") from None
+    _depth(v)
     return v
 
 
-def dumps(obj) -> bytes:
-    return json.dumps(_jsonable(obj), sort_keys=True, separators=(",", ":")).encode()
+def _no_constant(name):
+    raise FormatError(f"{name} is not JSON")
 
 
-# --- canonical JSON (RFC 8785, for fingerprints) --------------------------------------------
+def unzstd(b: bytes, size: int | None = None, limit: int = MAX_JSON) -> bytes:
+    """Decode exactly one zstd frame (§2), with no dictionary and nothing after it. With ``size``
+    the output must have exactly that length; otherwise it may not exceed ``limit``."""
+    b = bytes(b)
+    try:
+        params = zstandard.get_frame_parameters(b)
+    except zstandard.ZstdError as e:
+        raise FormatError(f"not a zstd frame: {e}") from None
+    if params.dict_id:
+        raise FormatError("zstd frame uses a dictionary")
+    cap = limit if size is None else size
+    if params.content_size not in (zstandard.CONTENTSIZE_UNKNOWN, zstandard.CONTENTSIZE_ERROR) and params.content_size > cap:
+        raise FormatError(f"zstd frame decodes to {params.content_size} bytes, more than {cap}")
+    try:  # bounded first, so a frame without a content size can't expand without limit
+        with zstandard.ZstdDecompressor().stream_reader(b, read_across_frames=False) as r:
+            if len(r.read(cap + 1)) > cap:
+                raise FormatError(f"zstd frame decodes to more than {cap} bytes")
+    except zstandard.ZstdError as e:
+        raise FormatError(f"bad zstd frame: {e}") from None
+    d = zstandard.ZstdDecompressor().decompressobj()
+    try:
+        out = d.decompress(b)  # stops at the end of the first frame
+    except zstandard.ZstdError as e:
+        raise FormatError(f"bad zstd frame: {e}") from None
+    if not d.eof:
+        raise FormatError("truncated zstd frame")
+    if d.unused_data:
+        raise FormatError("data after the zstd frame")
+    if len(out) > cap or (size is not None and len(out) != size):
+        raise FormatError(f"zstd frame decodes to {len(out)} bytes, expected {size if size is not None else f'at most {cap}'}")
+    return out
 
-_JCS_ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r",
-                "\t": "\\t"}
+
+def is_ref(v) -> bool:
+    """A JSON object with exactly the keys offset and length, both integers (§2.2)."""
+    return (isinstance(v, dict) and set(v) == {"offset", "length"}
+            and all(isinstance(v[k], int) and not isinstance(v[k], bool) for k in v))
+
+
+def iter_refs(v):
+    if is_ref(v):
+        yield v
+    elif isinstance(v, dict):
+        for x in v.values():
+            yield from iter_refs(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from iter_refs(x)
+
+
+# --- canonical JSON (RFC 8785, for fingerprints, §3.6) ------------------------------------------
+
+_JCS_ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
 
 
 def _jcs_number(v) -> str:
     """ECMAScript Number::toString of a double (RFC 8785 §3.2.2.3)."""
     if isinstance(v, int):
         if abs(v) > 2**53:
-            raise ValueError(f"integer {v} is not exactly representable in canonical JSON")
+            raise FormatError(f"integer {v} is not exactly representable in canonical JSON")
         return str(v)
     if v == 0:
         return "0"  # also -0
     sign = "-" if v < 0 else ""
-    # repr gives the shortest digits that round-trip, as ECMAScript does
-    mant, _, exp = float.__repr__(abs(float(v))).partition("e")  # float(): numpy's repr differs
+    mant, _, exp = float.__repr__(abs(float(v))).partition("e")  # repr: shortest round-trip digits
     whole, _, frac = mant.partition(".")
     digits = (whole + frac).lstrip("0")
     n = len(whole) + int(exp or 0) - (len(whole + frac) - len(digits))  # decimal point position
@@ -89,6 +159,8 @@ def _jcs(v) -> str:
         return "false"
     if isinstance(v, str):
         return '"' + "".join(_JCS_ESCAPES.get(c) or (f"\\u{ord(c):04x}" if c < " " else c) for c in v) + '"'
+    if isinstance(v, float) and not math.isfinite(v):
+        return _jcs("NaN" if math.isnan(v) else ("Infinity" if v > 0 else "-Infinity"))
     if isinstance(v, (int, float)):
         return _jcs_number(v)
     if isinstance(v, (list, tuple)):
@@ -100,530 +172,264 @@ def _jcs(v) -> str:
 
 
 def canonical_json(obj) -> bytes:
-    """RFC 8785 (JCS) canonical JSON, after writing non-finite floats as strings (SPEC §3.6)."""
-    return _jcs(_jsonable(obj)).encode("utf-8")
+    """RFC 8785 (JCS) canonical JSON, with non-finite floats written as strings (§3.6)."""
+    return _jcs(obj).encode("utf-8")
 
 
-def parse_fill(v):
-    if isinstance(v, str):
-        return {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}[v]
-    return v
+# --- byte sources -------------------------------------------------------------------------------
 
 
-# --- header -----------------------------------------------------------------------------
-
-
-def pack_header(footer_offset=0, footer_length=0, footer_crc=0) -> bytes:
-    h = MAGIC + struct.pack("<HHIQQI", *VERSION, 0, footer_offset, footer_length, footer_crc)
-    return h.ljust(HEADER_SIZE, b"\x00")
-
-
-def unpack_header(b: bytes) -> dict:
-    if len(b) < HEADER_SIZE or b[:8] != MAGIC:
-        raise FormatError("not a Gulfo file (bad magic)")
-    major, minor, flags, fo, fl, fc = struct.unpack_from("<HHIQQI", b, 8)
-    if major != VERSION[0]:
-        raise FormatError(f"unsupported major version {major}")
-    return {"version": (major, minor), "flags": flags, "footer_offset": fo, "footer_length": fl, "footer_crc": fc}
-
-
-# --- records ----------------------------------------------------------------------------
-
-
-def pack_record(rtype: bytes, payload: bytes) -> bytes:
-    return RECORD_HEADER.pack(rtype, len(payload), zlib.crc32(payload)) + payload
-
-
-def unpack_record(b: bytes, verify=True) -> tuple[bytes, bytes]:
-    if len(b) < RECORD_HEADER.size:
-        raise FormatError("truncated record")
-    rtype, n, crc = RECORD_HEADER.unpack_from(b, 0)
-    payload = b[RECORD_HEADER.size : RECORD_HEADER.size + n]
-    if len(payload) != n:
-        raise FormatError("truncated record")
-    if verify and zlib.crc32(payload) != crc:
-        raise FormatError(f"CRC mismatch in {rtype!r} record")
-    return rtype, payload
-
-
-def chunk_payload(array_id: int, level: int, coords, pipeline_index: int, data: bytes) -> bytes:
-    return (
-        CHUNK_KEY.pack(array_id, level, len(coords))
-        + struct.pack(f"<{len(coords)}I", *coords)
-        + bytes([pipeline_index])
-        + data
-    )
-
-
-def parse_chunk_payload(p: bytes):
-    aid, level, nd = CHUNK_KEY.unpack_from(p, 0)
-    o = CHUNK_KEY.size
-    coords = struct.unpack_from(f"<{nd}I", p, o)
-    o += 4 * nd
-    return aid, level, coords, p[o], p[o + 1 :]
-
-
-def slice_payload(array_id: int, level: int, coords, box_start, box_shape, pipeline_index: int,
-                  data: bytes) -> bytes:
-    """SLCE: part of a chunk (a box in chunk-local coordinates), SPEC §2.3."""
-    nd = len(coords)
-    return (
-        CHUNK_KEY.pack(array_id, level, nd)
-        + struct.pack(f"<{3 * nd}I", *coords, *box_start, *box_shape)
-        + bytes([pipeline_index])
-        + data
-    )
-
-
-def parse_slice_payload(p: bytes):
-    aid, level, nd = CHUNK_KEY.unpack_from(p, 0)
-    o = CHUNK_KEY.size
-    v = struct.unpack_from(f"<{3 * nd}I", p, o)
-    o += 12 * nd
-    return aid, level, v[:nd], v[nd : 2 * nd], v[2 * nd :], p[o], p[o + 1 :]
-
-
-# --- file access ------------------------------------------------------------------------
-
-
-def is_url(path) -> bool:
-    return isinstance(path, str) and path.startswith(("http://", "https://"))
-
-
-def join(base, href) -> str:
-    """Resolve ``href`` relative to the file ``base`` (a path or a URL)."""
-    if is_url(base):
-        from urllib.parse import urljoin
-        return urljoin(base, href)
-    return os.path.join(os.path.dirname(os.path.abspath(base)), href)
-
-
-def coalesce(ranges, gap: int, max_len: int | None = None):
-    """Merge (offset, length) ranges whose gaps are at most ``gap`` bytes, into merged ranges
-    of at most ``max_len`` bytes (a single larger range stays whole). Returns a list of
-    (offset, length, [indexes of the input ranges it covers])."""
-    order = sorted(range(len(ranges)), key=lambda i: ranges[i][0])
-    out = []
-    for i in order:
-        o, n = ranges[i]
-        if out and o <= out[-1][0] + out[-1][1] + gap and \
-                (max_len is None or max(out[-1][1], o + n - out[-1][0]) <= max_len):
-            lo = out[-1][0]
-            out[-1] = (lo, max(out[-1][1], o + n - lo), out[-1][2] + [i])
-        else:
-            out.append((o, n, [i]))
-    return out
-
-
-class Reader:
-    """Random-access reads from a local file."""
-
-    trust_trailer = False
+class Source:
+    """Random access to a file's bytes. With a complete journal (§4.3), bytes from ``cut`` on come
+    from the journal: the file as the interrupted compaction left it described."""
 
     def __init__(self, path):
         self.path = os.fspath(path)
-        self._f = open(self.path, "rb")  # noqa: SIM115 (held until close())
-        self.size = os.fstat(self._f.fileno()).st_size
-        self.reads = 0  # read calls, for benchmarking
-        self.requests = 0  # I/O operations actually issued (after caching and coalescing)
-        self.bytes_read = 0
-
-    def _fetch(self, offset, length) -> bytes:
-        self.requests += 1
-        self.bytes_read += length
-        return os.pread(self._f.fileno(), length, offset)
-
-    def read_at(self, offset: int, length: int) -> bytes:
-        self.reads += 1
-        return self._fetch(offset, length)
-
-    def read_many(self, ranges) -> list[bytes]:
-        """Several ranges at once; remote readers coalesce and parallelise them."""
-        return [self.read_at(o, n) for o, n in ranges]
-
-    def record(self, r: dict, verify=True) -> bytes:
-        _rtype, payload = unpack_record(self.read_at(r["offset"], r["length"]), verify)
-        return payload
-
-    def close(self):
-        self._f.close()
-
-
-class HTTPReader(Reader):
-    """Random-access reads over HTTP range requests (SPEC §6.1).
-
-    Opening fetches the last ``tail`` bytes in one request. Commits write the catalog, chunk
-    index and coverage BLOBs just before the footer, so that request usually holds everything
-    an open needs. ``read_many`` merges ranges less than ``gap`` bytes apart into requests of
-    up to ``max_request`` bytes (so a large read is spread over connections) and issues them
-    on ``workers`` connections. The ranges read are kept in an LRU cache of up to ``cache``
-    bytes, so reading the same chunks again (the next time step of a chunk, say) is free."""
-
-    trust_trailer = True
-
-    def __init__(self, url, *, tail=1 << 20, gap=1 << 16, workers=8, max_request=8 << 20, cache=128 << 20,
-                 timeout=30):
-        import collections
-        import threading
-        from urllib.parse import urlsplit
-        self.path = url
-        self.gap, self.workers, self.timeout = gap, workers, timeout
-        self.max_request, self.cache = max_request, cache
-        self._lru: collections.OrderedDict = collections.OrderedDict()
-        self._lru_bytes = 0
-        u = urlsplit(url)
-        self._scheme, self._host, self._target = u.scheme, u.netloc, (u.path or "/") + (f"?{u.query}" if u.query else "")
-        self._local = threading.local()
-        self._lock = threading.Lock()
-        self._cache: list[tuple[int, bytes]] = []
-        self.reads = self.requests = self.bytes_read = 0
-        self.size = None
-        start, data = self._get(f"bytes=-{tail}")
-        self._cache.append((start, data))
-
-    def _conn(self):
-        import http.client
-        c = getattr(self._local, "conn", None)
-        if c is None:
-            cls = http.client.HTTPSConnection if self._scheme == "https" else http.client.HTTPConnection
-            c = self._local.conn = cls(self._host, timeout=self.timeout)
-        return c
-
-    def _get(self, rng: str) -> tuple[int, bytes]:
-        import http.client
-        for attempt in (0, 1):  # one retry on a dropped keep-alive connection
-            c = self._conn()
-            try:
-                c.request("GET", self._target, headers={"Range": rng})
-                resp = c.getresponse()
-                body = resp.read()
-                break
-            except (http.client.HTTPException, ConnectionError, OSError):
-                c.close()
-                self._local.conn = None
-                if attempt:
-                    raise
-        with self._lock:
-            self.requests += 1
-            self.bytes_read += len(body)
-        if resp.status == 206:
-            cr = resp.getheader("Content-Range", "")  # "bytes a-b/total"
-            span, total = cr.split(" ", 1)[1].split("/")
-            start = int(span.split("-")[0])
-            if self.size is None and total != "*":
-                self.size = int(total)
-            return start, body
-        if resp.status == 200:  # server ignored Range: we got the whole file
-            self.size = len(body)
-            return 0, body
-        if resp.status == 416 and self.size is None:  # file shorter than the tail request
-            return self._get("bytes=0-")
-        raise OSError(f"HTTP {resp.status} for {self.path} range {rng}")
-
-    def _cached(self, offset, length):
-        for start, data in self._cache:
-            if start <= offset and offset + length <= start + len(data):
-                return data[offset - start : offset - start + length]
-        with self._lock:
-            hit = self._lru.get((offset, length))
-            if hit is not None:
-                self._lru.move_to_end((offset, length))
-            return hit
-
-    def _remember(self, offset, data):
-        if len(data) > self.cache:
+        self.fh = open(self.path, "rb")  # noqa: SIM115 (closed by close())
+        self.size = os.fstat(self.fh.fileno()).st_size
+        self.journal = None  # (file handle, cut, data offset, tail length, footer offset, length, crc)
+        jp = journal_path(self.path)
+        try:
+            jf = open(jp, "rb")  # noqa: SIM115 (kept open with the journal)
+        except FileNotFoundError:
             return
-        with self._lock:
-            key = (offset, len(data))
-            if key in self._lru:
-                return
-            self._lru[key] = data
-            self._lru_bytes += len(data)
-            while self._lru_bytes > self.cache:
-                _, old = self._lru.popitem(last=False)
-                self._lru_bytes -= len(old)
-
-    def _fetch(self, offset, length) -> bytes:
-        start, data = self._get(f"bytes={offset}-{offset + length - 1}")
-        return data[offset - start : offset - start + length]
+        j = read_journal(jf)
+        if j is None:  # incomplete: the compaction never touched the file; ignore it (§4.3)
+            jf.close()
+            return
+        self.journal = (jf, *j)
+        self.size = j[0] + j[2]
 
     def read_at(self, offset: int, length: int) -> bytes:
-        self.reads += 1
-        hit = self._cached(offset, length)
-        if hit is None:
-            hit = self._fetch(offset, length)
-            self._remember(offset, hit)
-        return hit
-
-    def read_many(self, ranges) -> list[bytes]:
-        self.reads += len(ranges)
-        out = [self._cached(o, n) for o, n in ranges]
-        todo = [i for i, b in enumerate(out) if b is None]
-        groups = coalesce([ranges[i] for i in todo], self.gap, self.max_request)
-        if len(groups) > 1 and self.workers > 1:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(min(self.workers, len(groups))) as ex:
-                blobs = list(ex.map(lambda g: self._fetch(g[0], g[1]), groups))
-        else:
-            blobs = [self._fetch(g[0], g[1]) for g in groups]
-        for (o, _, members), blob in zip(groups, blobs):
-            for j in members:
-                ro, rn = ranges[todo[j]]
-                out[todo[j]] = blob[ro - o : ro - o + rn]
-                self._remember(ro, out[todo[j]])
-        return out
+        if offset < 0 or length < 0 or offset + length > self.size:
+            raise FormatError(f"read of {length} bytes at {offset} lies outside the file ({self.size} bytes)")
+        if self.journal is None or offset + length <= self.journal[1]:
+            return _pread(self.fh, offset, length)
+        jf, cut, data = self.journal[:3]
+        if offset >= cut:
+            return _pread(jf, data + offset - cut, length)
+        return _pread(self.fh, offset, cut - offset) + _pread(jf, data, offset + length - cut)
 
     def close(self):
-        c = getattr(self._local, "conn", None)
-        if c is not None:
-            c.close()
-        self._cache.clear()
-        self._lru.clear()
-        self._lru_bytes = 0
+        self.fh.close()
+        if self.journal:
+            self.journal[0].close()
 
 
-def open_reader(path, **kw) -> Reader:
-    return HTTPReader(path, **kw) if is_url(path) else Reader(path)
-
-
-def _footer_from_trailer(reader) -> tuple[int, int] | None:
-    if reader.size < HEADER_SIZE + TRAILER.size:
-        return None
-    fo, fl, magic = TRAILER.unpack(reader.read_at(reader.size - TRAILER.size, TRAILER.size))
-    if magic != TRAILER_MAGIC or fo + fl + TRAILER.size != reader.size:
-        return None
-    return fo, fl
-
-
-def _last_commit(reader) -> tuple[int, int] | None:
-    """Walk the records of an unfinished stream (zero footer pointer, no trailer at EOF) and
-    return its last commit point: a FOOT record followed by a trailer that points at it
-    (SPEC §7). Only record headers are read; payloads are skipped."""
-    pos, found = HEADER_SIZE, None
-    buf, base = b"", HEADER_SIZE
-
-    def get(off, n):
-        nonlocal buf, base
-        if not (base <= off and off + n <= base + len(buf)):
-            base = off
-            buf = reader.read_at(off, min(max(n, SCAN_BLOCK), reader.size - off))
-        return buf[off - base : off - base + n]
-
-    while pos + RECORD_HEADER.size <= reader.size:
-        rtype, n, _ = RECORD_HEADER.unpack(get(pos, RECORD_HEADER.size))
-        end = pos + RECORD_HEADER.size + n
-        if end > reader.size:
-            break
-        if rtype == b"FOOT":
-            if end + TRAILER.size > reader.size:
-                break
-            fo, fl, magic = TRAILER.unpack(get(end, TRAILER.size))
-            if magic != TRAILER_MAGIC or (fo, fl) != (pos, end - pos):
-                break
-            found = (pos, end - pos)
-            end += TRAILER.size
-        pos = end
-    return found
-
-
-def find_footer(reader) -> tuple[int, int]:
-    """Locate the committed footer: the header's pointer; if it is zero (a file written as a
-    stream), the trailer at EOF; if there is none (an unfinished stream), the last commit
-    point found by walking the records (SPEC §2.1, §7)."""
-    loc = _footer_from_trailer(reader) if reader.trust_trailer else None
-    if loc is None:
-        h = unpack_header(reader.read_at(0, HEADER_SIZE))
-        loc = (h["footer_offset"], h["footer_length"])
-        if loc[0] == 0:
-            loc = _footer_from_trailer(reader) or _last_commit(reader)
-            if loc is None:
-                raise FormatError("file has no committed footer")
-    if loc[0] + loc[1] > reader.size:
-        raise FormatError("footer pointer lies past the end of the file")
-    return loc
-
-
-def read_manifest(reader: Reader) -> dict:
-    fo, fl = find_footer(reader)
-    rtype, payload = unpack_record(reader.read_at(fo, fl))
-    if rtype != b"FOOT":
-        raise FormatError("footer pointer does not point at a FOOT record")
-    manifest = json.loads(zstandard.ZstdDecompressor().decompress(payload))
-    return {"manifest": manifest, "footer": ref(fo, fl)}
-
-
-class Writer:
-    """Append-only record writer. Commits by writing FOOT + trailer, then the header pointer.
-
-    With ``stream=True`` the header is never rewritten: its footer pointer stays zero and
-    each commit is located through its trailer (SPEC §7). Every byte, once written, is
-    final, so another process can send the file while it is being written."""
-
-    stream = False
-
-    def __init__(self, path, mode="w", stream=False):
-        self.path = os.fspath(path)
-        self.stream = stream
-        if mode == "w":
-            self._f = open(self.path, "w+b")  # noqa: SIM115 (held until close())
-            self._f.write(pack_header())
-            self.pos = HEADER_SIZE
-        elif mode == "a":
-            r = Reader(self.path)
-            try:
-                fo, fl = find_footer(r)
-            finally:
-                r.close()
-            self._f = open(self.path, "r+b")  # noqa: SIM115 (held until close())
-            # truncate anything after the committed footer's trailer (SPEC §6)
-            self.pos = fo + fl + TRAILER.size
-            self._f.truncate(self.pos)
-        else:
-            raise ValueError(mode)
-        self._f.seek(self.pos)
-
-    def _put(self, b: bytes):
-        self._f.write(b)
-
-    def write_record(self, rtype: bytes, payload: bytes) -> dict:
-        return self.write_raw(pack_record(rtype, payload))
-
-    def write_raw(self, rec: bytes) -> dict:
-        """Write an already-packed record (copying between files)."""
-        off = self.pos
-        self._put(rec)
-        self.pos += len(rec)
-        return ref(off, len(rec))
-
-    def read_at(self, offset, length) -> bytes:
-        self._f.flush()
-        return os.pread(self._f.fileno(), length, offset)
-
-    def read_many(self, ranges) -> list[bytes]:
-        self._f.flush()
-        return [os.pread(self._f.fileno(), n, o) for o, n in ranges]
-
-    def _write_footer(self, manifest: dict):
-        payload = zstandard.ZstdCompressor(level=9).compress(dumps(manifest))
-        foot = self.write_record(b"FOOT", payload)
-        self._put(TRAILER.pack(foot["offset"], foot["length"], TRAILER_MAGIC))
-        self.pos += TRAILER.size
-        self._f.flush()
-        os.fsync(self._f.fileno())
-        return foot, payload
-
-    def commit(self, manifest: dict):
-        foot, payload = self._write_footer(manifest)
-        if self.stream:
-            return foot
-        self._f.seek(16)
-        self._f.write(struct.pack("<QQI", foot["offset"], foot["length"], zlib.crc32(payload)))
-        self._f.flush()
-        os.fsync(self._f.fileno())
-        self._f.seek(self.pos)
-        return foot
+class BytesSource(Source):
+    def __init__(self, data: bytes):
+        self.path, self.fh, self.journal = None, io.BytesIO(data), None
+        self.size = len(data)
 
     def close(self):
-        self._f.close()
+        pass
 
 
-# --- in-place tail rewrite with a journal (SPEC §4.3) ----------------------------------------
-
-JOURNAL_MAGIC = b"GULFJRNL"
-JOURNAL_HEADER = struct.Struct("<8sQQIQQI")  # magic, cut, tail length, tail crc, footer offset/length/crc
+def _pread(fh, offset, length) -> bytes:
+    fh.seek(offset)
+    b = fh.read(length)
+    if len(b) != length:
+        raise FormatError(f"short read at {offset}")
+    return b
 
 
 def journal_path(path) -> str:
     return os.fspath(path) + ".gulfo-journal"
 
 
-BLOCK = 4096
-
-
 def journal_data_offset(cut: int) -> int:
-    """Where the tail bytes start in a journal: the first offset past the header with the same
-    remainder modulo 4096 as ``cut``, so filesystems that share extents (btrfs, XFS) can copy
-    the tail into place by reference."""
-    return JOURNAL_HEADER.size + (cut - JOURNAL_HEADER.size) % BLOCK
+    """The first offset >= 48 that is congruent to ``cut`` modulo 4096 (§4.3)."""
+    d = JOURNAL_HEADER.size
+    return d + (cut - d) % JOURNAL_BLOCK
 
 
-class TailWriter(Writer):
-    """Writes records that will replace a file from offset ``cut`` onward. The bytes go to a
-    sidecar journal first; ``replay_journal`` copies them into place."""
-
-    def __init__(self, path, cut: int):
-        self.path = os.fspath(path)
-        self.cut = cut
-        self._f = open(journal_path(path), "w+b")  # noqa: SIM115 (held until close())
-        self._f.write(b"\x00" * journal_data_offset(cut))
-        self.pos = cut  # absolute offsets in the target file
-        self._crc = 0
-
-    def _put(self, b: bytes):
-        self._f.write(b)
-        self._crc = zlib.crc32(b, self._crc)
-
-    def commit(self, manifest: dict):
-        foot, payload = self._write_footer(manifest)
-        self._f.seek(0)
-        self._f.write(JOURNAL_HEADER.pack(JOURNAL_MAGIC, self.cut, self.pos - self.cut, self._crc,
-                                          foot["offset"], foot["length"], zlib.crc32(payload)))
-        self._f.flush()
-        os.fsync(self._f.fileno())
-        self._f.close()
-        return foot
+def read_journal(jf):
+    """(cut, data offset, tail length, footer offset, length, crc) of a complete journal, or None."""
+    try:
+        head = jf.read(JOURNAL_HEADER.size)
+        if len(head) < JOURNAL_HEADER.size:
+            return None
+        magic, cut, n, crc, fo, fl, fc = JOURNAL_HEADER.unpack(head)
+        if magic != JOURNAL_MAGIC:
+            return None
+        data = journal_data_offset(cut)
+        jf.seek(data)
+        h, left = 0, n
+        while left:
+            b = jf.read(min(left, 1 << 20))
+            if not b:
+                return None
+            h = zlib.crc32(b, h)
+            left -= len(b)
+        if h != crc or jf.read(1):
+            return None
+        return cut, data, n, fo, fl, fc
+    except OSError:
+        return None
 
 
-def _copy_range(src, dst, n, src_off, dst_off):
-    """Copy ``n`` bytes between open files: by reference where the filesystem can (offsets
-    with the same block remainder), else in the kernel, else through a buffer."""
-    head = min(n, (-dst_off) % BLOCK)
-    if head:
-        os.pwrite(dst.fileno(), os.pread(src.fileno(), head, src_off), dst_off)
-    src_off, dst_off, n = src_off + head, dst_off + head, n - head
-    if hasattr(os, "copy_file_range"):
-        try:
-            while n:
-                k = os.copy_file_range(src.fileno(), dst.fileno(), n, src_off, dst_off)
-                if k <= 0:
-                    break
-                src_off, dst_off, n = src_off + k, dst_off + k, n - k
-        except OSError:
-            pass  # not supported here: copy the rest through a buffer
-    while n:
-        b = os.pread(src.fileno(), min(n, 1 << 22), src_off)
-        os.pwrite(dst.fileno(), b, dst_off)
-        src_off, dst_off, n = src_off + len(b), dst_off + len(b), n - len(b)
+# --- header, records, footer --------------------------------------------------------------------
 
 
-def replay_journal(path, verify=True) -> bool:
-    """Finish an interrupted in-place compaction. A journal is only trusted once complete
-    (its CRC checks); an incomplete journal means the target file was never touched.
-    ``verify=False`` skips the CRC pass, for the process that has just written the journal."""
-    jp = journal_path(path)
-    if not os.path.exists(jp):
-        return False
-    with open(jp, "rb") as j:
-        h = j.read(JOURNAL_HEADER.size)
-        ok = len(h) == JOURNAL_HEADER.size
-        if ok:
-            magic, cut, n, crc, fo, fl, fc = JOURNAL_HEADER.unpack(h)
-            d = journal_data_offset(cut)
-            ok = magic == JOURNAL_MAGIC and os.fstat(j.fileno()).st_size == d + n
-        if ok and verify:
-            j.seek(d)
-            c = 0
-            while chunk := j.read(1 << 22):
-                c = zlib.crc32(chunk, c)
-            ok = c == crc
-        if ok:
-            with open(path, "r+b") as f:
-                f.truncate(cut)  # so the copy can share the journal's extents up to its end
-                _copy_range(j, f, n, d, cut)
-                os.fsync(f.fileno())
-                f.seek(16)
-                f.write(struct.pack("<QQI", fo, fl, fc))
-                f.flush()
-                os.fsync(f.fileno())
-    os.remove(jp)
-    return ok
+def parse_header(b: bytes) -> dict:
+    if len(b) < HEADER_SIZE or b[:8] != MAGIC:
+        raise FormatError("not a Gulfo file (bad magic)")
+    major, minor, flags, fo, fl, fc = HEADER_FIELDS.unpack_from(b, 8)
+    if major != VERSION[0]:
+        raise Unsupported(f"unsupported major version {major}")
+    if flags & ~SUPPORTED_FLAGS:
+        raise Unsupported(f"unsupported required flags {flags & ~SUPPORTED_FLAGS:#x}")
+    return {"version": (major, minor), "flags": flags, "footer": (fo, fl, fc)}
+
+
+def read_record(src: Source, ref, rtype: bytes | None = None, verify=True) -> bytes:
+    """The payload of the record at a reference, after checking its type, length and CRC (§2.2)."""
+    if not is_ref(ref):
+        raise FormatError(f"not a reference: {ref!r}")
+    off, ln = ref["offset"], ref["length"]
+    if off < HEADER_SIZE or ln < RECORD_HEADER.size or off + ln > src.size:
+        raise FormatError(f"reference {off}+{ln} lies outside the file")
+    b = src.read_at(off, ln)
+    t, n, crc = RECORD_HEADER.unpack_from(b, 0)
+    if rtype is not None and t != rtype:
+        raise FormatError(f"reference at {off} points at a {t!r} record, expected {rtype!r}")
+    if 16 + n != ln:
+        raise FormatError(f"reference at {off} has length {ln}, the record {16 + n}")
+    p = b[16:]
+    if verify and zlib.crc32(p) != crc:
+        raise FormatError(f"CRC mismatch in the {t!r} record at {off}")
+    return p
+
+
+def _footer_at(src, off, ln, crc=None) -> bytes | None:
+    """The FOOT payload at (off, ln), or None if there isn't a valid one there."""
+    if off < HEADER_SIZE or ln < 16 or off + ln > src.size:
+        return None
+    b = src.read_at(off, ln)
+    t, n, c = RECORD_HEADER.unpack_from(b, 0)
+    if t != b"FOOT" or 16 + n != ln or zlib.crc32(b[16:]) != c or (crc is not None and c != crc):
+        return None
+    return b[16:]
+
+
+def _trailer_footer(src, end):
+    """The footer pointed at by a trailer ending at ``end``, if its footer ends right at it."""
+    if end < HEADER_SIZE + TRAILER.size or end > src.size:
+        return None
+    fo, fl, oo, magic = TRAILER.unpack(src.read_at(end - TRAILER.size, TRAILER.size))
+    if magic != TRAILER_MAGIC or fo + fl != end - TRAILER.size or oo > fo:
+        return None
+    p = _footer_at(src, fo, fl)
+    return None if p is None else (fo, fl, p)
+
+
+def walk(src, end=None):
+    """(offset, type, payload length) of each record from offset 64, stopping at the first that
+    doesn't fit; a FOOT record's trailer is skipped (§7)."""
+    end = src.size if end is None else end
+    off = HEADER_SIZE
+    while off + 16 <= end:
+        t, n, _ = RECORD_HEADER.unpack(src.read_at(off, 16))
+        if off + 16 + n > end:
+            return
+        yield off, t, n
+        off += 16 + n
+        if t == b"FOOT":
+            if off + TRAILER.size > end:
+                return
+            _, _, _, magic = TRAILER.unpack(src.read_at(off, TRAILER.size))
+            if magic != TRAILER_MAGIC:
+                return
+            off += TRAILER.size
+
+
+def _last_commit(src):
+    found = None
+    for off, t, n in walk(src):
+        if t == b"FOOT" and _trailer_footer(src, off + 16 + n + TRAILER.size):
+            found = (off, 16 + n)
+    return found
+
+
+def find_footer(src: Source) -> tuple[int, int, bytes]:
+    """(offset, length, payload) of the committed FOOT record (§2.1, §6, §7)."""
+    header = parse_header(src.read_at(0, HEADER_SIZE))
+    if src.journal is not None:  # the journal's footer pointer, not the header's (§4.3)
+        fo, fl, fc = src.journal[4:]
+        p = _footer_at(src, fo, fl, fc)
+        if p is None:
+            raise FormatError("the journal's footer pointer doesn't locate a valid FOOT record")
+        return fo, fl, p
+    fo, fl, fc = header["footer"]
+    if fo:
+        p = _footer_at(src, fo, fl, fc)
+        if p is not None:
+            return fo, fl, p
+        # a torn header write (§6): fall back to the trailer, then a walk
+    t = _trailer_footer(src, src.size)
+    if t is not None:
+        return t
+    c = _last_commit(src)
+    if c is not None:
+        return c[0], c[1], _footer_at(src, *c)
+    raise FormatError("no committed footer")
+
+
+def check_requires(obj: dict, what: str, supported=frozenset()):
+    """Raise Unsupported for an unknown feature in ``obj``'s ``requires`` read list (§2.6)."""
+    r = obj.get("requires")
+    if r is None:
+        return
+    if not isinstance(r, dict):
+        raise FormatError(f"{what}: requires must be an object")
+    bad = [f for f in r.get("read", []) if f not in supported]
+    if bad:
+        raise Unsupported(f"{what} requires unsupported features {bad}")
+
+
+def read_manifest(src: Source) -> tuple[dict, int, int]:
+    """(manifest, footer offset, footer length)."""
+    fo, fl, payload = find_footer(src)
+    m = loads(unzstd(payload))
+    if not isinstance(m, dict) or m.get("format") != "gulfo":
+        raise FormatError("the manifest's format isn't gulfo")
+    v = m.get("version")
+    if not (isinstance(v, list) and len(v) == 2 and all(isinstance(x, int) for x in v)):
+        raise FormatError("bad manifest version")
+    header = parse_header(src.read_at(0, HEADER_SIZE))
+    if v[0] != header["version"][0]:
+        raise FormatError(f"the header's major version {header['version'][0]} differs from the manifest's {v[0]}")
+    check_requires(m, "the file")
+    for r in iter_refs(m):
+        if r["offset"] < HEADER_SIZE or r["length"] < 16 or r["offset"] + r["length"] > src.size:
+            raise FormatError(f"reference {r} lies outside the file")
+    return m, fo, fl
+
+
+# --- chunk keys --------------------------------------------------------------------------------
+
+
+def parse_chunk(p: bytes):
+    """(array id, level, coords, pipeline index, encoded bytes) of a CHNK payload (§2.3)."""
+    if len(p) < CHUNK_KEY.size:
+        raise FormatError("truncated CHNK payload")
+    aid, level, nd = CHUNK_KEY.unpack_from(p, 0)
+    o = CHUNK_KEY.size
+    if len(p) < o + 4 * nd + 1:
+        raise FormatError("truncated CHNK payload")
+    coords = struct.unpack_from(f"<{nd}I", p, o)
+    o += 4 * nd
+    return aid, level, coords, p[o], p[o + 1 :]
+
+
+def parse_slice(p: bytes):
+    """(array id, level, coords, box start, box shape, pipeline index, encoded bytes) of a SLCE."""
+    if len(p) < CHUNK_KEY.size:
+        raise FormatError("truncated SLCE payload")
+    aid, level, nd = CHUNK_KEY.unpack_from(p, 0)
+    o = CHUNK_KEY.size
+    if len(p) < o + 12 * nd + 1:
+        raise FormatError("truncated SLCE payload")
+    v = struct.unpack_from(f"<{3 * nd}I", p, o)
+    o += 12 * nd
+    return aid, level, v[:nd], v[nd : 2 * nd], v[2 * nd :], p[o], p[o + 1 :]

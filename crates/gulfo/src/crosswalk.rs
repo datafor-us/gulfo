@@ -8,12 +8,12 @@
 //! - `resample` (regular → regular, same CRS): not stored; derived from the grid definitions.
 //!
 //! Each serves both directions. Writing crosswalk files needs polygon intersection and is
-//! left to the Python reference implementation.
+//! done in the Python bindings (`gulfo.write_crosswalk`).
 
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::container::{Ref, read_record, zstd_decompress};
+use crate::container::{Ref, read_record};
 use crate::data::{DType, Data, NdArray, Scalar};
 use crate::error::{Result, bail, format_err, value_err};
 use crate::file::{File, Grids};
@@ -103,8 +103,7 @@ pub struct Crosswalk {
     pub kind: Kind,
     pub source: Arc<Grid>,
     pub target: Arc<Grid>,
-    /// Pairs projected at once (default `PAIR_BLOCK`); as in the reference implementation,
-    /// it fixes the summation order.
+    /// Pairs projected at once (default `PAIR_BLOCK`); it fixes the summation order.
     pub pair_block: usize,
     /// overlay: (source, target, area), sorted by (source, target).
     pairs: Option<(Vec<i32>, Vec<i32>, Vec<f64>)>,
@@ -131,7 +130,7 @@ fn check_unrotated(g: &RegularGrid) -> Result<()> {
 }
 
 fn pixel_area(g: &RegularGrid) -> f64 {
-    (g.transform[0] * g.transform[4]).abs()
+    g.pixel_area()
 }
 
 fn n_cells(g: &Grid) -> usize {
@@ -145,7 +144,7 @@ fn intervals(origin: f64, step: f64, n: usize) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// Every pair of intervals that overlap with positive length, by target and then by source
-/// start (as the reference implementation orders them). The sources are of equal width.
+/// start. The sources are of equal width.
 fn overlaps_1d(src: (Vec<f64>, Vec<f64>), dst: (Vec<f64>, Vec<f64>)) -> Overlaps {
     let (s_lo, s_hi) = src;
     let (d_lo, d_hi) = dst;
@@ -170,7 +169,7 @@ fn overlaps_1d(src: (Vec<f64>, Vec<f64>), dst: (Vec<f64>, Vec<f64>)) -> Overlaps
 }
 
 /// Sums accumulated block by block: each block's sums start from zero and are then added to
-/// the totals, so results match the reference implementation bit for bit.
+/// the totals, so results don't depend on how pairs are split among threads.
 struct Acc {
     total: Vec<f64>,
     block: Vec<f64>,
@@ -303,11 +302,11 @@ impl Crosswalk {
                     bail!("a zones crosswalk has one int32 array with one entry and no axes");
                 }
                 let r = Ref::opt(&d, "pixels")?.ok_or_else(|| format_err("zones crosswalk has no pixels"))?;
-                let b = zstd_decompress(&read_record(&**f.source(), r)?)?;
-                if b.len() % 8 != 0 {
-                    bail!("zones pixels are not int64");
-                }
-                let pixels: Vec<i64> = b.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect();
+                let crate::data::Data::Int64(pixels) =
+                    crate::table::decode_single(&read_record(&**f.source(), r)?, "pixels", crate::data::DType::Int64)?
+                else {
+                    unreachable!()
+                };
                 if pixels.len() != nt {
                     bail!("{} pixel counts for {nt} target cells", pixels.len());
                 }

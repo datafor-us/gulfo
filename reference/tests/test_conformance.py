@@ -1,7 +1,6 @@
-"""The conformance corpus (conformance/): the reference implementation must pass it, and rebuilding it must reproduce the
-committed files byte for byte, so changes to the format or the writer show up here."""
+"""The reader against the conformance corpus (conformance/README.md): it must decode every file
+case to the expected values, find no errors in any of them, and reject every error case."""
 
-import filecmp
 import importlib.util
 import pathlib
 
@@ -11,19 +10,5 @@ G = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(G)
 
 
-def _tree(d: pathlib.Path) -> set:
-    return {p.relative_to(d) for p in d.rglob("*") if p.is_file() and "__pycache__" not in p.parts
-            and p.suffix != ".py" and p.name != "README.md"}
-
-
-def test_gulfo_passes_the_corpus():
+def test_reader_passes_the_corpus():
     assert G.check(ROOT) == []
-
-
-def test_corpus_rebuilds_identically(tmp_path):
-    G.build(tmp_path)
-    have, want = _tree(tmp_path), _tree(ROOT)
-    assert have == want, f"files added {sorted(have - want)} or removed {sorted(want - have)}"
-    changed = sorted(str(p) for p in have if not filecmp.cmp(tmp_path / p, ROOT / p, shallow=False))
-    assert not changed, ("the rebuilt corpus differs; if the format or writer change is intended, rebuild it "
-                         f"with `uv run --project reference python conformance/generate.py`: {changed}")

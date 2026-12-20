@@ -1,6 +1,6 @@
 # gulfo
 
-Python bindings to the Rust implementation of Gulfo (`crates/gulfo`), imported as `gulfo`. The API follows the reference implementation (`gulfo_reference`, in `reference/`): `open`, `create`, `compact` and `open_collection` return objects with the same methods, selections and polars catalogs. Decoding, encoding, overviews and compaction run in Rust and release the GIL.
+Python bindings to the Rust implementation of Gulfo (`crates/gulfo`), imported as `gulfo`. `open`, `create`, `compact` and `open_collection` return objects whose arrays read into selections and take catalog rows as polars DataFrames. Its tests check the files it writes with the independent reader in `reference/` (`gulfo_reference`). Decoding, encoding, overviews and compaction run in Rust and release the GIL.
 
 ```python
 import numpy as np
@@ -14,9 +14,9 @@ with gulfo.open("depth.gulfo") as f:
     s = f["depth"].read(run=1, year=2040, bbox=(1000, 2000, 4000, 5000))
 ```
 
-Irregular grids are built with `IrregularGrid.from_geometries` (after `clean_coverage` if the polygons aren't a valid coverage) and written with `create` or `write_grid`, byte for byte as the reference implementation does; the topology encoding runs in Rust. `gulfo.create` also embeds the grid of an existing file (`grid=<path>`) or references it (`grid_file=<path>`, optionally with `cells=` for a subset).
+Irregular grids are built with `IrregularGrid.from_geometries` (after `clean_coverage` if the polygons aren't a valid coverage) and written with `create` or `write_grid`; the topology encoding runs in Rust. `gulfo.create` also embeds the grid of an existing file (`grid=<path>`) or references it (`grid_file=<path>`, optionally with `cells=` for a subset).
 
-Files that reference their grid find it through `grids=`. A `gulfo.Grids` takes the reference implementation's sources (grid files, directories of them, a library `.json`, a mapping from fingerprint, a callable, or open files and grids) and keeps each grid it finds, so one `Grids` shared between `open`, `open_collection` and `compact` calls reads each grid once:
+Files that reference their grid find it through `grids=`. A `gulfo.Grids` takes many kinds of source (grid files, directories of them, a library `.json`, a mapping from fingerprint, a callable, or open files and grids) and keeps each grid it finds, so one `Grids` shared between `open`, `open_collection` and `compact` calls reads each grid once:
 
 ```python
 grids = gulfo.Grids("grids/")

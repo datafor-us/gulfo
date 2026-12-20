@@ -6,16 +6,20 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
-use crate::codecs::{self, Pipeline, Selection, decode, decode_box, encode_best, pipelines_from_json};
+use crate::codecs::{self, Pipeline, Selection, decode, decode_box, encode_best};
 use crate::container::{
-    Ref, Source, Writer, chunk_payload, parse_chunk_payload, parse_slice_payload, read_record, slice_payload, zstd_decompress,
+    Ref, Source, Writer, chunk_payload, parse_chunk_payload, parse_slice_payload, read_record, read_typed, slice_payload,
 };
 use crate::coverage::{self, CovBox};
-use crate::data::{DType, Data, DataMut, NdArray, NdRef, Scalar, SharedOut, strides, vec_from_le, vec_to_le};
+use crate::data::{DType, Data, DataMut, NdArray, NdRef, Scalar, SharedOut, strides};
 use crate::error::{Result, bail, format_err, value_err};
 use crate::grid::Grid;
 use crate::overview::{Method, aggregate_irregular, aggregate_regular};
 use crate::table::{self, Column, Table, Values};
+
+/// Cap on the chunks one index page describes: every axis and spatial chunk of an entry
+/// chunk (SPEC §6.3). Writers make far smaller pages; a file over it is rejected.
+pub const MAX_PAGE_CHUNKS: usize = 1 << 24;
 
 /// A named axis: its values (a one-column table) and whether they are strictly increasing.
 #[derive(Clone, Debug)]
@@ -27,6 +31,66 @@ pub struct Axis {
     pub dtype: String,
     /// The BLOB holding the values, once written.
     pub values_ref: Option<Ref>,
+    /// The interval each value stands for: `start` and `end` columns of the values' type.
+    pub bounds: Option<(Column, Column)>,
+    /// The BLOB holding the bounds, once written.
+    pub bounds_ref: Option<Ref>,
+    pub attrs: Map<String, Value>,
+    /// Keys this writer doesn't know, kept across commits (SPEC §2.6).
+    pub extra: Map<String, Value>,
+}
+
+const AXIS_KEYS: &[&str] = &["name", "dtype", "sorted", "values", "bounds", "attrs"];
+
+/// Array keys this implementation writes; others are carried over (SPEC §2.6).
+const ARRAY_KEYS: &[&str] = &[
+    "id",
+    "dtype",
+    "fill_value",
+    "dims",
+    "axes",
+    "shape",
+    "chunks",
+    "catalog",
+    "coverage",
+    "pipelines",
+    "codec_selection",
+    "fallback",
+    "overview",
+    "index",
+    "stats",
+    "shared_chunks",
+    "requires",
+    "attrs",
+    "name",
+];
+
+/// A named axis for `ArraySpec`.
+#[derive(Clone, Debug)]
+pub struct AxisSpec {
+    pub name: String,
+    pub values: Column,
+    /// None: detect (strictly increasing values make a sorted axis).
+    pub sorted: Option<bool>,
+    /// `(start, end)` of each value's interval, of the values' type (SPEC §2.4).
+    pub bounds: Option<(Column, Column)>,
+    pub attrs: Map<String, Value>,
+}
+
+impl AxisSpec {
+    pub fn new(name: &str, values: Column, sorted: Option<bool>) -> AxisSpec {
+        AxisSpec { name: name.to_string(), values, sorted, bounds: None, attrs: Map::new() }
+    }
+
+    pub fn bounds(mut self, start: Column, end: Column) -> AxisSpec {
+        self.bounds = Some((start, end));
+        self
+    }
+
+    pub fn attrs(mut self, attrs: Map<String, Value>) -> AxisSpec {
+        self.attrs = attrs;
+        self
+    }
 }
 
 impl Axis {
@@ -38,22 +102,52 @@ impl Axis {
         self.len() == 0
     }
 
-    /// Read an axis definition `{name, sorted, values}` whose values are a table BLOB.
+    /// Read an axis definition `{name, sorted, values[, bounds, attrs]}` whose values are a
+    /// table BLOB.
     pub(crate) fn read(a: &Value, src: &dyn Source) -> Result<Axis> {
         let name = a.get("name").and_then(Value::as_str).ok_or_else(|| format_err("axis has no name"))?.to_string();
         let r = Ref::opt(a, "values")?.ok_or_else(|| format_err(format!("axis {name:?} has no values")))?;
-        let mut t = table::decode(&read_record(src, r)?)?;
-        if t.columns.len() != 1 {
-            bail!("axis {name:?} values table has {} columns", t.columns.len());
-        }
-        let values = t.columns.remove(0);
+        let t = table::decode(&read_record(src, r)?)?;
+        let values = t.column(&name).cloned().ok_or_else(|| format_err(format!("axis {name:?} values table has no {name:?} column")))?;
         let dtype = a.get("dtype").and_then(Value::as_str).map(String::from).unwrap_or_else(|| values.ty.name());
-        Ok(Axis { name, sorted: a.get("sorted").and_then(Value::as_bool).unwrap_or(false), values, dtype, values_ref: Some(r) })
+        let bounds_ref = Ref::opt(a, "bounds")?;
+        let bounds = match bounds_ref {
+            Some(br) => {
+                let t = table::decode(&read_record(src, br)?)?;
+                let col = |n: &str| t.column(n).cloned().ok_or_else(|| format_err(format!("axis {name:?} bounds have no {n:?} column")));
+                let b = (col("start")?, col("end")?);
+                if b.0.ty != values.ty || b.1.ty != values.ty || t.rows != values.len() {
+                    bail!("axis {name:?} bounds don't match its values");
+                }
+                Some(b)
+            }
+            None => None,
+        };
+        let attrs = match a.get("attrs") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => bail!("axis {name:?} attrs must be an object"),
+        };
+        Ok(Axis {
+            name,
+            sorted: a.get("sorted").and_then(Value::as_bool).unwrap_or(false),
+            values,
+            dtype,
+            values_ref: Some(r),
+            bounds,
+            bounds_ref,
+            attrs,
+            extra: a
+                .as_object()
+                .map(|o| o.iter().filter(|(k, _)| !AXIS_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default(),
+        })
     }
 
     /// A new axis; `sorted` None detects a strictly increasing one.
-    pub(crate) fn new(name: &str, values: Column, sorted: Option<bool>) -> Result<Axis> {
-        let mut values = values;
+    pub(crate) fn new(spec: AxisSpec) -> Result<Axis> {
+        let AxisSpec { name, mut values, sorted, bounds, attrs } = spec;
+        let name = name.as_str();
         values.name = name.to_string();
         if values.null_count() > 0 {
             return Err(value_err(format!("axis {name:?} values must not be null")));
@@ -66,10 +160,24 @@ impl Axis {
         }
         check_unique(name, &keys)?;
         let dtype = values.ty.name();
-        Ok(Axis { name: name.to_string(), sorted, values, dtype, values_ref: None })
+        let bounds = bounds.map(|b| check_bounds(name, &values, b)).transpose()?;
+        Ok(Axis { name: name.to_string(), sorted, values, dtype, values_ref: None, bounds, bounds_ref: None, attrs, extra: Map::new() })
     }
 
-    fn extend(&mut self, values: &Column) -> Result<()> {
+    fn extend(&mut self, values: &Column, bounds: Option<(&Column, &Column)>) -> Result<()> {
+        // a writer that extends an axis with bounds writes new bounds too (SPEC §2.4)
+        let bounds = match (&self.bounds, bounds) {
+            (Some(old), Some((s, e))) => {
+                let (s, e) = check_bounds(&self.name, values, (s.clone(), e.clone()))?;
+                let (mut s0, mut e0) = old.clone();
+                s0.values.append(s.values)?;
+                e0.values.append(e.values)?;
+                Some((s0, e0))
+            }
+            (None, None) => None,
+            (Some(_), None) => return Err(value_err(format!("axis {:?} has bounds: extend it with bounds", self.name))),
+            (None, Some(_)) => return Err(value_err(format!("axis {:?} has no bounds", self.name))),
+        };
         if values.ty != self.values.ty {
             return Err(value_err(format!("axis {:?} has type {}, not {}", self.name, self.values.ty.name(), values.ty.name())));
         }
@@ -85,13 +193,57 @@ impl Axis {
         check_unique(&self.name, &keys)?;
         self.values = new;
         self.values_ref = None;
+        if bounds.is_some() {
+            self.bounds = bounds;
+            self.bounds_ref = None;
+        }
         Ok(())
     }
 
     /// The axis values as a table BLOB payload.
-    pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
-        table::encode(&Table { rows: self.len(), columns: vec![self.values.clone()] }, None)
+    pub(crate) fn bytes(&self, w: &Writer) -> Result<Vec<u8>> {
+        table::encode_for(w, &Table { rows: self.len(), columns: vec![self.values.clone()] }, None)
     }
+
+    /// The bounds table BLOB payload, if the axis has bounds.
+    pub(crate) fn bounds_bytes(&self, w: &Writer) -> Result<Option<Vec<u8>>> {
+        let Some((s, e)) = &self.bounds else { return Ok(None) };
+        Ok(Some(table::encode_for(w, &Table { rows: self.len(), columns: vec![s.clone(), e.clone()] }, None)?))
+    }
+
+    /// The axis's manifest entry.
+    pub(crate) fn to_json(&self) -> Value {
+        let mut m = json!({"name": self.name, "dtype": self.dtype, "sorted": self.sorted, "values": self.values_ref.map_or(Value::Null, Ref::to_json)});
+        if let Some(r) = self.bounds_ref {
+            m["bounds"] = r.to_json();
+        }
+        if !self.attrs.is_empty() {
+            m["attrs"] = Value::Object(self.attrs.clone());
+        }
+        for (k, v) in &self.extra {
+            m[k] = v.clone();
+        }
+        m
+    }
+
+    /// Write the values and bounds BLOBs.
+    pub(crate) fn write(&mut self, w: &Writer) -> Result<()> {
+        self.values_ref = Some(w.write_record(b"BLOB", &self.bytes(w)?)?);
+        self.bounds_ref = self.bounds_bytes(w)?.map(|b| w.write_record(b"BLOB", &b)).transpose()?;
+        Ok(())
+    }
+}
+
+/// Bounds of `values`: no nulls, the values' type, one row per value; named `start`, `end`.
+fn check_bounds(name: &str, values: &Column, (mut s, mut e): (Column, Column)) -> Result<(Column, Column)> {
+    for c in [&s, &e] {
+        if c.ty != values.ty || c.len() != values.len() || c.null_count() > 0 {
+            return Err(value_err(format!("axis {name:?} bounds must be {} non-null {} values", values.len(), values.ty.name())));
+        }
+    }
+    s.name = "start".into();
+    e.name = "end".into();
+    Ok((s, e))
 }
 
 /// Comparable axis values.
@@ -117,9 +269,12 @@ fn axis_keys(c: &Column) -> Result<Vec<AxisKey>> {
 }
 
 fn check_unique(name: &str, keys: &[AxisKey]) -> Result<()> {
+    if keys.iter().any(|x| matches!(x, AxisKey::Float(f) if f.is_nan())) {
+        return Err(value_err(format!("axis {name:?} values must not be NaN")));
+    }
     let mut k: Vec<&AxisKey> = keys.iter().collect();
     k.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    if k.windows(2).any(|w| w[0] == w[1]) || keys.iter().any(|x| matches!(x, AxisKey::Float(f) if f.is_nan())) {
+    if k.windows(2).any(|w| w[0] == w[1]) {
         return Err(value_err(format!("axis {name:?} values must be unique")));
     }
     Ok(())
@@ -138,8 +293,177 @@ fn unravel(mut k: usize, shape: &[usize]) -> Vec<usize> {
     out
 }
 
-pub(crate) fn zstd_i8(v: &[i64]) -> Vec<u8> {
-    codecs::zstd_compress(&vec_to_le(v), 9)
+/// Column names of the coverage table of an array with `k` axes (SPEC §2.5).
+pub(crate) fn coverage_names(k: usize) -> Vec<String> {
+    let mut n = vec!["start_0".to_string(), "stop_0".to_string()];
+    for i in 1..=k {
+        n.push(format!("start_{i}"));
+        n.push(format!("stop_{i}"));
+    }
+    n
+}
+
+/// Column names of a page directory of an array with `k` axes (SPEC §4.6).
+pub(crate) fn directory_names(k: usize) -> Vec<String> {
+    let mut n: Vec<String> = ["chunks_offset", "chunks_length", "slices_offset", "slices_length"].map(String::from).to_vec();
+    n.extend((1..=k).map(|i| format!("n_{i}")));
+    n
+}
+
+/// Column names of a slice index page of an array with `nd` dimensions (SPEC §4.6).
+pub(crate) fn slice_names(nd: usize) -> Vec<String> {
+    let mut n = Vec::with_capacity(3 * nd + 2);
+    for p in ["chunk", "start", "shape"] {
+        n.extend((0..nd).map(|i| format!("{p}_{i}")));
+    }
+    n.push("offset".into());
+    n.push("length".into());
+    n
+}
+
+/// Statistics of an index entry (SPEC §4.6) as three words: the number of valid values (-1
+/// when unknown), then the smallest and largest of them as `scalar_bits` (0 when none).
+pub(crate) type StatWords = [i64; 3];
+pub(crate) const UNKNOWN: StatWords = [-1, 0, 0];
+
+fn scalar_bits(s: Scalar) -> i64 {
+    match s {
+        Scalar::Bool(b) => b as i64,
+        Scalar::Int(i) => i,
+        Scalar::UInt(u) => u as i64,
+        Scalar::Float(f) => f.to_bits() as i64,
+    }
+}
+
+fn bits_scalar(dtype: DType, b: i64) -> Scalar {
+    match dtype {
+        DType::Bool => Scalar::Bool(b != 0),
+        DType::Float32 | DType::Float64 => Scalar::Float(f64::from_bits(b as u64)),
+        DType::UInt8 | DType::UInt16 | DType::UInt32 | DType::UInt64 => Scalar::UInt(b as u64),
+        _ => Scalar::Int(b),
+    }
+}
+
+pub(crate) fn stat_words(valid: usize, min_max: Option<(Scalar, Scalar)>) -> StatWords {
+    match min_max {
+        Some((a, b)) if valid > 0 => [valid as i64, scalar_bits(a), scalar_bits(b)],
+        _ => [0, 0, 0],
+    }
+}
+
+/// The `min`, `max` and `valid` columns of a page, one row per entry of `words`; None when
+/// an entry with a record (`has_record`) has no statistics, as a page has them for every
+/// such entry or not at all.
+fn stat_columns(dtype: DType, words: &[i64], has_record: impl Fn(usize) -> bool) -> Option<Vec<Column>> {
+    let w = words.as_chunks::<3>().0;
+    if w.iter().enumerate().any(|(i, x)| x[0] < 0 && has_record(i)) {
+        return None;
+    }
+    let known = |x: &StatWords| x[0] > 0;
+    let col = |name: &str, j: usize| {
+        let v: Vec<Scalar> = w.iter().map(|x| if known(x) { bits_scalar(dtype, x[j]) } else { Scalar::Int(0) }).collect();
+        let mut c = Column::new(name, table::ColType::Prim(dtype), Values::Prim(Data::from_scalars(dtype, &v)));
+        let validity: Vec<bool> = w.iter().map(known).collect();
+        c.validity = validity.iter().any(|b| !b).then_some(validity);
+        c
+    };
+    let valid = w.iter().map(|x| x[0].max(0)).collect();
+    Some(vec![col("min", 1), col("max", 2), Column::new("valid", table::ColType::Prim(DType::Int64), Values::Prim(Data::Int64(valid)))])
+}
+
+/// The statistics of a decoded page as `StatWords` per row, or None when it has none.
+fn page_stats(t: &Table, dtype: DType) -> Result<Option<Vec<i64>>> {
+    let names = ["min", "max", "valid"];
+    match names.iter().filter(|n| t.column(n).is_some()).count() {
+        0 => return Ok(None),
+        3 => {}
+        _ => bail!("index page has some of the columns min, max and valid but not all"),
+    }
+    let Values::Prim(Data::Int64(valid)) = &table::require(t, "valid", &table::ColType::Prim(DType::Int64))?.values else { unreachable!() };
+    let typed = |n: &str| -> Result<&Column> {
+        let c = t.column(n).unwrap();
+        if c.ty != table::ColType::Prim(dtype) {
+            bail!("index page column {n:?} has type {}, expected {}", c.ty.name(), dtype.name());
+        }
+        Ok(c)
+    };
+    let (lo, hi) = (typed("min")?, typed("max")?);
+    let (Values::Prim(lo_d), Values::Prim(hi_d)) = (&lo.values, &hi.values) else { unreachable!() };
+    let mut out = Vec::with_capacity(3 * t.rows);
+    for (i, &v) in valid.iter().enumerate() {
+        let (a, b) = (lo.is_valid(i), hi.is_valid(i));
+        if v < 0 || a != b || (v > 0) != a {
+            bail!("index page row {i}: valid count {v} doesn't agree with its min and max");
+        }
+        out.extend(if a { [v, scalar_bits(lo_d.scalar(i)), scalar_bits(hi_d.scalar(i))] } else { [0, 0, 0] });
+    }
+    Ok(Some(out))
+}
+
+/// A chunk index page: `offset` and `length` per chunk, from the flat pairs in `c`, and the
+/// statistics in `cs` when every chunk with a record has them.
+pub(crate) fn chunk_page_bytes(c: &[u64], cs: &[i64], dtype: DType, w: &Writer) -> Result<Vec<u8>> {
+    let (o, l): (Vec<u64>, Vec<u64>) = c.as_chunks::<2>().0.iter().map(|x| (x[0], x[1])).unzip();
+    let rows = o.len();
+    let col = |n: &str, v: Vec<u64>| Column::new(n, table::ColType::Prim(DType::UInt64), Values::Prim(Data::UInt64(v)));
+    let mut columns = vec![col("offset", o), col("length", l.clone())];
+    columns.extend(stat_columns(dtype, cs, |i| l[i] != 0).into_iter().flatten());
+    table::encode_for(w, &Table { rows, columns }, None)
+}
+
+/// The flat (offset, length) pairs of a chunk index page, and its statistics (`UNKNOWN`
+/// when it has none).
+pub(crate) fn chunk_page_values(b: &[u8], dtype: DType) -> Result<(Vec<u64>, Vec<i64>)> {
+    let t = table::decode_columns(b, None)?;
+    let u64s = |n: &str| -> Result<Vec<u64>> {
+        match &table::require(&t, n, &table::ColType::Prim(DType::UInt64))?.values {
+            Values::Prim(Data::UInt64(v)) => Ok(v.clone()),
+            _ => unreachable!(),
+        }
+    };
+    let (o, l) = (u64s("offset")?, u64s("length")?);
+    let cs = page_stats(&t, dtype)?.unwrap_or_else(|| UNKNOWN.repeat(t.rows));
+    Ok((o.into_iter().zip(l).flat_map(|(a, b)| [a, b]).collect(), cs))
+}
+
+/// A slice index page from in-memory rows (`Page::rows`).
+pub(crate) fn slice_page_bytes(rows: &[i64], nd: usize, dtype: DType, w: &Writer) -> Result<Vec<u8>> {
+    let wd = 3 * nd + 5;
+    let n = rows.len() / wd;
+    let names = slice_names(nd);
+    let at = |j: usize| if j < 3 * nd { j } else { j + 3 }; // offset and length follow the stats
+    let mut columns: Vec<Column> = names
+        .iter()
+        .enumerate()
+        .map(|(j, name)| {
+            let v = (0..n).map(|i| rows[i * wd + at(j)]).collect();
+            Column::new(name.clone(), table::ColType::Prim(DType::Int64), Values::Prim(Data::Int64(v)))
+        })
+        .collect();
+    let stats: Vec<i64> = (0..n).flat_map(|i| rows[i * wd + 3 * nd..i * wd + 3 * nd + 3].to_vec()).collect();
+    columns.extend(stat_columns(dtype, &stats, |_| true).into_iter().flatten());
+    table::encode_for(w, &Table { rows: n, columns }, None)
+}
+
+/// The in-memory rows of a slice index page.
+pub(crate) fn slice_page_rows(b: &[u8], nd: usize, dtype: DType) -> Result<Vec<i64>> {
+    let t = table::decode_columns(b, None)?;
+    let names = slice_names(nd);
+    let cols = names
+        .iter()
+        .map(|n| match &table::require(&t, n, &table::ColType::Prim(DType::Int64))?.values {
+            Values::Prim(Data::Int64(v)) => Ok(v),
+            _ => unreachable!(),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let stats = page_stats(&t, dtype)?;
+    let mut out = Vec::with_capacity(t.rows * (3 * nd + 5));
+    for i in 0..t.rows {
+        out.extend(cols[..3 * nd].iter().map(|c| c[i]));
+        out.extend_from_slice(stats.as_ref().map_or(&UNKNOWN[..], |s| &s[3 * i..3 * i + 3]));
+        out.extend([cols[3 * nd][i], cols[3 * nd + 1][i]]);
+    }
+    Ok(out)
 }
 
 /// The chunk and slice index of one entry chunk at one level (SPEC §4.6). Writes go to
@@ -151,10 +475,13 @@ pub(crate) struct Page {
     pub(crate) pshape: Vec<usize>,
     /// (offset, length) per chunk over `pshape`.
     pub(crate) c: Vec<u64>,
-    /// Slice rows: chunk coords, box start, box shape, offset, length (3·nd + 2 each),
-    /// sorted by chunk and in write order within one.
+    /// `StatWords` per chunk over `pshape`.
+    pub(crate) cs: Vec<i64>,
+    /// Slice rows: chunk coords, box start, box shape, `StatWords`, offset, length
+    /// (3·nd + 5 each), sorted by chunk and in write order within one.
     pub(crate) rows: Vec<i64>,
     nd: usize,
+    dtype: DType,
     sorted: Option<Vec<usize>>,
     new: Vec<i64>,
     /// coords -> rows in `new` at its last whole-chunk write
@@ -169,7 +496,7 @@ pub(crate) struct Page {
 /// parallel by the source).
 const READ_BATCH: u64 = 64 << 20;
 
-/// Working memory per item, in chunk sizes, as in the reference implementation (measured with
+/// Working memory per item, in chunk sizes (measured with
 /// 15 MB chunks): decoding a chunk and copying out the part asked for; encoding a block with
 /// every candidate pipeline; aggregating and encoding an overview tile.
 const MEM_DECODE: u64 = 3;
@@ -210,7 +537,7 @@ pub struct SliceRef {
 
 impl Page {
     pub(crate) fn width(&self) -> usize {
-        3 * self.nd + 2
+        3 * self.nd + 5
     }
 
     /// Pad `c` when a named axis has grown since the page was written.
@@ -220,16 +547,18 @@ impl Page {
         }
         let n: usize = shape.iter().product();
         let mut c = vec![0u64; 2 * n];
+        let mut cs = UNKNOWN.repeat(n);
         let old_n: usize = self.pshape.iter().product();
         for i in 0..old_n {
             let at = unravel(i, &self.pshape);
             if at.iter().zip(shape).all(|(a, s)| a < s) {
                 let j = ravel(&at, shape);
-                c[2 * j] = self.c[2 * i];
-                c[2 * j + 1] = self.c[2 * i + 1];
+                c[2 * j..2 * j + 2].copy_from_slice(&self.c[2 * i..2 * i + 2]);
+                cs[3 * j..3 * j + 3].copy_from_slice(&self.cs[3 * i..3 * i + 3]);
             }
         }
         self.c = c;
+        self.cs = cs;
         self.pshape = shape.to_vec();
     }
 
@@ -280,10 +609,11 @@ impl Page {
         self.rows.chunks_exact(self.width()).any(|r| r[..nd].iter().zip(coords).all(|(a, &b)| *a == b as i64))
     }
 
-    fn set_chunk(&mut self, coords: &[usize], r: Ref) {
+    fn set_chunk(&mut self, coords: &[usize], r: Ref, st: StatWords) {
         let i = ravel(&coords[1..], &self.pshape);
         self.c[2 * i] = r.offset;
         self.c[2 * i + 1] = r.length;
+        self.cs[3 * i..3 * i + 3].copy_from_slice(&st);
         self.dirty_c = true;
         if !self.rows.is_empty() || !self.new.is_empty() {
             self.cuts.insert(coords.to_vec(), self.new.len() / self.width());
@@ -291,9 +621,10 @@ impl Page {
         }
     }
 
-    fn add_slice(&mut self, coords: &[usize], start: &[usize], shape: &[usize], r: Ref) {
+    fn add_slice(&mut self, coords: &[usize], start: &[usize], shape: &[usize], r: Ref, st: StatWords) {
         self.last.insert(coords.to_vec(), self.new.len() / self.width());
         self.new.extend(coords.iter().chain(start).chain(shape).map(|&x| x as i64));
+        self.new.extend(st);
         self.new.extend([r.offset as i64, r.length as i64]);
         self.dirty_s = true;
     }
@@ -320,9 +651,26 @@ impl Page {
             .map(|r| SliceRef {
                 start: r[nd..2 * nd].iter().map(|&x| x as usize).collect(),
                 shape: r[2 * nd..3 * nd].iter().map(|&x| x as usize).collect(),
-                record: Ref::new(r[3 * nd] as u64, r[3 * nd + 1] as u64),
+                record: Ref::new(r[3 * nd + 3] as u64, r[3 * nd + 4] as u64),
             })
             .collect()
+    }
+
+    /// The value of every element of chunk `coords` with `n` elements, when its statistics
+    /// show it is constant and it has no slices (page must be settled; SPEC §4.6).
+    pub(crate) fn constant(&self, coords: &[usize], n: usize) -> Option<Scalar> {
+        let rest = &coords[1..];
+        if rest.iter().zip(&self.pshape).any(|(c, s)| c >= s) {
+            return None;
+        }
+        let i = ravel(rest, &self.pshape);
+        let st = &self.cs[3 * i..3 * i + 3];
+        let nd = self.nd;
+        (self.c[2 * i + 1] != 0
+            && st[0] == n as i64
+            && st[1] == st[2]
+            && !self.rows.chunks_exact(self.width()).any(|r| r[..nd].iter().zip(coords).all(|(a, &b)| *a == b as i64)))
+        .then(|| bits_scalar(self.dtype, st[1]))
     }
 }
 
@@ -403,7 +751,7 @@ pub enum Decimals {
 pub struct ArraySpec {
     pub dtype: DType,
     /// Named axes in dimension order: name, values, sorted (None: detect).
-    pub axes: Vec<(String, Column, Option<bool>)>,
+    pub axes: Vec<AxisSpec>,
     pub chunks: Vec<usize>,
     /// Default: NaN for floats, none (unwritten values read as 0) otherwise.
     pub fill_value: Option<Scalar>,
@@ -433,7 +781,13 @@ impl ArraySpec {
     }
 
     pub fn axis(mut self, name: &str, values: Column, sorted: Option<bool>) -> ArraySpec {
-        self.axes.push((name.to_string(), values, sorted));
+        self.axes.push(AxisSpec::new(name, values, sorted));
+        self
+    }
+
+    /// A named axis with bounds or attrs.
+    pub fn axis_spec(mut self, a: AxisSpec) -> ArraySpec {
+        self.axes.push(a);
         self
     }
 
@@ -481,6 +835,41 @@ struct Encoded {
     shape: Vec<usize>,
     fill: bool,
     enc: Option<(usize, Vec<u8>)>,
+    /// Smallest and largest valid value (SPEC §1.6), None when there are none.
+    min_max: Option<(Scalar, Scalar)>,
+    /// Number of valid values.
+    valid: usize,
+}
+
+/// Array statistics (SPEC §2.4): None when unknown (not in the manifest), Some(None) when
+/// there are no valid values, Some(Some((min, max))) otherwise.
+pub type Stats = Option<Option<(Scalar, Scalar)>>;
+
+/// A (minimum, maximum) pair.
+type MinMax = (Scalar, Scalar);
+
+/// Array statistics from the manifest; malformed ones are treated as unknown.
+fn read_stats(v: Option<&Value>) -> Stats {
+    let v = v?;
+    match (v.get("min")?, v.get("max")?) {
+        (Value::Null, Value::Null) => Some(None),
+        (a, b) => Some(Some((Scalar::from_json(a).ok()?, Scalar::from_json(b).ok()?))),
+    }
+}
+
+/// The union of two ranges, in the array's dtype.
+fn widen(a: Option<(Scalar, Scalar)>, b: Option<(Scalar, Scalar)>) -> Option<(Scalar, Scalar)> {
+    fn lt(x: Scalar, y: Scalar) -> bool {
+        match (x, y) {
+            (Scalar::Float(_), _) | (_, Scalar::Float(_)) => x.as_f64().total_cmp(&y.as_f64()).is_lt(),
+            _ => x.as_i128() < y.as_i128(),
+        }
+    }
+    match (a, b) {
+        (Some((a0, a1)), Some((b0, b1))) => Some((if lt(b0, a0) { b0 } else { a0 }, if lt(a1, b1) { b1 } else { a1 })),
+        (a, None) => a,
+        (None, b) => b,
+    }
 }
 
 type IrregularTiles = HashMap<usize, (Vec<Vec<usize>>, Vec<i32>, Vec<f64>)>;
@@ -497,6 +886,11 @@ pub struct Array {
     /// Candidate pipelines; None until chosen from the first data written.
     pub pipelines: Option<Vec<Pipeline>>,
     pub codec_selection: Selection,
+    /// The index of the pipeline used when no other applies (None: the last).
+    pub fallback: Option<usize>,
+    /// Pipelines this reader can't decode (SPEC §2.6), by index, with the reason; their
+    /// places in `pipelines` hold `[bytes]`, never used.
+    pub unsupported: BTreeMap<usize, String>,
     /// Overview levels and method.
     pub levels: usize,
     pub overview_method: Option<String>,
@@ -507,6 +901,10 @@ pub struct Array {
     pub attrs: Value,
     /// The array's manifest entry as read or last committed.
     pub meta: Value,
+    /// Bounds on the valid values of level 0.
+    pub stats: Stats,
+    /// Some index entries share a CHNK record (SPEC §4.6): records are placed by the index.
+    pub shared_chunks: bool,
     pub grid: Arc<Grid>,
     /// Threads that decode and encode this array's chunks (1: none); `File::set_workers`
     /// sets it for every array of a file.
@@ -535,10 +933,14 @@ pub struct Array {
 impl Array {
     pub(crate) fn new(name: &str, meta: &Value, grid: Arc<Grid>, src: Arc<dyn Source>) -> Result<Array> {
         let err = |what: &str| format_err(format!("array {name:?}: {what}"));
+        crate::compat::check_requires(meta, false, &format!("array {name:?}"))?;
         let id = meta.get("id").and_then(Value::as_u64).filter(|&i| i <= u16::MAX as u64).ok_or_else(|| err("bad id"))? as u16;
         let dtype = DType::parse(meta.get("dtype").and_then(Value::as_str).ok_or_else(|| err("no dtype"))?)?;
         let fill_json = meta.get("fill_value").cloned().unwrap_or(Value::Null);
         let fill_value = Scalar::from_json(&fill_json)?;
+        if !fill_json.is_null() {
+            fill_value.for_dtype(dtype).map_err(|e| err(&e.to_string()))?;
+        }
         let chunks: Vec<usize> = meta
             .get("chunks")
             .and_then(Value::as_array)
@@ -546,9 +948,16 @@ impl Array {
             .iter()
             .map(|c| c.as_u64().filter(|&c| c > 0).map(|c| c as usize).ok_or_else(|| err("bad chunks")))
             .collect::<Result<_>>()?;
-        let pipelines = match meta.get("pipelines") {
+        let (pipelines, unsupported) = match meta.get("pipelines") {
+            None | Some(Value::Null) => (None, BTreeMap::new()),
+            p => {
+                let (p, bad) = codecs::read_pipelines(p, dtype).map_err(|e| err(&e.to_string()))?;
+                (Some(p), bad)
+            }
+        };
+        let fallback = match meta.get("fallback") {
             None | Some(Value::Null) => None,
-            p => Some(pipelines_from_json(p)?),
+            v => Some(v.and_then(Value::as_u64).ok_or_else(|| err("bad fallback"))? as usize),
         };
         let codec_selection = Selection::parse(meta.get("codec_selection").and_then(Value::as_str).unwrap_or("ranked"))?;
         let overview = match meta.get("overview") {
@@ -576,8 +985,15 @@ impl Array {
             }
             _ => Vec::new(),
         };
+        let max = crate::container::limits().chunk_bytes;
+        if chunks.iter().try_fold(dtype.size(), |a, &c| a.checked_mul(c)).is_none_or(|n| n > max) {
+            return Err(err(&format!("chunks {chunks:?} exceed the limit of {max} bytes")));
+        }
+        if levels > grid.levels() || index_refs.len() > levels + 1 {
+            return Err(err("more overview levels than the grid has"));
+        }
         let lv = (0..=levels).map(|l| Level { index_ref: index_refs.get(l).copied().flatten(), ..Default::default() }).collect();
-        Ok(Array {
+        let a = Array {
             name: name.to_string(),
             id,
             dtype,
@@ -586,6 +1002,8 @@ impl Array {
             chunks,
             pipelines,
             codec_selection,
+            fallback,
+            unsupported,
             levels,
             overview_method,
             overview,
@@ -593,6 +1011,8 @@ impl Array {
             n_entries,
             attrs: meta.get("attrs").cloned().unwrap_or(Value::Object(Default::default())),
             meta: meta.clone(),
+            stats: read_stats(meta.get("stats")),
+            shared_chunks: meta.get("shared_chunks").and_then(Value::as_bool).unwrap_or(false),
             grid,
             catalog_ref: Ref::opt(meta, "catalog")?,
             coverage_ref: Ref::opt(meta, "coverage")?,
@@ -609,7 +1029,39 @@ impl Array {
             dirty: BTreeMap::new(),
             sliced: BTreeSet::new(),
             wrote: None,
-        })
+        };
+        a.check_loaded(meta)?;
+        Ok(a)
+    }
+
+    /// Check what an array read from a file says about its shape against what it follows from
+    /// (SPEC §2.4, §6.3): the axes, the grid and the catalog's row count.
+    fn check_loaded(&self, meta: &Value) -> Result<()> {
+        let err = |what: String| format_err(format!("array {:?}: {what}", self.name));
+        let shape = self.shape(0);
+        let given: Option<Vec<usize>> =
+            meta.get("shape").and_then(Value::as_array).and_then(|s| s.iter().map(|x| x.as_u64().map(|x| x as usize)).collect());
+        if given.as_ref() != Some(&shape) {
+            return Err(err(format!("shape {} doesn't match the axes and grid ({shape:?})", meta.get("shape").unwrap_or(&Value::Null))));
+        }
+        if let Some(d) = meta.get("dims")
+            && d != &json!(self.dims())
+        {
+            return Err(err(format!("dims {d} don't match the axes and grid")));
+        }
+        let rows = match self.catalog_ref {
+            Some(r) => table::read_header(&read_record(&*self.src, r)?)?.rows,
+            None => 0,
+        };
+        if rows != self.n_entries {
+            return Err(err(format!("{} entries but {rows} catalog rows", self.n_entries)));
+        }
+        // a page holds every axis and spatial chunk of an entry chunk: bound its size
+        let per_page = self.n_chunks(0)[1..].iter().try_fold(1usize, |a, &n| a.checked_mul(n));
+        if per_page.is_none_or(|n| n > MAX_PAGE_CHUNKS) {
+            return Err(err(format!("more than {MAX_PAGE_CHUNKS} chunks per entry chunk")));
+        }
+        Ok(())
     }
 
     /// A new, empty array of a file open for writing.
@@ -618,25 +1070,34 @@ impl Array {
         let nd = 1 + spec.axes.len() + spatial.len();
         if spec.chunks.len() != nd {
             let mut dims = vec!["entry".to_string()];
-            dims.extend(spec.axes.iter().map(|a| a.0.clone()));
+            dims.extend(spec.axes.iter().map(|a| a.name.clone()));
             dims.extend(spatial.iter().map(|s| s.to_string()));
             return Err(value_err(format!("chunks must have {nd} values for dims ({})", dims.join(", "))));
         }
         if spec.chunks.contains(&0) {
             return Err(value_err("chunk sizes must be positive"));
         }
+        let max = crate::container::limits().chunk_bytes;
+        if spec.chunks.iter().try_fold(spec.dtype.size(), |a, &c| a.checked_mul(c)).is_none_or(|n| n > max) {
+            return Err(value_err(format!("chunks {:?} exceed the reader limit of {max} bytes", spec.chunks)));
+        }
+        let lens = spec.axes.iter().map(|a| a.values.len()).chain(grid.spatial_shape(0));
+        let per_page = lens.zip(&spec.chunks[1..]).try_fold(1usize, |a, (n, c)| a.checked_mul(n.div_ceil(*c).max(1)));
+        if per_page.is_none_or(|n| n > MAX_PAGE_CHUNKS) {
+            return Err(value_err(format!("more than {MAX_PAGE_CHUNKS} chunks per entry chunk: use larger chunks")));
+        }
+        crate::compat::check_name("array", name)?;
         let mut seen = HashSet::new();
-        for (a, _, _) in &spec.axes {
-            if a == "entry" || spatial.contains(&a.as_str()) {
-                return Err(value_err("axis names must differ from 'entry' and the spatial dims"));
-            }
+        for AxisSpec { name: a, .. } in &spec.axes {
+            crate::compat::check_axis_name(a)?;
             if !seen.insert(a.clone()) {
                 return Err(value_err(format!("axis {a:?} given twice")));
             }
         }
-        let fill = spec.fill_value.or_else(|| spec.dtype.is_float().then_some(Scalar::Float(f64::NAN)));
+        let fill = spec.fill_value.map(|f| f.for_dtype(spec.dtype)).transpose()?;
+        let fill = fill.or_else(|| spec.dtype.is_float().then_some(Scalar::Float(f64::NAN)));
         let levels = match spec.overview {
-            Some(_) => spec.overview_levels.map_or(grid.levels(), |l| l.min(grid.levels())),
+            Some(_) => spec.overview_levels.map_or(grid.default_levels(), |l| l.min(grid.levels())),
             None => 0,
         };
         let mut ov = Map::new();
@@ -653,9 +1114,9 @@ impl Array {
             }
             _ => {}
         }
-        let axes = spec.axes.into_iter().map(|(n, v, s)| Axis::new(&n, v, s)).collect::<Result<Vec<_>>>()?;
-        if spec.pipelines.as_ref().is_some_and(Vec::is_empty) {
-            return Err(value_err("pipelines must not be empty"));
+        let axes = spec.axes.into_iter().map(Axis::new).collect::<Result<Vec<_>>>()?;
+        if let Some(p) = &spec.pipelines {
+            codecs::validate_all(p, spec.dtype, None)?;
         }
         let fill_json = fill.map_or(Value::Null, Scalar::to_json);
         let mut a = Array {
@@ -667,6 +1128,8 @@ impl Array {
             chunks: spec.chunks,
             pipelines: spec.pipelines,
             codec_selection: spec.codec_selection,
+            fallback: None,
+            unsupported: BTreeMap::new(),
             levels,
             overview_method: spec.overview.map(|m| m.name().to_string()),
             overview: ov,
@@ -674,6 +1137,8 @@ impl Array {
             n_entries: 0,
             attrs: spec.attrs,
             meta: Value::Null,
+            stats: Some(None),
+            shared_chunks: false,
             grid,
             src: w.clone(),
             writer: Some(w),
@@ -698,11 +1163,14 @@ impl Array {
 
     /// Make an array read from a file writable through `w` (open for appending).
     pub(crate) fn attach(&mut self, w: Arc<Writer>) -> Result<()> {
+        if let Some((i, why)) = self.unsupported.iter().next() {
+            return Err(value_err(format!("array {:?} can't be written: pipeline {i} is unsupported ({why})", self.name)));
+        }
         self.catalog = Some(self.catalog()?);
         let lens: Vec<usize> = self.axes.iter().map(Axis::len).collect();
         self.cov = Some(match self.coverage_ref {
             Some(r) => {
-                let v: Vec<i64> = vec_from_le(&zstd_decompress(&read_record(&*self.src, r)?)?);
+                let v = table::decode_i64(&read_record(&*self.src, r)?, &coverage_names(self.k()))?;
                 coverage::decode(&v, self.n_entries, &lens).map_err(|e| format_err(format!("array {:?}: {e}", self.name)))?
             }
             None => vec![Vec::new(); self.n_entries],
@@ -711,7 +1179,7 @@ impl Array {
         let nothing = !self.has_data()?;
         self.provisional = self.dtype.is_float()
             && nothing
-            && self.pipelines.as_ref() == Some(&codecs::default_pipelines(self.dtype, self.delta_axis(), None));
+            && self.pipelines.as_ref() == Some(&codecs::default_pipelines(self.dtype, self.delta_axis(), None, w.core_only()));
         self.auto_decimals = nothing && wants_decimals(self.dtype, &self.overview) && !self.overview.contains_key("decimals");
         self.src = w.clone();
         self.writer = Some(w);
@@ -774,7 +1242,7 @@ impl Array {
             return Ok(coverage::encode(&c[..self.n_entries]).chunks_exact(w).map(<[i64]>::to_vec).collect());
         }
         let Some(r) = self.coverage_ref else { return Ok(Vec::new()) };
-        let v: Vec<i64> = vec_from_le(&zstd_decompress(&read_record(&*self.src, r)?)?);
+        let v = table::decode_i64(&read_record(&*self.src, r)?, &coverage_names(self.k()))?;
         if !v.len().is_multiple_of(w) {
             bail!("array {:?}: coverage has {} values, not a multiple of {w}", self.name, v.len());
         }
@@ -814,16 +1282,26 @@ impl Array {
         self.n_chunks(level)[1..].to_vec()
     }
 
-    fn load_dir(&self, l: &mut Level) -> Result<Arc<Vec<i64>>> {
+    fn load_dir(&self, l: &mut Level, level: usize) -> Result<Arc<Vec<i64>>> {
         if let Some(d) = &l.dir {
             return Ok(d.clone());
         }
         let d = match l.index_ref {
-            Some(r) => vec_from_le(&zstd_decompress(&read_record(&*self.src, r)?)?),
+            Some(r) => table::decode_i64(&read_record(&*self.src, r)?, &directory_names(self.k()))?,
             None => Vec::new(),
         };
         if d.len() % (4 + self.k()) != 0 {
             bail!("array {:?}: page directory has a partial row", self.name);
+        }
+        // no more rows than entry chunks, and axis chunk counts within the axes (SPEC §6.3)
+        let n = self.n_chunks(level);
+        if d.len() / (4 + self.k()) > n[0] {
+            bail!("array {:?}: page directory has more rows than entry chunks", self.name);
+        }
+        for row in d.chunks_exact(4 + self.k()) {
+            if row[..4].iter().any(|&x| x < 0) || row[4..].iter().zip(&n[1..]).any(|(&c, &m)| c < 0 || c as usize > m) {
+                bail!("array {:?}: page directory row out of range", self.name);
+            }
         }
         let d = Arc::new(d);
         l.dir = Some(d.clone());
@@ -833,7 +1311,7 @@ impl Array {
     /// The page directory of `level`: rows of chunk page ref, slice page ref, axis counts.
     pub(crate) fn directory(&self, level: usize) -> Result<Arc<Vec<i64>>> {
         let mut lv = self.lv.lock().unwrap();
-        self.load_dir(&mut lv[level])
+        self.load_dir(&mut lv[level], level)
     }
 
     fn load_page(&self, l: &mut Level, level: usize, e: usize) -> Result<()> {
@@ -843,13 +1321,15 @@ impl Array {
         let k = self.k();
         let nd = self.chunks.len();
         let shape = self.page_shape(level);
-        let d = self.load_dir(l)?;
+        let d = self.load_dir(l, level)?;
         let row = d.chunks_exact(4 + k).nth(e);
         let mut page = Page {
             pshape: shape.clone(),
             c: vec![0; 2 * shape.iter().product::<usize>()],
+            cs: UNKNOWN.repeat(shape.iter().product::<usize>()),
             rows: Vec::new(),
             nd,
+            dtype: self.dtype,
             sorted: None,
             new: Vec::new(),
             cuts: HashMap::new(),
@@ -860,21 +1340,41 @@ impl Array {
         if let Some(row) = row {
             if row[1] != 0 {
                 page.pshape = row[4..].iter().map(|&x| x.max(0) as usize).chain(shape[k..].iter().copied()).collect();
-                let c: Vec<u64> = vec_from_le(&zstd_decompress(&read_record(&*self.src, Ref::new(row[0] as u64, row[1] as u64))?)?);
+                let (c, cs) = chunk_page_values(&read_record(&*self.src, Ref::new(row[0] as u64, row[1] as u64))?, self.dtype)?;
                 if c.len() != 2 * page.pshape.iter().product::<usize>() {
                     bail!("array {:?}: chunk page has {} values for shape {:?}", self.name, c.len(), page.pshape);
                 }
                 page.c = c;
+                page.cs = cs;
             }
             if row[3] != 0 {
-                let rows: Vec<i64> = vec_from_le(&zstd_decompress(&read_record(&*self.src, Ref::new(row[2] as u64, row[3] as u64))?)?);
-                if !rows.len().is_multiple_of(3 * nd + 2) {
-                    bail!("array {:?}: slice page has a partial row", self.name);
-                }
-                page.rows = rows;
+                page.rows = slice_page_rows(&read_record(&*self.src, Ref::new(row[2] as u64, row[3] as u64))?, nd, self.dtype)?;
+                self.check_slice_rows(&page.rows, level, e)?;
             }
         }
         l.pages.insert(e, page);
+        Ok(())
+    }
+
+    /// Check slice index rows read from a file (SPEC §6.3): each chunk lies in entry chunk
+    /// `e` and the chunk grid, each box in its chunk, and each ref is not negative.
+    fn check_slice_rows(&self, rows: &[i64], level: usize, e: usize) -> Result<()> {
+        let nd = self.chunks.len();
+        let n = self.n_chunks(level);
+        for r in rows.chunks_exact(3 * nd + 5) {
+            let inside = r[0] == e as i64 && r[..nd].iter().zip(&n).all(|(&c, &m)| c >= 0 && (c as usize) < m);
+            let ok = inside && r[3 * nd + 3] >= 0 && r[3 * nd + 4] >= 0 && {
+                let coords: Vec<usize> = r[..nd].iter().map(|&c| c as usize).collect();
+                let cs = self.chunk_shape(&coords, level);
+                (0..nd).all(|a| {
+                    let (s0, len) = (r[nd + a], r[2 * nd + a]);
+                    s0 >= 0 && len >= 0 && s0.checked_add(len).is_some_and(|x| x as usize <= cs[a])
+                })
+            };
+            if !ok {
+                bail!("array {:?}: slice index row out of range", self.name);
+            }
+        }
         Ok(())
     }
 
@@ -898,7 +1398,109 @@ impl Array {
         self.with_page(level, coords[0], true, |p| (p.chunk(&coords[1..]), p.slices(coords)))
     }
 
+    /// The range of the valid values of `level`, or of the entry chunk holding entry `entry`,
+    /// from the statistics of its index pages (SPEC §4.6), without reading data: None when a
+    /// page has none, Some(None) when there are no valid values. Overwritten data can make it
+    /// wider than the data until a compaction merges the slices.
+    pub fn index_range(&self, level: usize, entry: Option<usize>) -> Result<Stats> {
+        if level > self.levels {
+            return Err(value_err(format!("array {:?} has {} overview levels", self.name, self.levels)));
+        }
+        let n_e = self.n_chunks(level)[0];
+        let es: Vec<usize> = match entry {
+            Some(e) if e / self.chunks[0] < n_e => vec![e / self.chunks[0]],
+            Some(e) => return Err(value_err(format!("entry {e} out of range"))),
+            None => (0..n_e).collect(),
+        };
+        let dtype = self.dtype;
+        let mut range = None;
+        for e in es {
+            let r = self.with_page(level, e, true, |p| -> Option<Option<(Scalar, Scalar)>> {
+                let chunks = p.c.as_chunks::<2>().0.iter().zip(p.cs.as_chunks::<3>().0).filter(|(c, _)| c[1] != 0).map(|(_, s)| *s);
+                let w = p.width();
+                let slices = p.rows.chunks_exact(w).map(|r| [r[w - 5], r[w - 4], r[w - 3]]);
+                let mut range = None;
+                for s in chunks.chain(slices) {
+                    if s[0] < 0 {
+                        return None;
+                    }
+                    if s[0] > 0 {
+                        range = widen(range, Some((bits_scalar(dtype, s[1]), bits_scalar(dtype, s[2]))));
+                    }
+                }
+                Some(range)
+            })?;
+            match r {
+                None => return Ok(None),
+                Some(r) => range = widen(range, r),
+            }
+        }
+        Ok(Some(range))
+    }
+
+    /// The chunks of `level` (all entry chunks, or the one holding `entry`) that may hold
+    /// valid values in `lo..=hi`, from the statistics of the index pages (SPEC §4.6): the
+    /// others can be skipped by a query on values. None when a page has no statistics.
+    pub fn chunks_meeting_range(&self, level: usize, entry: Option<usize>, lo: f64, hi: f64) -> Result<Option<Vec<Vec<usize>>>> {
+        if level > self.levels {
+            return Err(value_err(format!("array {:?} has {} overview levels", self.name, self.levels)));
+        }
+        let n_e = self.n_chunks(level)[0];
+        let es: Vec<usize> = match entry {
+            Some(e) if e / self.chunks[0] < n_e => vec![e / self.chunks[0]],
+            Some(e) => return Err(value_err(format!("entry {e} out of range"))),
+            None => (0..n_e).collect(),
+        };
+        let dtype = self.dtype;
+        let meets = |s: &[i64]| s[0] > 0 && bits_scalar(dtype, s[1]).as_f64() <= hi && bits_scalar(dtype, s[2]).as_f64() >= lo;
+        let mut out = Vec::new();
+        for e in es {
+            let got = self.with_page(level, e, true, |p| -> Option<Vec<Vec<usize>>> {
+                let w = p.width();
+                let nd = self.chunks.len();
+                let mut hits = std::collections::BTreeSet::new();
+                for (i, (c, st)) in p.c.as_chunks::<2>().0.iter().zip(p.cs.as_chunks::<3>().0).enumerate() {
+                    if c[1] != 0 {
+                        if st[0] < 0 {
+                            return None;
+                        }
+                        if meets(st) {
+                            hits.insert(unravel(i, &p.pshape));
+                        }
+                    }
+                }
+                for r in p.rows.chunks_exact(w) {
+                    if r[w - 5] < 0 {
+                        return None;
+                    }
+                    if meets(&r[w - 5..w - 2]) {
+                        hits.insert(r[1..nd].iter().map(|&x| x as usize).collect());
+                    }
+                }
+                Some(hits.into_iter().map(|rest| std::iter::once(e).chain(rest).collect()).collect())
+            })?;
+            match got {
+                None => return Ok(None),
+                Some(v) => out.extend(v),
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// `chunk_records`, with the value of a constant chunk (SPEC §4.6), whose record is then
+    /// left out: it needn't be read.
+    pub(crate) fn records(&self, coords: &[usize], level: usize) -> Result<(Option<Ref>, Vec<SliceRef>, Option<Scalar>)> {
+        let n = self.chunk_shape(coords, level).iter().product();
+        self.with_page(level, coords[0], true, |p| match p.constant(coords, n) {
+            Some(v) => (None, Vec::new(), Some(v)),
+            None => (p.chunk(&coords[1..]), p.slices(coords), None),
+        })
+    }
+
     fn pipeline(&self, i: usize) -> Result<&Pipeline> {
+        if let Some(why) = self.unsupported.get(&i) {
+            return Err(format_err(format!("array {:?}: pipeline {i} uses a step this reader doesn't support: {why}", self.name)));
+        }
         self.pipelines.as_ref().and_then(|p| p.get(i)).ok_or_else(|| format_err(format!("array {:?}: no pipeline {i}", self.name)))
     }
 
@@ -909,36 +1511,47 @@ impl Array {
         if coords.len() != self.chunks.len() {
             return Err(value_err("wrong number of chunk coordinates"));
         }
-        let (base, slices) = self.chunk_records(coords, level)?;
-        self.assemble(coords, level, base, &slices)
+        let (base, slices, constant) = self.records(coords, level)?;
+        self.assemble(coords, level, base, &slices, constant)
     }
 
     fn check_key(&self, key: &crate::container::ChunkKey, coords: &[usize], level: usize, what: &str) -> Result<()> {
+        // a shared CHNK record carries the key of one of the chunks that use it
+        let shared = self.shared_chunks && what == "chunk";
         if key.array_id != self.id
             || key.level as usize != level
             || key.coords.len() != coords.len()
-            || key.coords.iter().zip(coords).any(|(a, &b)| *a as usize != b)
+            || (!shared && key.coords.iter().zip(coords).any(|(a, &b)| *a as usize != b))
         {
             bail!("{what} key mismatch at {coords:?}");
         }
         Ok(())
     }
 
-    pub(crate) fn assemble(&self, coords: &[usize], level: usize, base: Option<Ref>, slices: &[SliceRef]) -> Result<NdArray> {
+    /// Chunk `coords` from its records: `constant` (else fill) where it has no CHNK record.
+    pub(crate) fn assemble(
+        &self,
+        coords: &[usize],
+        level: usize,
+        base: Option<Ref>,
+        slices: &[SliceRef],
+        constant: Option<Scalar>,
+    ) -> Result<NdArray> {
         let shape = self.chunk_shape(coords, level);
         let mut out = match base {
             Some(r) => {
-                let payload = read_record(&*self.src, r)?;
+                let payload = read_typed(&*self.src, r, b"CHNK")?;
                 let (key, pidx, data) = parse_chunk_payload(&payload)?;
                 self.check_key(&key, coords, level, "chunk")?;
                 NdArray::new(shape.clone(), decode(data, self.pipeline(pidx)?, self.dtype, &shape)?)?
             }
-            None => NdArray::full(self.dtype, &shape, self.fill_value),
+            None => NdArray::full(self.dtype, &shape, constant.unwrap_or(self.fill_value)),
         };
         for s in slices {
-            let payload = read_record(&*self.src, s.record)?;
+            let payload = read_typed(&*self.src, s.record, b"SLCE")?;
             let sp = parse_slice_payload(&payload)?;
             self.check_key(&sp.key, coords, level, "slice")?;
+            sp.check_box(&shape)?;
             let b = NdArray::new(sp.box_shape.clone(), decode(sp.data, self.pipeline(sp.pipeline)?, self.dtype, &sp.box_shape)?)?;
             out.paste(&b, &sp.box_start)?;
         }
@@ -948,6 +1561,7 @@ impl Array {
     /// `region` ((start, stop) per axis) of chunk `coords`: its CHNK record (or fill) with the
     /// parts of its SLCE records inside the region applied. Filters are undone only where the
     /// region needs them (see `codecs::decode_box`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn assemble_box(
         &self,
         src: &dyn Source,
@@ -955,29 +1569,25 @@ impl Array {
         level: usize,
         base: Option<Ref>,
         slices: &[SliceRef],
+        constant: Option<Scalar>,
         region: &[(usize, usize)],
     ) -> Result<NdArray> {
         let shape: Vec<usize> = region.iter().map(|r| r.1 - r.0).collect();
         let cshape = self.chunk_shape(coords, level);
         let mut out = match base {
             Some(r) => {
-                let payload = read_record(src, r)?;
+                let payload = read_typed(src, r, b"CHNK")?;
                 let (key, pidx, data) = parse_chunk_payload(&payload)?;
                 self.check_key(&key, coords, level, "chunk")?;
                 decode_box(data, self.pipeline(pidx)?, self.dtype, &cshape, region)?
             }
-            None => NdArray::full(self.dtype, &shape, self.fill_value),
+            None => NdArray::full(self.dtype, &shape, constant.unwrap_or(self.fill_value)),
         };
         for s in slices {
-            let payload = read_record(src, s.record)?;
+            let payload = read_typed(src, s.record, b"SLCE")?;
             let sp = parse_slice_payload(&payload)?;
             self.check_key(&sp.key, coords, level, "slice")?;
-            if sp.box_start.len() != region.len() || sp.box_shape.len() != region.len() {
-                bail!("slice box has {} dimensions, expected {}", sp.box_start.len(), region.len());
-            }
-            if (0..region.len()).any(|a| sp.box_start[a] + sp.box_shape[a] > cshape[a]) {
-                bail!("slice box {:?} at {:?} outside chunk shape {cshape:?}", sp.box_shape, sp.box_start);
-            }
+            sp.check_box(&cshape)?;
             // the overlap of the slice and the region, relative to the slice
             let sub: Vec<(usize, usize)> = (0..region.len())
                 .map(|a| {
@@ -1046,15 +1656,15 @@ impl Array {
             coords.push(lo / c);
             region.push((lo % c, hi % c + 1));
         }
-        let (base, slices) = self.chunk_records(&coords, level)?;
+        let (base, slices, constant) = self.records(&coords, level)?;
         let out = if self.src.remote() && base.is_some() as usize + slices.len() > 1 {
             // the chunk's records in one merged request
             let refs: Vec<Ref> = item_refs(base, &slices).collect();
             let got = self.src.read_many(&refs)?;
             let got = Fetched { got: refs.into_iter().zip(got).collect(), inner: &*self.src };
-            self.assemble_box(&got, &coords, level, base, &slices, &region)?
+            self.assemble_box(&got, &coords, level, base, &slices, None, &region)?
         } else {
-            self.assemble_box(&*self.src, &coords, level, base, &slices, &region)?
+            self.assemble_box(&*self.src, &coords, level, base, &slices, constant, &region)?
         };
         Ok(Some(out))
     }
@@ -1129,15 +1739,15 @@ impl Array {
         // on the workers; chunks write disjoint positions, as positions in `out` are distinct
         let shared = SharedOut::new(out_shape, out);
         // records read ahead (remote sources): the chunk's, then its slices'
-        type Item = (Vec<usize>, Option<Ref>, Vec<SliceRef>, Vec<usize>, Option<Vec<Vec<u8>>>);
-        let decode = |(coords, base, slices, at, pre): Item| {
+        type Item = (Vec<usize>, Option<Ref>, Vec<SliceRef>, Option<Scalar>, Vec<usize>, Option<Vec<Vec<u8>>>);
+        let decode = |(coords, base, slices, constant, at, pre): Item| {
             let region: Vec<(usize, usize)> = (0..nd).map(|a| per_axis[a][at[a]].3).collect();
             let part = match pre {
                 Some(got) => {
                     let got = Fetched { got: item_refs(base, &slices).zip(got).collect(), inner: &*self.src };
-                    self.assemble_box(&got, &coords, level, base, &slices, &region)?
+                    self.assemble_box(&got, &coords, level, base, &slices, constant, &region)?
                 }
-                None => self.assemble_box(&*self.src, &coords, level, base, &slices, &region)?,
+                None => self.assemble_box(&*self.src, &coords, level, base, &slices, constant, &region)?,
             };
             let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].2.clone()).collect();
             let outpos: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].1.clone()).collect();
@@ -1150,7 +1760,7 @@ impl Array {
             let refs: Vec<Ref> = batch.iter().flat_map(|it| item_refs(it.1, &it.2)).collect();
             let mut got = self.src.read_many(&refs)?.into_iter();
             for mut it in batch.drain(..) {
-                it.4 = Some(got.by_ref().take(usize::from(it.1.is_some()) + it.2.len()).collect());
+                it.5 = Some(got.by_ref().take(usize::from(it.1.is_some()) + it.2.len()).collect());
                 push(it)?;
             }
             Ok(())
@@ -1169,17 +1779,17 @@ impl Array {
                 let (mut batch, mut bytes) = (Vec::new(), 0u64);
                 loop {
                     let coords: Vec<usize> = (0..nd).map(|a| per_axis[a][odo[a]].0).collect();
-                    let (base, slices) = self.chunk_records(&coords, level)?;
+                    let (base, slices, constant) = self.records(&coords, level)?;
                     let empty = base.is_none() && slices.is_empty();
                     if remote && !empty {
                         bytes += item_refs(base, &slices).map(|r| r.length).sum::<u64>();
-                        batch.push((coords, base, slices, odo.clone(), None));
+                        batch.push((coords, base, slices, None, odo.clone(), None));
                         if bytes >= cap {
                             flush(&mut batch, push)?;
                             bytes = 0;
                         }
-                    } else if !empty || !prefilled {
-                        push((coords, base, slices, odo.clone(), None))?;
+                    } else if !empty || !prefilled || constant.is_some() {
+                        push((coords, base, slices, constant, odo.clone(), None))?;
                     }
                     let mut a = nd;
                     loop {
@@ -1220,11 +1830,9 @@ impl Array {
         if cur.rows > 0 && cur.names() != catalog.names() {
             return Err(value_err(format!("catalog columns {:?} != {:?}", catalog.names(), cur.names())));
         }
-        let mut clash: Vec<&str> = catalog.names().into_iter().filter(|c| self.axes.iter().any(|a| a.name == *c)).collect();
-        if !clash.is_empty() {
-            clash.sort();
-            return Err(value_err(format!("catalog columns {clash:?} are axes of {:?}", self.name)));
-        }
+        // catalogs are append-only (SPEC §2.4): the same columns, rows only added
+        let axes: Vec<&str> = self.axes.iter().map(|a| a.name.as_str()).collect();
+        crate::compat::check_catalog_names(catalog.names(), &axes)?;
         if let Some(d) = data {
             let mut exp = vec![n];
             exp.extend(&self.shape(0)[1..]);
@@ -1237,7 +1845,7 @@ impl Array {
         let mut payload = Vec::new();
         payload.extend_from_slice(&self.id.to_le_bytes());
         payload.extend_from_slice(&(start as u64).to_le_bytes());
-        payload.extend(table::encode(catalog, None)?);
+        payload.extend(table::encode_for(self.writer()?, catalog, None)?);
         self.writer()?.write_record(b"CATL", &payload)?;
         self.catalog = Some(if cur.rows > 0 { Table::concat(&[cur, catalog.clone()])? } else { catalog.clone() });
         self.n_entries += n;
@@ -1302,13 +1910,44 @@ impl Array {
     /// Append values to an axis: later values for a sorted axis, new unique values for a
     /// categorical one. New positions read as fill until written.
     pub fn extend_axis(&mut self, name: &str, values: &Column) -> Result<()> {
+        self.extend_axis_with_bounds(name, values, None)
+    }
+
+    /// `extend_axis` for an axis with bounds: `(start, end)` of each new value.
+    pub fn extend_axis_with_bounds(&mut self, name: &str, values: &Column, bounds: Option<(&Column, &Column)>) -> Result<()> {
         self.writer()?;
         let Some(a) = self.axes.iter_mut().find(|a| a.name == name) else {
             return Err(value_err(format!("array {:?} has no axis {name:?}", self.name)));
         };
-        a.extend(values)?;
+        a.extend(values, bounds)?;
         self.schema_written = false;
         self.ensure_schema(None)
+    }
+
+    /// Append a pipeline (SPEC §5): chunks written later may use it; the pipelines already
+    /// listed keep their places. With `make_fallback`, it becomes the fallback; otherwise
+    /// the fallback stays the pipeline it was. Returns the new pipeline's index.
+    pub fn append_pipeline(&mut self, p: Pipeline, make_fallback: bool) -> Result<usize> {
+        self.writer()?;
+        let Some(ps) = self.pipelines.as_ref() else {
+            return Err(value_err(format!("array {:?} has no pipelines yet; give them when creating it", self.name)));
+        };
+        let mut ps = ps.clone();
+        let old = self.fallback();
+        ps.push(p);
+        let fallback = if make_fallback { None } else { Some(old) };
+        codecs::validate_all(&ps, self.dtype, fallback)?;
+        self.fallback = fallback.filter(|&f| f != ps.len() - 1);
+        self.pipelines = Some(ps);
+        self.provisional = false;
+        self.schema_written = false;
+        self.ensure_schema(None)?;
+        Ok(self.pipelines.as_ref().unwrap().len() - 1)
+    }
+
+    /// The pipeline used when no other applies (SPEC §5).
+    pub(crate) fn fallback(&self) -> usize {
+        self.fallback.unwrap_or_else(|| self.pipelines.as_ref().map_or(0, |p| p.len().saturating_sub(1)))
     }
 
     fn has_data(&mut self) -> Result<bool> {
@@ -1349,7 +1988,8 @@ impl Array {
         });
         let mut changed = !self.schema_written;
         if self.pipelines.is_none() || repick {
-            let chosen = codecs::default_pipelines(self.dtype, self.delta_axis(), s.as_ref());
+            let core = self.writer()?.core_only();
+            let chosen = codecs::default_pipelines(self.dtype, self.delta_axis(), s.as_ref(), core);
             self.provisional = s.is_none() && self.dtype.is_float();
             changed |= self.pipelines.as_ref() != Some(&chosen);
             self.pipelines = Some(chosen);
@@ -1363,13 +2003,14 @@ impl Array {
         if !changed {
             return Ok(());
         }
-        for p in self.pipelines.as_ref().unwrap() {
-            codecs::validate(p)?;
-        }
+        let f = codecs::validate_all(self.pipelines.as_ref().unwrap(), self.dtype, self.fallback)?;
         let w = self.writer()?.clone();
+        if w.core_only() && codecs::uses_extension(&self.pipelines.as_ref().unwrap()[f]) {
+            return Err(value_err(format!("array {:?}: a core-only writer needs a fallback pipeline without pcodec", self.name)));
+        }
         for a in &mut self.axes {
             if a.values_ref.is_none() {
-                a.values_ref = Some(w.write_record(b"BLOB", &a.bytes()?)?);
+                a.values_ref = Some(w.write_record(b"BLOB", &a.bytes(&w)?)?);
             }
         }
         let mut m = self.meta_json(true);
@@ -1391,6 +2032,13 @@ impl Array {
     }
 
     /// Validity per value: not fill, not NaN, and on a valid cell.
+    /// The statistics of whole chunk `coords` (SPEC §4.6).
+    pub(crate) fn chunk_stats(&self, block: &NdArray, coords: &[usize], level: usize) -> Result<StatWords> {
+        let origin: Vec<usize> = self.chunk_bounds(coords, level).iter().map(|b| b.0).collect();
+        let m = self.valid_mask(block, &origin, level)?;
+        Ok(stat_words(m.iter().filter(|&&b| b).count(), block.data.min_max(Some(&m))))
+    }
+
     fn valid_mask(&self, block: &NdArray, start: &[usize], level: usize) -> Result<Vec<bool>> {
         let mut v = block.data.valid(self.fill());
         if let Some(m) = self.spatial_mask(&block.shape, start, level)?
@@ -1480,18 +2128,26 @@ impl Array {
         self.apply_mask(&mut block, &origin, level)?;
         let fill = self.is_all_fill(&block);
         let pipelines = self.pipelines.as_deref().ok_or_else(|| format_err("no pipelines chosen"))?;
+        let core = self.writer.as_ref().is_some_and(|w| w.core_only());
         let enc = match &box_start {
             None if fill => None,
-            None => Some(encode_best(&block.data, &block.shape, pipelines, self.codec_selection)?),
-            Some(_) => Some(encode_best(&block.data, &block.shape, pipelines, Selection::First)?),
+            None => Some(encode_best(&block.data, &block.shape, pipelines, self.codec_selection, self.fallback(), core)?),
+            Some(_) => Some(encode_best(&block.data, &block.shape, pipelines, Selection::First, self.fallback(), core)?),
         };
-        Ok(Encoded { coords, start: box_start, shape: block.shape, fill, enc })
+        let (min_max, valid) = if fill {
+            (None, 0)
+        } else {
+            let m = self.valid_mask(&block, &origin, level)?;
+            (block.data.min_max(Some(&m)), m.iter().filter(|&&b| b).count())
+        };
+        Ok(Encoded { coords, start: box_start, shape: block.shape, fill, enc, min_max, valid })
     }
 
     /// Store an encoded block: whole chunks as CHNK records, parts of chunks as SLCE records.
     /// Runs on the calling thread, in chunk order. Returns whether a slice was written.
     fn store_encoded(&self, level: usize, b: Encoded) -> Result<bool> {
-        let Encoded { coords, start, shape, fill, enc } = b;
+        let Encoded { coords, start, shape, fill, enc, min_max, valid } = b;
+        let st = stat_words(valid, min_max);
         let w = self.writer()?;
         let c32 = |v: &[usize]| v.iter().map(|&x| x as u32).collect::<Vec<u32>>();
         let Some(bs) = start else {
@@ -1499,7 +2155,7 @@ impl Array {
                 None => Ref::new(0, 0),
                 Some((i, enc)) => w.write_record(b"CHNK", &chunk_payload(self.id, level as u8, &c32(&coords), i as u8, &enc))?,
             };
-            self.with_page(level, coords[0], false, |p| p.set_chunk(&coords, r))?;
+            self.with_page(level, coords[0], false, |p| p.set_chunk(&coords, r, st))?;
             return Ok(false);
         };
         if fill && self.with_page(level, coords[0], false, |p| p.chunk_len(&coords[1..]) == 0 && !p.has(&coords))? {
@@ -1508,19 +2164,21 @@ impl Array {
         let (i, enc) = enc.unwrap();
         let payload = slice_payload(self.id, level as u8, &c32(&coords), &c32(&bs), &c32(&shape), i as u8, &enc);
         let r = w.write_record(b"SLCE", &payload)?;
-        self.with_page(level, coords[0], false, |p| p.add_slice(&coords, &bs, &shape, r))?;
+        self.with_page(level, coords[0], false, |p| p.add_slice(&coords, &bs, &shape, r, st))?;
         Ok(true)
     }
 
     /// Encode the blocks of a region on the workers and store them in chunk order; returns
     /// the chunks given slices.
-    fn store_region(&self, data: NdRef<'_>, start: &[usize], level: usize) -> Result<Vec<Vec<usize>>> {
+    fn store_region(&self, data: NdRef<'_>, start: &[usize], level: usize) -> Result<(Vec<Vec<usize>>, Option<MinMax>)> {
         let mut sliced = Vec::new();
+        let mut range = None;
         crate::pool::ordered(
             crate::pool::lanes(self.workers, self.max_memory, MEM_ENCODE * self.chunk_bytes()),
             |c| self.encode_block(level, self.cut(data, c)?),
             |e: Encoded| {
                 let coords = e.coords.clone();
+                range = widen(range, e.min_max);
                 if self.store_encoded(level, e)? {
                     sliced.push(coords);
                 }
@@ -1528,11 +2186,16 @@ impl Array {
             },
             |push| self.blocks(data.shape, start, level, |_, b| push(b)),
         )?;
-        Ok(sliced)
+        Ok((sliced, range))
     }
 
     fn write_region(&mut self, data: NdRef<'_>, start: &[usize], level: usize) -> Result<()> {
-        let sliced = self.store_region(data, start, level)?;
+        let (sliced, range) = self.store_region(data, start, level)?;
+        if level == 0
+            && let Some(s) = &mut self.stats
+        {
+            *s = widen(*s, range);
+        }
         self.sliced.extend(sliced.into_iter().map(|c| (level, c)));
         Ok(())
     }
@@ -1716,13 +2379,7 @@ impl Array {
 
     /// The array's manifest entry (without the refs `commit_meta` adds).
     pub(crate) fn meta_json(&self, schema_only: bool) -> Value {
-        let axes: Vec<Value> = self
-            .axes
-            .iter()
-            .map(
-                |a| json!({"name": a.name, "dtype": a.dtype, "sorted": a.sorted, "values": a.values_ref.map_or(Value::Null, Ref::to_json)}),
-            )
-            .collect();
+        let axes: Vec<Value> = self.axes.iter().map(Axis::to_json).collect();
         let mut m = json!({
             "id": self.id,
             "dtype": self.dtype.name(),
@@ -1735,26 +2392,43 @@ impl Array {
             "overview": Value::Object(self.overview.clone()),
             "attrs": self.attrs,
         });
+        if let Some(f) = self.fallback {
+            m["fallback"] = Value::from(f);
+        }
+        if self.shared_chunks {
+            m["shared_chunks"] = Value::Bool(true);
+        }
         if !schema_only {
             m["shape"] = json!(self.shape(0));
+            if let Some(st) = self.stats {
+                let (lo, hi) = st.map_or((Value::Null, Value::Null), |(a, b)| (a.to_json(), b.to_json()));
+                m["stats"] = json!({"min": lo, "max": hi});
+            }
         }
+        crate::file::carry_over(&mut m, &self.meta, ARRAY_KEYS);
         m
     }
 
     /// The current catalog and coverage (for commits and compaction).
-    pub(crate) fn coverage_blob(&self) -> Result<Vec<u8>> {
+    pub(crate) fn coverage_blob(&self, w: &Writer) -> Result<Vec<u8>> {
         let cov = match &self.cov {
             Some(c) => coverage::encode(&c[..self.n_entries]),
             None => self.coverage()?.concat(),
         };
-        Ok(zstd_i8(&cov))
+        table::encode_i64(&coverage_names(self.k()), &cov, w.core_only())
     }
 
-    /// Write the array's metadata BLOBs and index (just before the footer, so an open needs
-    /// one read of the file's tail, SPEC §2.4) and return its manifest entry.
-    pub(crate) fn commit_meta(&mut self, w: &Writer) -> Result<Value> {
+    /// Write the dirty index pages of every level (before the open block, SPEC §2.4); returns
+    /// the directory rows they replace, for `commit_meta`.
+    pub(crate) fn commit_pages(&self, w: &Writer) -> Result<Vec<BTreeMap<usize, Vec<i64>>>> {
+        (0..=self.levels).map(|lv| self.write_pages(w, lv)).collect()
+    }
+
+    /// Write the array's open-block BLOBs (axis values, catalog, coverage and page
+    /// directories, after `Writer::begin_open_block`) and return its manifest entry.
+    pub(crate) fn commit_meta(&mut self, w: &Writer, pages: Vec<BTreeMap<usize, Vec<i64>>>) -> Result<Value> {
         let mut m = self.write_meta(w)?;
-        let index = (0..=self.levels).map(|lv| self.commit_level(w, lv, None)).collect::<Result<Vec<_>>>()?;
+        let index = pages.into_iter().enumerate().map(|(lv, rows)| self.commit_level(w, lv, rows)).collect::<Result<Vec<_>>>()?;
         m["index"] = Value::Array(index.into_iter().map(Ref::to_json).collect());
         self.meta = m.clone();
         Ok(m)
@@ -1763,12 +2437,12 @@ impl Array {
     /// Axis, catalog and coverage BLOBs and the manifest entry without its index.
     pub(crate) fn write_meta(&mut self, w: &Writer) -> Result<Value> {
         for a in &mut self.axes {
-            a.values_ref = Some(w.write_record(b"BLOB", &a.bytes()?)?);
+            a.write(w)?;
         }
         let mut m = self.meta_json(false);
         let cat = self.catalog()?;
-        let cov = self.coverage_blob()?;
-        self.catalog_ref = if cat.rows > 0 { Some(w.write_record(b"BLOB", &table::encode(&cat, None)?)?) } else { None };
+        let cov = self.coverage_blob(w)?;
+        self.catalog_ref = if cat.rows > 0 { Some(w.write_record(b"BLOB", &table::encode_for(w, &cat, None)?)?) } else { None };
         m["catalog"] = self.catalog_ref.map_or(Value::Null, Ref::to_json);
         let cr = w.write_record(b"BLOB", &cov)?;
         self.coverage_ref = Some(cr);
@@ -1776,42 +2450,44 @@ impl Array {
         Ok(m)
     }
 
-    /// Write the dirty pages of `level` and a new directory; untouched pages keep their
-    /// refs. Compaction passes the directory `rows` (entry chunk -> row) it has written.
-    pub(crate) fn commit_level(&self, w: &Writer, level: usize, rows: Option<BTreeMap<usize, Vec<i64>>>) -> Result<Ref> {
+    /// Write the dirty pages of `level`; untouched pages keep their refs. Returns the
+    /// directory rows (entry chunk -> row) of the pages written.
+    pub(crate) fn write_pages(&self, w: &Writer, level: usize) -> Result<BTreeMap<usize, Vec<i64>>> {
         let k = self.k();
-        let n_e = self.n_chunks(level)[0];
         let shape = self.page_shape(level);
         let mut lv = self.lv.lock().unwrap();
         let l = &mut lv[level];
-        let old = self.load_dir(l)?;
+        let old = self.load_dir(l, level)?;
+        let mut out = BTreeMap::new();
+        let mut es: Vec<usize> = l.pages.iter().filter(|(_, p)| p.dirty_c || p.dirty_s).map(|(e, _)| *e).collect();
+        es.sort_unstable();
+        for e in es {
+            let p = l.pages.get_mut(&e).unwrap();
+            p.settle(&shape);
+            let row: Vec<i64> = if (e + 1) * (4 + k) <= old.len() { old[e * (4 + k)..(e + 1) * (4 + k)].to_vec() } else { vec![0; 4 + k] };
+            let keep = |j: usize, dirty: bool| (!dirty && row[j + 1] != 0).then(|| Ref::new(row[j] as u64, row[j + 1] as u64));
+            let keep = (keep(0, p.dirty_c), keep(2, p.dirty_s));
+            out.insert(e, write_page(w, self.dtype, &p.c, &p.cs, &p.pshape, &p.rows, k, keep, &row[4..])?);
+            p.dirty_c = false;
+            p.dirty_s = false;
+        }
+        Ok(out)
+    }
+
+    /// Write a new directory for `level`, replacing the given rows (entry chunk -> row).
+    pub(crate) fn commit_level(&self, w: &Writer, level: usize, rows: BTreeMap<usize, Vec<i64>>) -> Result<Ref> {
+        let k = self.k();
+        let n_e = self.n_chunks(level)[0];
+        let mut lv = self.lv.lock().unwrap();
+        let l = &mut lv[level];
+        let old = self.load_dir(l, level)?;
         let mut d = vec![0i64; n_e * (4 + k)];
         let m = old.len().min(d.len());
         d[..m].copy_from_slice(&old[..m]);
-        let rows = match rows {
-            Some(r) => r,
-            None => {
-                let mut out = BTreeMap::new();
-                let mut es: Vec<usize> = l.pages.iter().filter(|(_, p)| p.dirty_c || p.dirty_s).map(|(e, _)| *e).collect();
-                es.sort_unstable();
-                for e in es {
-                    let p = l.pages.get_mut(&e).unwrap();
-                    p.settle(&shape);
-                    let row: Vec<i64> =
-                        if (e + 1) * (4 + k) <= old.len() { old[e * (4 + k)..(e + 1) * (4 + k)].to_vec() } else { vec![0; 4 + k] };
-                    let keep = |j: usize, dirty: bool| (!dirty && row[j + 1] != 0).then(|| Ref::new(row[j] as u64, row[j + 1] as u64));
-                    let keep = (keep(0, p.dirty_c), keep(2, p.dirty_s));
-                    out.insert(e, write_page(w, &p.c, &p.pshape, &p.rows, k, keep, &row[4..])?);
-                    p.dirty_c = false;
-                    p.dirty_s = false;
-                }
-                out
-            }
-        };
         for (e, row) in rows {
             d[e * (4 + k)..(e + 1) * (4 + k)].copy_from_slice(&row);
         }
-        let r = w.write_record(b"BLOB", &zstd_i8(&d))?;
+        let r = w.write_record(b"BLOB", &table::encode_i64(&directory_names(k), &d, w.core_only())?)?;
         l.dir = Some(Arc::new(d));
         l.index_ref = Some(r);
         Ok(r)
@@ -1822,12 +2498,17 @@ impl Array {
         let mut live = 0u64;
         for level in 0..=self.levels {
             let d = self.directory(level)?;
-            live += d.chunks_exact(4 + self.k()).map(|r| (r[1] + r[3]) as u64).sum::<u64>();
-            for e in 0..self.n_chunks(level)[0] {
-                live += self.with_page(level, e, true, |p| {
-                    p.c.as_chunks::<2>().0.iter().map(|x| x[1]).sum::<u64>()
-                        + p.rows.chunks_exact(p.width()).map(|r| r[r.len() - 1] as u64).sum::<u64>()
+            let add = |a: u64, b: u64| a.saturating_add(b); // hostile lengths can overflow (SPEC §6.3)
+            live = d.chunks_exact(4 + self.k()).map(|r| add(r[1] as u64, r[3] as u64)).fold(live, add);
+            // pages in the directory, and new ones of a write session
+            let mut es: BTreeSet<usize> = (0..d.len() / (4 + self.k())).collect();
+            es.extend(self.lv.lock().unwrap()[level].pages.keys().copied());
+            for e in es {
+                let page = self.with_page(level, e, true, |p| {
+                    let c = p.c.as_chunks::<2>().0.iter().map(|x| x[1]).fold(0, add);
+                    p.rows.chunks_exact(p.width()).map(|r| r[r.len() - 1] as u64).fold(c, add)
                 })?;
+                live = add(live, page);
             }
         }
         Ok(live)
@@ -1837,9 +2518,12 @@ impl Array {
 /// Write a page's chunk index and slice index BLOBs (skipping empty ones, and reusing the
 /// refs in `keep`); returns its directory row. A kept chunk index keeps the named-axis chunk
 /// `counts` it was written with.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_page(
     w: &Writer,
+    dtype: DType,
     c: &[u64],
+    cs: &[i64],
     pshape: &[usize],
     rows: &[i64],
     k: usize,
@@ -1847,18 +2531,16 @@ pub(crate) fn write_page(
     counts: &[i64],
 ) -> Result<Vec<i64>> {
     let pair = |r: Option<Ref>| r.map_or([0, 0], |r| [r.offset as i64, r.length as i64]);
-    // the chunk index before the slice index, as the reference implementation writes them
+    // the chunk index before the slice index
     let cref = match keep.0 {
         Some(c) => Some(c),
-        None if c.as_chunks::<2>().0.iter().any(|x| x[1] != 0) => {
-            Some(w.write_record(b"BLOB", &zstd_i8(&c.iter().map(|&x| x as i64).collect::<Vec<_>>()))?)
-        }
+        None if c.as_chunks::<2>().0.iter().any(|x| x[1] != 0) => Some(w.write_record(b"BLOB", &chunk_page_bytes(c, cs, dtype, w)?)?),
         None => None,
     };
     let sref = match keep.1 {
         Some(s) => Some(s),
         None if rows.is_empty() => None,
-        None => Some(w.write_record(b"BLOB", &zstd_i8(rows))?),
+        None => Some(w.write_record(b"BLOB", &slice_page_bytes(rows, pshape.len() + 1, dtype, w)?)?),
     };
     if keep.0.is_some() {
         let mut row: Vec<i64> = pair(cref).into_iter().chain(pair(sref)).collect();

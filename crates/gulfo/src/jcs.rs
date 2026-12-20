@@ -137,4 +137,17 @@ mod tests {
         let v: Value = serde_json::from_str(r#"{"b":1,"a":[true,null,"x\n"],"é":2,"😀":3,"｡":4}"#).unwrap();
         assert_eq!(canonical(&v).unwrap(), "{\"a\":[true,null,\"x\\n\"],\"b\":1,\"é\":2,\"😀\":3,\"｡\":4}");
     }
+
+    /// The vectors of SPEC §3.6.
+    #[test]
+    fn spec_vectors() {
+        let v: Value = serde_json::from_str("[1e21, 1e-7, -0.0, 0.1, 500000.0]").unwrap();
+        assert_eq!(canonical(&v).unwrap(), "[1e+21,1e-7,0,0.1,500000]");
+        let v: Value = serde_json::from_str(r#"{"\ufb00": 1, "\ud83d\ude00": 2, "\u00e9": 3}"#).unwrap();
+        assert_eq!(canonical(&v).unwrap(), "{\"é\":3,\"😀\":2,\"ﬀ\":1}");
+        let v = Value::String("a\u{1f}\u{7f}/é\"\\".into());
+        assert_eq!(canonical(&v).unwrap(), "\"a\\u001f\u{7f}/é\\\"\\\\\"");
+        assert!(canonical(&serde_json::json!(9007199254740993u64)).is_err());
+        assert_eq!(canonical(&serde_json::json!(-9007199254740992i64)).unwrap(), "-9007199254740992");
+    }
 }

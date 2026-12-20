@@ -1,5 +1,5 @@
-# Tests: the Rust crates (with the C and Fortran ABI), the Python bindings and the reference
-# implementation, the conformance corpus, lint, and the license files.
+# Tests: the Rust crates (with the C and Fortran ABI), the Python bindings and the independent
+# Python reader, the conformance corpus, lint, and the license files.
 name: CI
 
 on:
@@ -29,10 +29,6 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # the writer tests compare with the reference implementation, run through uv
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: true
       # the ABI tests build C and Fortran programs
       - run: sudo apt-get update && sudo apt-get install -y gfortran
       - run: cargo fmt --check
@@ -69,10 +65,10 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
-      - name: Reference implementation
+      - name: Independent reader
         working-directory: reference
         run: uv run --locked pytest
-      - name: Bindings (against the reference implementation)
+      - name: Bindings (checked by the independent reader)
         working-directory: crates/gulfo-py
         run: uv run --locked pytest
 

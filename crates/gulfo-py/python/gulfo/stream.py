@@ -1,5 +1,4 @@
-"""Sequential (non-seeking) reading of a Gulfo file or stream (SPEC §7), as in
-``gulfo_reference.stream``: records are read in order from a binary file object (a socket's
+"""Sequential (non-seeking) reading of a Gulfo file or stream (SPEC §7): records are read in order from a binary file object (a socket's
 file, an HTTP response, a pipe) and decoded in Rust as they arrive."""
 
 from __future__ import annotations

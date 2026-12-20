@@ -1,14 +1,12 @@
 """README "Memory" table: peak memory above baseline per phase, for a synthetic 2048x2048 int32
 raster with 15 years, with or without ``max_memory``. Linux only (reads /proc).
 
-    uv run --project crates/gulfo-py python benchmarks/memory_figures.py <max_memory MB or none> <workers> [gulfo|gulfo_reference]
+    uv run --project crates/gulfo-py python benchmarks/memory_figures.py <max_memory MB or none> <workers>
 
-Run once per row of the table. The table uses ``gulfo`` (the default). Each phase runs in a
-fresh process, so memory that the allocator keeps from one phase doesn't hide the next one's.
+Run once per row of the table. Each phase runs in a fresh process, so memory that the allocator keeps from one phase doesn't hide the next one's.
 """
 
 import ctypes
-import importlib
 import pathlib
 import re
 import subprocess
@@ -17,6 +15,8 @@ import tempfile
 import time
 
 import numpy as np
+
+import gulfo
 
 H = W = 2048
 Y = 15
@@ -44,7 +44,7 @@ def data():
     return (base[None, None] + rng.integers(0, 3, (1, Y, H, W))).astype(np.int32)  # 240 MB caller array
 
 
-def phase(name, d, mm, workers, gulfo):
+def phase(name, d, mm, workers):
     g = gulfo.RegularGrid("EPSG:32615", (10, 0, 0, 0, -10, 0), (H, W), levels=3)
     opts = {"workers": workers, "max_memory": mm}
     if name == "write":
@@ -77,12 +77,12 @@ def phase(name, d, mm, workers, gulfo):
         stop("compact", s)
 
 
-mm_arg, workers, module = sys.argv[1], int(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "gulfo"
+mm_arg, workers = sys.argv[1], int(sys.argv[2])
 mm = None if mm_arg == "none" else int(mm_arg) << 20
-if len(sys.argv) > 4:  # a phase, in its own process
-    phase(sys.argv[4], pathlib.Path(sys.argv[5]), mm, workers, importlib.import_module(module))
+if len(sys.argv) > 3:  # a phase, in its own process
+    phase(sys.argv[3], pathlib.Path(sys.argv[4]), mm, workers)
 else:
-    print(f"{module} max_memory={mm_arg} MB workers={workers}", flush=True)
+    print(f"max_memory={mm_arg} MB workers={workers}", flush=True)
     d = tempfile.mkdtemp(dir="/tmp")
     for name in ["write", "read", "slices", "compact"]:
-        subprocess.run([sys.executable, __file__, mm_arg, str(workers), module, name, d], check=True)
+        subprocess.run([sys.executable, __file__, mm_arg, str(workers), name, d], check=True)

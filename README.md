@@ -6,11 +6,11 @@ Gulfo is a single-file format for many attribute sets (simulation runs, scenario
 - [crates/gulfo](crates/gulfo): the Rust implementation (reader and writer)
 - [crates/gulfo-py](crates/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
 - [crates/gulfo-c](crates/gulfo-c): its C ABI ([gulfo.h](crates/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](crates/gulfo-c/fortran/gulfo.f90))
-- [reference](reference): the Python prototype (`gulfo_reference`), the reference implementation the others are checked against
+- [reference](reference): `gulfo_reference`, an independent Python reader and checker written from the spec alone, which the Rust implementation's files are checked against
 - [conformance](conformance): files a reader must decode or reject, for checking implementations
 - [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
 
-`gulfo` is the module to use. Its API follows `gulfo_reference`, and it writes the same bytes.
+`gulfo` is the module to use. `gulfo_reference` only reads and validates files (`python -m gulfo_reference check FILE`).
 
 ## Usage
 
@@ -69,7 +69,7 @@ For regular grids, use `gulfo.RegularGrid(crs, transform, (h, w), mask=...)` wit
 
 Chunks, slices, overview tiles and compaction merges are encoded, and chunks read are decoded, on a thread pool (`workers=` on `create`, `open` and `compact`; default up to 8). The records are written in the same order as with one thread, so the file is byte-identical.
 
-Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `gulfo.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`, which, like the other figure scripts except `speed_figures.py`, measures the reference implementation), that spread most of the merging over the run: the final compaction took 2 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
+Writes that fill part of a chunk are stored as slices: just the new part, encoded quickly, without reading the chunk. They stay slices until compaction, which merges each chunk's slices into one fully encoded chunk, so a run written one year per session leaves little dead space (only per-session metadata). Compact explicitly once a run is complete. To compact in the middle of a run, pass `merge="full"`: it merges only the chunks whose slices cover them (for a run written one year per session, those with all their years) and leaves the chunks still filling as slices, so no chunk is merged twice. `gulfo.open(path, "a", merge_full=True)` does this automatically when the session fills a chunk. On a synthetic 45-year raster with 15-year chunks (`benchmarks/raster_figures.py`), that spread most of the merging over the run: the final compaction took 3 s instead of 10 s, and the file peaked at 0.23 GB instead of 0.25 GB. (`compact_threshold=2.0` compacts when the file is twice its live size instead, but slices count as live, so it rarely triggers while a run is written.)
 
 - `gulfo.compact(path)` works in place. Records before the first dead region stay where they are, and only the tail is rewritten, through a journal file so a crash can't corrupt the file. Readers must not have the file open while it runs.
 - `gulfo.compact(src, dst)` writes a fully compacted copy, which you can `os.replace` over the original while readers are active.
@@ -79,11 +79,11 @@ Compaction rewrites the tail from the first chunk that changed, so its cost depe
 | Entry chunk | Rewritten per compaction (runs 1-4) | Final size |
 |---|---|---|
 | 1 run | 6.8, 6.8, 6.8, 6.8 MB | 27.3 MB |
-| 4 runs | 9.1, 13.9, 22.6, 27.0 MB (the whole file) | 27.0 MB |
+| 4 runs | 9.2, 13.9, 22.6, 27.0 MB (the whole file) | 27.0 MB |
 
 So for compact-per-run workflows, make the entry chunk no larger than the set of runs that finish together. Sharing chunks across runs saved only about 1% here.
 
-Most of compaction's time goes into encoding the merged chunks. By default each chunk ranks the array's codec pipelines and keeps the smallest result. When you know which pipeline suits your data, declaring just that one makes compaction faster for a small cost in size. On the same synthetic integer raster (0.22 GB compacted), `pipelines=[[{"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}]]` compacted in 6 s instead of 10 s, and the file was 0.04% larger. For integer arrays with a time axis, `codec_selection="first"` gives the same result with the default list, which puts that pipeline first. When a merged chunk follows one already compacted along the time axis (as with `merge_full`), it reuses that chunk's pipeline instead of ranking, falling back to ranking if the result is more than 25% larger per value. On that raster, every chunk picks the same pipeline as the time block before it, so this cut the mid-run compactions from 3-4 s to 2-3 s and the final one from 3 s to 2 s, with no change in size.
+Most of compaction's time goes into encoding the merged chunks. By default each chunk ranks the array's codec pipelines and keeps the smallest result. When you know which pipeline suits your data, declaring just that one makes compaction faster for a small cost in size. On the same synthetic integer raster (0.22 GB compacted), `pipelines=[[{"name": "delta", "axis": 1}, {"name": "pcodec", "level": 8}]]` compacted in 8 s instead of 10 s, and the file was 0.04% larger. For integer arrays with a time axis, `codec_selection="first"` gives the same result with the default list, which puts that pipeline first. When a merged chunk follows one already compacted along the time axis (as with `merge_full`), it reuses that chunk's pipeline instead of ranking, falling back to ranking if the result is more than 25% larger per value. On that raster, every chunk picks the same pipeline as the time block before it, so this cut the second mid-run compaction from 4 s to 2 s, with no change in size.
 
 Compact before publishing a file. Until then, each partly written chunk is a set of slices, and reading a chunk costs one record per slice. Compaction may not shrink the file much: slices use the array's first pipeline, and for these float series that is already the one that wins, so with an entry chunk of 1 run the file was 27.3 MB both just before the last compaction and after it.
 
@@ -180,21 +180,23 @@ Remote files are read-only. Don't compact a file in place while it is being serv
 
 ### Speed
 
-`benchmarks/speed_figures.py` times `gulfo` against `gulfo_reference` on two synthetic datasets: a 2048×2048 int32 raster with 15 years (240 MB, chunks `(1, 15, 512, 512)`) and 10 years of daily float32 values for 2 runs on a 10,000-polygon topology grid (290 MB, chunks `(1, 366, 256)`). Both write the same bytes. Reads are timed locally and over HTTP from a local range server that adds 20 ms per request and sends each response at 100 MB/s; both implementations make the same number of requests for each read below. On 12 cores, best of 3:
+`benchmarks/speed_figures.py` times `gulfo` on two synthetic datasets: a 2048×2048 int32 raster with 15 years (240 MB, chunks `(1, 15, 512, 512)`) and 10 years of daily float32 values for 2 runs on a 10,000-polygon topology grid (290 MB, chunks `(1, 366, 256)`). Reads are timed locally and over HTTP from a local range server that adds 20 ms per request and sends each response at 100 MB/s. On 12 cores, best of 3 for reads:
 
-| Operation | Local: `gulfo` | Local: reference | HTTP: `gulfo` | HTTP: reference |
-|---|---|---|---|---|
-| raster: write, with overviews | 1.5 s | 2.1 s | | |
-| raster: write one year per session, then compact | 1.4 + 1.3 s | 1.5 + 1.4 s | | |
-| raster: read the whole array | 0.12 s | 0.42 s | 0.21 s | 0.53 s |
-| raster: read one year | 0.03 s | 0.06 s | 0.14 s | 0.16 s |
-| daily: build and write the grid | 5.4 s | 9.3 s | | |
-| daily: write, with overviews | 3.1 s | 5.0 s | | |
-| daily: one cell, all runs and days | <0.01 s | 0.02 s | 0.14 s | 0.18 s |
-| daily: one day, all cells and runs | 0.01 s | 0.05 s | 0.08 s | 0.20 s |
-| daily: overview level 2, all days | 0.01 s | 0.04 s | 0.07 s | 0.11 s |
+| Operation | Local | HTTP (requests) |
+|---|---|---|
+| raster: write, with overviews | 1.5 s | |
+| raster: write one year per session, then compact | 1.5 + 1.2 s | |
+| raster: read the whole array | 0.10 s | 0.21 s (4) |
+| raster: read one year | 0.03 s | 0.13 s (4) |
+| raster: 256×256 window, all years | 0.01 s | 0.05 s (2) |
+| daily: build and write the grid | 6.4 s | |
+| daily: write, with overviews | 3.4 s | |
+| daily: cell geometries, level 0 | 0.08 s | 0.14 s (2) |
+| daily: one cell, all runs and days | 0.01 s | 0.10 s (20) |
+| daily: one day, all cells and runs | 0.01 s | 0.08 s (2) |
+| daily: overview level 2, all days | 0.01 s | 0.08 s (18) |
 
-Most of the raster's time goes into the codecs, which are the same native libraries in both (pcodec, zstd). There `gulfo` writes 1.0–1.4× faster and reads a year or the whole array 1.2–3.5× faster; the reference's whole read varies most between runs (0.17–0.42 s locally). Small raster reads (a window, a pixel, an overview level) take the same few milliseconds in both. The Python overhead of the reference shows on the irregular grid and on small reads of many chunks, where `gulfo` is 1.3–5.4× faster.
+Most of the raster's time goes into the codecs (pcodec, zstd). Over HTTP, reads are dominated by the per-request latency, so they cost a few requests each: chunk reads that are adjacent in the file are merged into one request.
 
 The x86_64 `gulfo` wheels are built for x86-64-v3 (AVX2, BMI2 and FMA), so they need an Intel Haswell or AMD Excavator CPU (2013–2015) or later. On an older CPU, `gulfo` stops with an illegal-instruction error. The arm64 wheels have no such requirement. Decoding pcodec chunks is the main gain: reading the whole raster takes about 20% less time on one worker and about 10% less with the default workers. The figures above come from builds for baseline x86-64. Builds from source (the sdist, `maturin develop`) also target baseline x86-64 unless you set `RUSTFLAGS="-C target-cpu=x86-64-v3"`.
 
@@ -202,11 +204,11 @@ The x86_64 `gulfo` wheels are built for x86-64-v3 (AVX2, BMI2 and FMA), so they 
 
 ```sh
 cargo test                              # the Rust implementation and its C ABI
-(cd crates/gulfo-py && uv run pytest)   # the gulfo module, checked against the reference implementation
-(cd reference && uv run pytest)         # the reference implementation
+(cd crates/gulfo-py && uv run pytest)   # the gulfo module, its files checked with the independent reader
+(cd reference && uv run pytest)         # the independent reader and checker
 ```
 
-`conformance/` holds a corpus of Gulfo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The tests check that both implementations pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run --project reference python conformance/generate.py`.
+`conformance/` holds a corpus of Gulfo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The corpus is written by the Rust implementation (through `gulfo`), and its expected values are read with the independent reader. The tests check that both readers pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run --project crates/gulfo-py python conformance/generate.py`, and check the independent reader against it with `uv run --project reference python conformance/generate.py --check`.
 
 GitHub Actions runs all of this on every push and pull request (`.github/workflows/ci.yml`), along with rustfmt, clippy in both feature configurations, a build with the oldest supported Rust (`rust-version` in `Cargo.toml`), the Python tests on the oldest and newest supported Pythons, ruff, and the license files (below). `.github/workflows/wheels.yml` builds the `gulfo` wheels (see [crates/gulfo-py](crates/gulfo-py/README.md#development)).
 

@@ -2,19 +2,21 @@
 rounding (SPEC §1.6), and the NaN and -0.0 mask of the `decimal` step (SPEC §5), on synthetic
 daily values on a 2,000-polygon grid.
 
-    uv run --project reference python benchmarks/daily_figures.py [OUT_DIR]
+    uv run --project crates/gulfo-py python benchmarks/daily_figures.py [OUT_DIR]
 """
 
+import json
 import os
 import sys
 import time
 
 import numpy as np
 
-import gulfo_reference
-from gulfo_reference import codecs
+import gulfo
+from gulfo import _gulfo
 
 sys.path.insert(0, os.path.dirname(__file__))
+import measure as M
 import synthetic as S
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/gulfo-bench"
@@ -28,7 +30,7 @@ def mb(n):
 
 grid = f"{OUT}/daily.grid.gulfo"
 ids, geoms = S.coverage(2_000, seed=3)
-gulfo_reference.write_grid(grid, gulfo_reference.IrregularGrid.from_geometries(ids, geoms, S.CRS, quantum=S.QUANTUM)).close()
+gulfo.write_grid(grid, gulfo.IrregularGrid.from_geometries(ids, geoms, S.CRS, quantum=S.QUANTUM)).close()
 N = len(ids)
 
 # --- README: compaction cost with runs in their own or in a shared entry chunk
@@ -36,16 +38,16 @@ days, data = S.daily(N, years=10, runs=RUNS)
 year_of = days.astype("datetime64[Y]").astype(int) + 1970
 for ec in (1, 4):
     p = f"{OUT}/daily_e{ec}.gulfo"
-    with gulfo_reference.create(p, grid_file=grid) as f:
+    with gulfo.create(p, grid_file=grid) as f:
         f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(ec, 366, 256),
                        overview="mean").append({"run": list(range(RUNS))})
     rewritten, t0 = [], time.perf_counter()
     for r in range(RUNS):
         for y in np.unique(year_of):
             sel = np.flatnonzero(year_of == y)
-            with gulfo_reference.open(p, "a", grids=grid) as f:
+            with gulfo.open(p, "a", grids=grid) as f:
                 f["temp"].write(data[r][sel][None], entry=r, calendar_day=int(sel[0]))
-        st = gulfo_reference.compact(p, grids=grid)
+        st = gulfo.compact(p, grids=grid)
         rewritten.append(st["rewritten"])
     print(f"{N:,} cells, 10 years, entry chunk {ec}: rewritten {', '.join(mb(b) for b in rewritten)}; "
           f"before the last compaction {mb(st['size_before'])}, final {mb(os.path.getsize(p))} "
@@ -62,26 +64,25 @@ EXTRA = [[{"name": "xor", "axis": 1}, {"name": "pcodec", "level": 8}],
 
 
 def smallest(block, pipes):
-    sizes = []
-    for pipe in pipes:
-        try:
-            sizes.append(len(codecs.encode(block, pipe)))
-        except codecs.NotApplicable:
-            pass
-    return min(sizes)
+    sizes = [_gulfo._encode(block, json.dumps(pipe)) for pipe in pipes]
+    return min(len(b) for b in sizes if b is not None)
+
+
+def default_pipelines(sample):
+    return json.loads(_gulfo._default_pipelines(sample, 1))
 
 
 cube = np.stack(data)
 ov = {}
 for label, dec in (("exact", None), ("rounded", "auto")):
     p = f"{OUT}/daily_overview_{label}.gulfo"
-    with gulfo_reference.create(p, grid_file=grid) as f:
+    with gulfo.create(p, grid_file=grid) as f:
         f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256), overview="mean",
                        overview_decimals=dec).append({"run": list(range(RUNS))}, cube)
-    gulfo_reference.compact(p, grids=grid)
-    with gulfo_reference.open(p, grids=grid) as f:
+    gulfo.compact(p, grids=grid)
+    ov[label] = M.chunk_bytes(p, "temp", M.overview_levels(p, "temp", grid), grid)
+    with gulfo.open(p, grids=grid) as f:
         a = f["temp"]
-        ov[label] = sum(int(pg.c[..., 1].sum()) for lv in range(1, a.levels + 1) for pg in a._level(lv).all().values())
         if label == "exact":
             best = 0
             for lv in range(1, a.levels + 1):
@@ -100,18 +101,16 @@ print(f"{N:,} cells, 10 years, overview levels: exact {mb(ov['exact'])}, exact w
 days, data = S.daily(N, years=3, runs=RUNS, seed=1)
 cube = np.stack(data)
 for masked in (True, False):
-    pipes = codecs.default_pipelines("float32", 1, cube)
+    pipes = default_pipelines(cube)
     if not masked:
         pipes = [[{k: v for k, v in s.items() if k != "mask"} for s in p] for p in pipes]
     p = f"{OUT}/daily_mask_{masked}.gulfo"
-    with gulfo_reference.create(p, grid_file=grid) as f:
+    with gulfo.create(p, grid_file=grid) as f:
         a = f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
                            overview="mean", pipelines=pipes)
         a.append({"run": list(range(RUNS))}, cube)
-    gulfo_reference.compact(p, grids=grid)  # writes all the data at once, so there is nothing to merge; the last time chunk is padded with NaN
-    with gulfo_reference.open(p, grids=grid) as f:
-        a = f["temp"]
-        lv0 = sum(int(pg.c[..., 1].sum()) for pg in a._level(0).all().values())
+    gulfo.compact(p, grids=grid)  # writes all the data at once, so there is nothing to merge; the last time chunk is padded with NaN
+    lv0 = M.chunk_bytes(p, "temp", [0], grid)
     print(f"{RUNS} runs x {len(days):,} days x {N:,} cells, decimal mask={masked}: level 0 {mb(lv0)}, "
           f"file {mb(os.path.getsize(p))}")
 
@@ -121,15 +120,14 @@ for masked in (True, False):
 days, data = S.daily(N, years=3, runs=RUNS, seed=1, mean=5, negative_zero=True)
 cube = np.stack(data)
 n_neg = int(((cube == 0) & np.signbit(cube)).sum())
-pipes = codecs.default_pipelines("float32", 1, cube)
+pipes = default_pipelines(cube)
 for stem, label, ps in (("mask", "-0.0 masked", pipes),
                         ("nodecimal", "without decimal", [p for p in pipes if p[0]["name"] != "decimal"])):
     p = f"{OUT}/daily_negzero_{stem}.gulfo"
-    with gulfo_reference.create(p, grid_file=grid) as f:
+    with gulfo.create(p, grid_file=grid) as f:
         f.create_array("temp", "float32", axes={"calendar_day": days}, chunks=(1, 366, 256),
                        overview="mean", pipelines=ps).append({"run": list(range(RUNS))}, cube)
-    gulfo_reference.compact(p, grids=grid)
-    with gulfo_reference.open(p, grids=grid) as f:
-        lv0 = sum(int(pg.c[..., 1].sum()) for pg in f["temp"]._level(0).all().values())
+    gulfo.compact(p, grids=grid)
+    lv0 = M.chunk_bytes(p, "temp", [0], grid)
     print(f"{RUNS} runs x {len(days):,} days x {N:,} cells around 5 C ({n_neg:,} -0.0 values), {label}: "
           f"level 0 {mb(lv0)}")

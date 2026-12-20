@@ -1,49 +1,46 @@
-"""The ``gulfo-reference`` command: ``gulfo-reference library DIR`` writes DIR/gulfo-library.json (SPEC §8.3)."""
+"""``gulfo-reference``: check files against the specification, or describe them."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
+from .check import check
 from .container import FormatError
-from .library import open_library, write_library
+from .file import File
 
 
-def _library(args) -> int:
-    path = write_library(args.dir, title=args.title, description=args.description)
-    lib = open_library(path)
-    print(f"{path}: {len(lib.datasets)} datasets, {len(lib.grids)} grids, "
-          f"{len(lib.crosswalks)} crosswalks, {len(lib.children)} children")
-    for s in lib.data.get("skipped", []):
-        print(f"  skipped {s['href']}: {s['error']}", file=sys.stderr)
-    return 0
-
-
-def _stale(args) -> int:
-    lib = open_library(args.library)
-    stale = lib.stale()
-    for rec in stale:
-        print(rec["href"])
-    return 1 if stale else 0
-
-
-def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="gulfo-reference")
-    sub = p.add_subparsers(dest="command", required=True)
-    lp = sub.add_parser("library", help="write DIR/gulfo-library.json listing the Gulfo files under DIR")
-    lp.add_argument("dir")
-    lp.add_argument("--title")
-    lp.add_argument("--description")
-    lp.set_defaults(func=_library)
-    sp = sub.add_parser("stale", help="list the files changed since a library was written (exit 1 if any)")
-    sp.add_argument("library", help="a gulfo-library.json, or the directory or URL prefix holding one")
-    sp.set_defaults(func=_stale)
-    args = p.parse_args(argv)
-    try:
-        return args.func(args)
-    except (OSError, ValueError, FormatError) as e:
-        print(f"gulfo-reference: {e}", file=sys.stderr)
-        return 2
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="gulfo-reference", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check", help="read and validate files")
+    c.add_argument("paths", nargs="+")
+    c.add_argument("--grid", action="append", default=[], help="a grid file for external grid references")
+    i = sub.add_parser("info", help="print a file's manifest")
+    i.add_argument("path")
+    i.add_argument("--grid", action="append", default=[])
+    args = ap.parse_args(argv)
+    if args.cmd == "info":
+        try:
+            with File(args.path, args.grid) as f:
+                json.dump(f.manifest, sys.stdout, indent=1, ensure_ascii=False)
+                print()
+        except FormatError as e:
+            print(f"{args.path}: {type(e).__name__}: {e}", file=sys.stderr)
+            return 1
+        return 0
+    bad = 0
+    for p in args.paths:
+        r = check(p, args.grid)
+        for w in r.warnings:
+            print(f"{p}: warning: {w}")
+        for e in r.errors:
+            print(f"{p}: error: {e}")
+        if r.ok:
+            print(f"{p}: ok")
+        bad |= not r.ok
+    return int(bad)
 
 
 if __name__ == "__main__":

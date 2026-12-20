@@ -1,7 +1,6 @@
 """gulfo: the Gulfo grid data format, through its Rust implementation.
 
-The API follows the Python reference implementation (``gulfo_reference``): ``open`` and ``create``
-return a ``File`` whose arrays read into ``Selection`` objects and take catalog rows as
+``open`` and ``create`` return a ``File`` whose arrays read into ``Selection`` objects and take catalog rows as
 polars DataFrames. Decoding, encoding, overviews and compaction run in Rust without the GIL.
 
 Irregular grids are built with ``IrregularGrid.from_geometries`` and written with ``create`` or
@@ -21,6 +20,7 @@ import glob
 import json
 import math
 import os
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -29,10 +29,40 @@ import polars as pl
 from . import _gulfo, _table
 from ._gulfo import CollectionError, FormatError, GridNotFound, __version__
 
-__all__ = ["Array", "Axis", "Collection", "CollectionError", "Crosswalk", "File", "FormatError", "Grid", "GridNotFound", "Grids",
-           "IrregularGrid", "Library", "RegularGrid", "Selection", "__version__", "build_library", "clean_coverage", "compact",
-           "create", "detect_quantum", "open", "open_collection", "open_crosswalk", "open_file", "open_library", "snap",
-           "write_collection_index", "write_crosswalk", "write_grid", "write_library"]
+__all__ = [
+    "Array",
+    "Axis",
+    "Collection",
+    "CollectionError",
+    "Crosswalk",
+    "File",
+    "FormatError",
+    "Grid",
+    "GridNotFound",
+    "Grids",
+    "IrregularGrid",
+    "Library",
+    "RegularGrid",
+    "Selection",
+    "__version__",
+    "allow_outside_paths",
+    "build_library",
+    "clean_coverage",
+    "compact",
+    "create",
+    "detect_quantum",
+    "open",
+    "open_collection",
+    "open_crosswalk",
+    "open_file",
+    "open_library",
+    "set_lock_wait",
+    "snap",
+    "write_collection_index",
+    "write_crosswalk",
+    "write_grid",
+    "write_library",
+]
 
 _GEO = ("IrregularGrid", "clean_coverage", "detect_quantum", "snap")
 
@@ -50,8 +80,9 @@ def __getattr__(name):
 
 
 def _fill(v):
-    if isinstance(v, str):
-        return {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}[v]
+    if isinstance(v, str):  # non-finite floats, and int64/uint64 values written as digits (§2.4)
+        special = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
+        return special[v] if v in special else int(v)
     return v
 
 
@@ -66,14 +97,17 @@ def _is_nan(v):
 
 class RegularGrid:
     """A new regular grid for ``create``: ``shape`` (rows, cols) cells with an affine
-    ``transform`` (GDAL order), an optional ``mask`` of valid cells, and ``levels`` overview
-    levels (default: until the largest side is at most 256 cells)."""
+    ``transform`` [a, b, c, d, e, f] (x = a·col + b·row + c, y = d·col + e·row + f), an
+    optional ``mask`` of valid cells, and ``levels``, the default overview depth of new
+    arrays (not stored; default: until the largest side is at most 256 cells). ``crs`` is
+    ``AUTHORITY:CODE`` or a PROJJSON dict; ``crs_epoch`` a decimal year for dynamic CRSs."""
 
     type = "regular"
     spatial_dims = ("y", "x")
 
-    def __init__(self, crs: str, transform, shape, mask=None, levels: int | None = None):
+    def __init__(self, crs, transform, shape, mask=None, levels: int | None = None, crs_epoch: float | None = None):
         self.crs = crs
+        self.crs_epoch = crs_epoch
         self.transform = [float(v) for v in transform]
         self.shape = (int(shape[0]), int(shape[1]))
         self._mask = None if mask is None else np.asarray(mask, bool)
@@ -113,6 +147,9 @@ class Grid:
         self.path = path
         self.type = info["type"]
         self.crs = info["crs"]
+        self.crs_epoch = info.get("crs_epoch")
+        #: whether the CRS is geographic, so that areas are square degrees (SPEC §3)
+        self.is_geographic = bool(info.get("geographic"))
         self.fingerprint = info["fingerprint"]
         self.levels = info["levels"]
         self.spatial_dims = tuple(info["spatial_dims"])
@@ -335,10 +372,13 @@ class Axis:
     """Axis definition for ``create_array``: ``axes={"year": Axis(years)}``. Passing the values
     alone is the same as ``Axis(values)``. ``sorted=None`` detects a strictly increasing axis;
     ``sorted=False`` makes a categorical axis (unique values, looked up by value, appended in
-    any order)."""
+    any order). ``bounds=(start, end)`` gives the interval each value stands for (a water year
+    from October to September, say), of the values' type; ``attrs`` are the axis's attributes."""
 
     values: object
     sorted: bool | None = None
+    bounds: tuple | None = None
+    attrs: dict | None = None
 
 
 @dataclass
@@ -648,13 +688,30 @@ class Array(_Reads):
                            (int(window_origin[0]), int(window_origin[1])))
         self._changed(catalog=False)
 
-    def extend_axis(self, name, values):
-        """Add values to the end of an axis (in order, for a sorted one)."""
+    def axis_bounds(self, name):
+        """``(start, end)`` arrays of the interval each value of an axis stands for, or None."""
+        b = self._native.axis_bounds(self.name, name)
+        return None if b is None else tuple(_table.values_from_native(x) for x in b)
+
+    def axis_attrs(self, name) -> dict:
+        """Attributes of an axis."""
+        for a in self.meta["axes"]:
+            if a["name"] == name:
+                return a["attrs"]
+        raise KeyError(f"array {self.name!r} has no axis {name!r}")
+
+    def extend_axis(self, name, values, bounds=None):
+        """Add values to the end of an axis (in order, for a sorted one); an axis with bounds
+        takes ``bounds=(start, end)`` for the new values too."""
         old = self.axis(name)
         vals = np.atleast_1d(np.asarray(values))
-        if old.dtype != object:
-            vals = vals.astype(old.dtype)
-        self._native.extend_axis(self.name, name, _table.values_to_native(name, vals))
+        conv = (lambda v: v) if old.dtype == object else (lambda v: v.astype(old.dtype))
+        vals = conv(vals)
+        nb = None
+        if bounds is not None:
+            b0, b1 = (conv(np.atleast_1d(np.asarray(b))) for b in bounds)
+            nb = (_table.values_to_native("start", b0), _table.values_to_native("end", b1))
+        self._native.extend_axis(self.name, name, _table.values_to_native(name, vals), nb)
         self._changed(catalog=False, axes=True)
 
 
@@ -671,6 +728,11 @@ class File:
     @property
     def path(self) -> str:
         return os.fspath(self._native.path)
+
+    @property
+    def identity(self) -> dict:
+        """``uuid``, ``generation`` (commits so far), ``created_by`` and ``written_by`` (SPEC §2.4)."""
+        return json.loads(self._native.identity())
 
     @property
     def workers(self) -> int:
@@ -734,7 +796,16 @@ class File:
             values = np.asarray(spec.values)
             if values.ndim != 1:
                 raise ValueError(f"axis {aname!r} values must be 1-D")
-            ax.append((aname, _table.values_to_native(aname, values), spec.sorted))
+            bounds = None
+            if spec.bounds is not None:
+                b0, b1 = (np.asarray(b) for b in spec.bounds)
+                if values.dtype != object:
+                    b0, b1 = b0.astype(values.dtype), b1.astype(values.dtype)
+                bounds = (_table.values_to_native("start", b0), _table.values_to_native("end", b1))
+            ax.append((aname, _table.values_to_native(aname, values), spec.sorted, bounds,
+                       None if spec.attrs is None else json.dumps(spec.attrs)))
+        if overview in ("mean", "sum", "mode") and self.grid.type != "regular" and self.grid.is_geographic:
+            _warn_geographic(f"{overview} overviews of {name!r}")
         self._native.create_array(name, np.dtype(dtype).name, [int(c) for c in chunks], ax, fill_value, overview, overview_levels,
                                   overview_decimals, None if pipelines is None else json.dumps(pipelines), codec_selection,
                                   json.dumps(attrs or {}))
@@ -745,6 +816,11 @@ class File:
         if s != self._attrs_json:
             self._native.set_attrs(s)
             self._attrs_json = s
+
+    def set_core_only(self, core_only=True):
+        """Use core codec steps only (never pcodec) for what this session writes from now
+        on, so that readers without pcodec can read it (SPEC §5)."""
+        self._native.set_core_only(bool(core_only))
 
     def flush(self):
         """Build overviews and commit a footer (the file stays open for writing)."""
@@ -816,17 +892,25 @@ def _grid_source(g):
 
 
 def create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False, workers=None,
-           max_memory=None) -> File:
+           max_memory=None, uuid=None, core_only=False) -> File:
     """Create a file. ``grid`` is embedded: a ``RegularGrid`` (or any object with ``crs``,
     ``transform``, ``shape``, ``levels`` and ``mask(0)``), an ``IrregularGrid``, or the grid
     of an existing file (a path, ``File`` or ``Grid``). ``grid_file`` instead references the grid of an existing
     file by fingerprint; with ``cells`` (level-0 cell ids of an irregular grid, in storage
     order) the file covers only those cells and has no overview levels. With ``stream``, the
-    file is written as a stream (SPEC §7). ``workers`` and ``max_memory`` as in ``open``."""
-    return _workers(_create(path, grid, grid_file=grid_file, cells=cells, attrs=attrs, stream=stream), workers, max_memory)
+    file is written as a stream (SPEC §7). ``workers`` and ``max_memory`` as in ``open``.
+    ``uuid`` (lowercase hyphenated) replaces the file's random UUID, so that tests can write
+    identical files. With ``core_only``, the file uses core codec steps only (never pcodec),
+    so that readers without pcodec can read all of it (SPEC §5); an irregular grid must then
+    use the polygons encoding, and can't be embedded from another file."""
+    f = _workers(_create(path, grid, grid_file=grid_file, cells=cells, attrs=attrs, stream=stream, core_only=core_only),
+                 workers, max_memory)
+    if uuid is not None:
+        f._native.set_uuid(str(uuid))
+    return f
 
 
-def _create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False) -> File:
+def _create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=False, core_only=False) -> File:
     """The body of ``create``."""
     if (grid is None) == (grid_file is None):
         raise ValueError("give exactly one of grid= or grid_file=")
@@ -839,17 +923,42 @@ def _create(path, grid=None, *, grid_file=None, cells=None, attrs=None, stream=F
         if gp is None:
             raise TypeError("grid_file must be a path, File, Collection or Grid")
         ids = None if cells is None else np.ascontiguousarray(np.atleast_1d(np.asarray(cells)), np.int64)
-        return File(_gulfo.create_on_grid(path, gp, True, ids, a, stream))
+        return File(_gulfo.create_on_grid(path, gp, True, ids, a, stream, core_only))
     gp = _grid_source(grid)
     if gp is not None:
-        return File(_gulfo.create_on_grid(path, gp, False, None, a, stream))
+        return File(_gulfo.create_on_grid(path, gp, False, None, a, stream, core_only))
     if getattr(grid, "type", "regular") == "irregular" and hasattr(grid, "_create"):
-        return File(grid._create(path, a, stream))
+        return File(grid._create(path, a, stream, core_only))
     if getattr(grid, "type", "regular") != "regular" or not hasattr(grid, "transform"):
         raise TypeError("grid must be a RegularGrid, an IrregularGrid, or the grid of an existing file")
     m = grid.mask(0) if callable(getattr(grid, "mask", None)) else getattr(grid, "mask", None)
-    return File(_gulfo.create_regular(path, grid.crs, [float(v) for v in grid.transform], tuple(int(s) for s in grid.shape),
-                                     None if m is None else np.ascontiguousarray(m, bool), getattr(grid, "levels", None), a, stream))
+    return File(_gulfo.create_regular(path, _crs_arg(grid.crs), [float(v) for v in grid.transform], tuple(int(s) for s in grid.shape),
+                                     None if m is None else np.ascontiguousarray(m, bool), getattr(grid, "levels", None), a, stream,
+                                     getattr(grid, "crs_epoch", None), core_only))
+
+
+def _warn_geographic(what):
+    """SPEC §3: areas on a geographic CRS are square degrees, biased toward high latitudes."""
+    warnings.warn(f"{what} are weighted by planar areas in square degrees on a geographic CRS, which "
+                  "overweights high latitudes; a projected (equal-area) CRS avoids this", stacklevel=3)
+
+
+def _crs_arg(crs) -> str:
+    """A CRS for the bindings: ``AUTHORITY:CODE`` as is, a PROJJSON dict as JSON text."""
+    return json.dumps(crs) if isinstance(crs, dict) else str(crs)
+
+
+def _pyproj_crs(crs):
+    """A pyproj CRS from a grid's ``crs`` (a string or a PROJJSON dict)."""
+    from pyproj import CRS
+    return CRS.from_json_dict(crs) if isinstance(crs, dict) else CRS.from_user_input(crs)
+
+
+def set_uuid_seed(seed=None):
+    """Make the UUIDs of new files reproducible (SPEC §2.4): after ``set_uuid_seed(n)`` the
+    files created get the same UUIDs in the same order, so tests write identical files.
+    ``set_uuid_seed(None)`` returns to random UUIDs. Affects the calling thread only."""
+    _gulfo.set_uuid_seed(None if seed is None else int(seed))
 
 
 def write_grid(path, grid) -> File:
@@ -858,17 +967,24 @@ def write_grid(path, grid) -> File:
     return open(path)
 
 
-def compact(src, dst=None, *, slack=0.01, merge=True, grids=None, workers=None, max_memory=None) -> dict:
+def compact(src, dst=None, *, slack=0.01, merge=True, grids=None, workers=None, max_memory=None,
+            spatial_major=False, share_chunks=False) -> dict:
     """Reclaim dead space and merge pending slices: ``merge=True`` merges every chunk with
     slices, ``merge="full"`` only full ones, ``merge=False`` none. In place, or into ``dst``.
     Merged chunks are rebuilt on ``workers`` threads, fewer at a time if needed to stay
-    within ``max_memory`` (as in ``open``)."""
+    within ``max_memory`` (as in ``open``).
+
+    Copies (with ``dst``) can also write each level's chunks ``spatial_major``, so a time
+    series at one place across every entry reads adjacent records, and ``share_chunks``:
+    identical chunks of an array level get one record (stream readers can't read the
+    result)."""
     m = {True: "all", False: "none", "full": "full"}.get(merge)
     if m is None:
         raise ValueError(f"merge must be True, False or 'full', not {merge!r}")
     before, after, rewritten = _gulfo.compact(os.fspath(src), None if dst is None else os.fspath(dst), float(slack), m,
                                              _resolver(grids), None if workers is None else int(workers),
-                                             None if max_memory is None else int(max_memory))
+                                             None if max_memory is None else int(max_memory),
+                                             bool(spatial_major), bool(share_chunks))
     return {"size_before": before, "size_after": after, "rewritten": rewritten}
 
 
@@ -997,10 +1113,10 @@ def _check_same_crs(a, b):
     if a == b:
         return
     try:
-        from pyproj import CRS
+        import pyproj  # noqa: F401
     except ImportError:
         raise ValueError(f"grids have different CRS strings ({a}, {b}); install pyproj to compare them") from None
-    if CRS.from_user_input(a) != CRS.from_user_input(b):
+    if _pyproj_crs(a) != _pyproj_crs(b):
         raise ValueError(f"grids are in different CRSs ({a}, {b})")
 
 
@@ -1157,6 +1273,8 @@ def write_crosswalk(path, source, target, *, chunks=(512, 512), attrs=None, grid
             if g.type == "subset" or not g.fingerprint:
                 raise ValueError("crosswalks are between whole grids as written to files")
         _check_same_crs(src.crs, tgt.crs)
+        if getattr(src, "is_geographic", False):
+            _warn_geographic("the crosswalk's overlap areas")
         if tgt.type == "regular":
             raise TypeError("resample crosswalks aren't stored (use Crosswalk.resample); for irregular → regular, "
                             "write the regular → irregular crosswalk and project with reverse=True")
@@ -1184,11 +1302,24 @@ def write_crosswalk(path, source, target, *, chunks=(512, 512), attrs=None, grid
 # --------------------------------------------------------------------------------------
 
 
+def allow_outside_paths(allow: bool = True) -> None:
+    """Let collection paths and library hrefs be absolute, have a scheme or host, or lead
+    outside the directory of the file that holds them (SPEC §6.3). Off by default; only
+    allow it for indexes and libraries you trust."""
+    _gulfo.allow_outside_paths(bool(allow))
+
+
+def set_lock_wait(wait: bool = True) -> None:
+    """Make writers wait for another writer's lock on a file instead of failing at once
+    (SPEC §6.2). Off by default."""
+    _gulfo.set_lock_wait(bool(wait))
+
+
 def _bbox_wgs84(crs, bbox):
     """The WGS84 box of ``bbox`` in ``crs`` with pyproj, or None."""
     try:
         from pyproj import CRS, Transformer
-        t = Transformer.from_crs(CRS.from_user_input(crs), CRS.from_epsg(4326), always_xy=True)
+        t = Transformer.from_crs(_pyproj_crs(crs), CRS.from_epsg(4326), always_xy=True)
         out = t.transform_bounds(*bbox, densify_pts=21)
     except Exception:  # noqa: BLE001 (no pyproj, or an unknown or local CRS: no WGS84 box)
         return None

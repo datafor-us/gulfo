@@ -2,8 +2,7 @@
 
 The Gulfo table types (SPEC §2.5) are bool, integers, floats, date32, timestamp[unit] (with an
 optional time zone), duration[unit], string, binary, null and list<T>. Arrow variants with the
-same content (large and view strings, dictionaries, large lists...) map onto those, as in the
-reference implementation. Null rows hold zero or an empty value; lists may not hold nulls.
+same content (large and view strings, dictionaries, large lists...) map onto those. Null rows hold zero or an empty value; lists may not hold nulls.
 """
 
 from __future__ import annotations

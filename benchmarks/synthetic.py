@@ -55,7 +55,7 @@ def coverage(n=100_000, seed=1):
     cells = shapely.transform(cells, lambda c: _displace(c, 1.0))
     cells = shapely.set_precision(cells, QUANTUM, mode="pointwise")
     cells = np.array([shapely.make_valid(g) if not g.is_valid else g for g in cells], dtype=object)
-    from gulfo_reference.grid import clean_coverage  # the noise-free coverage can still have float-rounding defects
+    from gulfo import clean_coverage  # the noise-free coverage can still have float-rounding defects
 
     cells = clean_coverage(cells, quantum=QUANTUM)
     keep = ~shapely.is_missing(cells)

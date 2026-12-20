@@ -25,7 +25,7 @@ geo = ["shapely>=2.1", "pyproj>=3.8"]
 gulfo = "gulfo.cli:main"
 
 [dependency-groups]
-# the Python prototype (the reference implementation) to check the bindings against
+# the independent Python reader (reference/) that checks what the bindings write
 dev = ["pytest>=8", "gulfo-reference"]
 
 [tool.uv.sources]

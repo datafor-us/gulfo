@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::error::{Error, Result};
 
 /// Threads that encode and decode chunks by default: encoding scales about 2.5-3x on
-/// threads and is flat past 8, as in the reference implementation.
+/// threads and is flat past 8.
 pub fn default_workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))

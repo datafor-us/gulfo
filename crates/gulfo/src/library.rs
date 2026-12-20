@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
-use crate::container::{Ref, Source, find_footer, read_manifest, read_record, zstd_decompress};
+use crate::container::{Ref, Source, find_footer, read_manifest, read_record};
 use crate::coverage;
 use crate::data::Data;
 use crate::error::{Result, bail, format_err, value_err};
 use crate::file::GridSource;
 use crate::grid::Grid;
-use crate::remote::{is_url, join, open_source, read_all};
+use crate::remote::{is_url, open_source, read_all, resolve};
 use crate::table::{self, ColType, Column, Table, Values};
 
 pub const LIBRARY_NAME: &str = "gulfo-library.json";
@@ -49,9 +49,9 @@ impl Library {
         self.data.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
     }
 
-    /// `href` resolved against the library's location.
-    pub fn href(&self, href: &str) -> PathBuf {
-        join(&self.location, href)
+    /// `href` resolved against the library's location, checked as SPEC §6.3 says.
+    pub fn href(&self, href: &str) -> Result<PathBuf> {
+        resolve(&self.location, href)
     }
 
     fn child(&self, href: &str) -> Result<Arc<Library>> {
@@ -59,7 +59,7 @@ impl Library {
         if let Some(k) = kids.get(href) {
             return Ok(k.clone());
         }
-        let k = Arc::new(Library::open(self.href(href))?);
+        let k = Arc::new(Library::open(self.href(href)?)?);
         kids.insert(href.to_string(), k.clone());
         Ok(k)
     }
@@ -71,7 +71,7 @@ impl Library {
             if g.get("fingerprint").and_then(Value::as_str) == Some(fingerprint)
                 && let Some(h) = g.get("href").and_then(Value::as_str)
             {
-                return Ok(Some(self.href(h)));
+                return Ok(Some(self.href(h)?));
             }
         }
         for c in self.list("children") {
@@ -155,7 +155,7 @@ impl Library {
                 out.push(rec.clone());
                 continue;
             };
-            let footer = open_source(self.href(h)).and_then(|s| find_footer(&*s));
+            let footer = self.href(h).and_then(open_source).and_then(|s| find_footer(&*s));
             let same = footer.is_ok_and(|r| rec.get("footer") == Some(&json!({"offset": r.offset, "length": r.length})));
             if !same {
                 out.push(rec.clone());
@@ -171,7 +171,7 @@ impl Library {
 pub const MAX_DISTINCT: usize = 64;
 
 /// Maps a bounding box in a CRS to WGS84 (lon/lat), or None when it can't. Libraries are
-/// written without PROJ: callers that have it supply this for the grid records' `bbox_wgs84`.
+/// written without PROJ: callers that have it supply this for the grid records' STAC `bbox`.
 pub type BboxFn = Arc<dyn Fn(&str, [f64; 4]) -> Option<[f64; 4]> + Send + Sync>;
 
 /// What `build_library` adds besides the scan.
@@ -181,7 +181,7 @@ pub struct LibraryOptions {
     pub description: Option<String>,
     pub attrs: Option<Map<String, Value>>,
     pub max_distinct: usize,
-    /// Without one, `bbox_wgs84` is null.
+    /// Without one, grid records' `bbox` is null (`proj:bbox` is always written).
     pub bbox_wgs84: Option<BboxFn>,
 }
 
@@ -236,7 +236,7 @@ fn float_json(x: f64) -> Value {
     serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
 }
 
-/// Row `i` of `values` (of type `ty`) as JSON, as the reference implementation writes
+/// Row `i` of `values` (of type `ty`) as JSON, as library records hold
 /// catalog and axis values: ISO dates and times (UTC with `Z` when `tz`), durations in
 /// seconds, non-finite floats as null, binary as hex.
 fn value_json(ty: &ColType, tz: bool, v: &Values, i: usize) -> Value {
@@ -387,8 +387,7 @@ fn array_record(src: &dyn Source, m: &Value, max_distinct: usize) -> Result<Valu
     let lens: Vec<usize> = axes.iter().map(Column::len).collect();
     let boxes = match truthy(m.get("coverage")) {
         Some(r) => {
-            let b = zstd_decompress(&read_record(src, Ref::from_json(r)?)?)?;
-            let rows: Vec<i64> = b.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect();
+            let rows = crate::table::decode_i64(&read_record(src, Ref::from_json(r)?)?, &crate::array::coverage_names(lens.len()))?;
             coverage::decode(&rows, n, &lens)?
         }
         None => vec![Vec::new(); n],
@@ -423,9 +422,8 @@ fn collection_arrays(src: &dyn Source, coll: &Value, max_distinct: usize) -> Res
             c.columns.retain(|c| c.name != "__member" && c.name != "__entry");
         }
         let defs = d.get("axes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-        let fill = sig.get("fill_value").and_then(Value::as_str).ok_or_else(|| format_err("collection signature has no fill value"))?;
         let mut rec = json!({
-            "dtype": sig["dtype"], "fill_value": serde_json::from_str::<Value>(fill)?,
+            "dtype": sig["dtype"], "fill_value": sig.get("fill_value").cloned().unwrap_or(Value::Null),
             "entries": cat.as_ref().map_or(0, |c| c.rows),
             "levels": d.get("levels").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0)),
             "catalog": catalog_record(cat.as_ref(), max_distinct),
@@ -450,34 +448,31 @@ fn bbox(grid: &Grid) -> Result<Option<[f64; 4]>> {
             let max = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
             Ok(Some([min(xs), min(ys), max(xs), max(ys)]))
         }
-        Grid::Irregular(g) => {
-            // cells without geometry have NaN bounds; a grid with no geometry at all has no box
-            let t = g.cell_columns(0, Some(&["xmin", "ymin", "xmax", "ymax"]))?;
-            let col = |k: &str| {
-                t.column(k).and_then(|c| c.values.as_f64()).ok_or_else(|| format_err(format!("cells table has no numeric {k:?} column")))
-            };
-            let (x0, y0, x1, y1) = (col("xmin")?, col("ymin")?, col("xmax")?, col("ymax")?);
-            if x0.iter().all(|x| x.is_nan()) {
-                return Ok(None);
-            }
-            let lo = |v: &[f64]| v.iter().filter(|x| !x.is_nan()).fold(f64::INFINITY, |a, &b| a.min(b));
-            let hi = |v: &[f64]| v.iter().filter(|x| !x.is_nan()).fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-            Ok(Some([lo(&x0), lo(&y0), hi(&x1), hi(&y1)]))
-        }
+        Grid::Irregular(g) => g.bbox(),
         Grid::Subset(_) => Err(value_err("a subset grid has no record")),
     }
 }
 
 fn grid_record(href: &str, grid: &Grid, info: &Map<String, Value>, opts: &LibraryOptions) -> Result<Value> {
     let b = bbox(grid)?;
-    let mut rec = json!({"href": href, "fingerprint": grid.fingerprint(), "type": grid.kind(), "crs": grid.crs(), "levels": grid.levels()});
+    let mut rec = json!({"href": href, "fingerprint": grid.fingerprint(), "type": grid.kind()});
+    match crate::grid::crs_json(grid.crs())? {
+        Value::String(s) => rec["proj:code"] = Value::String(s),
+        j => rec["proj:projjson"] = j,
+    }
     match grid {
-        Grid::Regular(g) => rec["shape"] = json!([g.shape.0, g.shape.1]),
-        _ => rec["cells"] = json!(grid.spatial_shape(0)[0]),
+        Grid::Regular(g) => {
+            rec["proj:shape"] = json!([g.shape.0, g.shape.1]);
+            rec["proj:transform"] = g.transform.iter().map(|&x| float_json(x)).collect();
+        }
+        _ => {
+            rec["cells"] = json!(grid.spatial_shape(0)[0]);
+            rec["levels"] = json!(grid.levels());
+        }
     }
     let wgs84 = b.zip(opts.bbox_wgs84.as_ref()).and_then(|(b, f)| f(grid.crs(), b)).filter(|v| v.iter().all(|x| x.is_finite()));
-    rec["bbox"] = b.map_or(Value::Null, |b| b.iter().map(|&x| float_json(x)).collect());
-    rec["bbox_wgs84"] = wgs84.map_or(Value::Null, |b| b.iter().map(|&x| float_json(x)).collect());
+    rec["bbox"] = wgs84.map_or(Value::Null, |b| b.iter().map(|&x| float_json(x)).collect());
+    rec["proj:bbox"] = b.map_or(Value::Null, |b| b.iter().map(|&x| float_json(x)).collect());
     extend(&mut rec, info);
     Ok(rec)
 }
@@ -573,6 +568,11 @@ pub fn build_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Va
             info.insert("size".into(), json!(meta.len()));
             info.insert("footer".into(), json!({"offset": footer.offset, "length": footer.length}));
             info.insert("updated".into(), json!(utc_seconds(meta.modified()?)));
+            for k in ["uuid", "generation"] {
+                if let Some(v) = man.get(k) {
+                    info.insert(k.into(), v.clone());
+                }
+            }
             let gdef = man.get("grid").cloned().unwrap_or(json!({}));
             let fattrs = man.get("attrs").filter(|a| !a.is_null()).cloned().unwrap_or(json!({}));
             let embedded = gdef.get("type").is_some();
@@ -708,7 +708,7 @@ pub fn write_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Pa
     let lib = build_library(root, opts)?;
     let path = root.join(LIBRARY_NAME);
     let tmp = root.join(format!("{LIBRARY_NAME}.tmp"));
-    // indented by one space, as the reference implementation writes it (JSON strings hold
+    // indented by one space (JSON strings hold
     // no raw newlines, so leading spaces are all indentation)
     let mut out = String::new();
     for line in serde_json::to_string_pretty(&lib)?.lines() {

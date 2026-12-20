@@ -1,9 +1,11 @@
 //! Lossless codec pipelines (SPEC §5): array->array filters, one array->bytes serializer,
 //! then bytes->bytes compressors. Decoding undoes them in reverse.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
-use crate::container::zstd_decompress;
+use crate::container::{zstd_decompress_exact, zstd_decompress_max};
 use crate::data::{DType, Data, Element, NdArray, strides};
 use crate::error::{Result, bail, format_err};
 
@@ -46,7 +48,10 @@ impl Step {
         let need = |k: &str| int(k).ok_or_else(|| format_err(format!("{name} needs an integer {k}")));
         Ok(match name {
             "decimal" => Step::Decimal {
-                exponent: need("exponent")? as i32,
+                exponent: match need("exponent")? {
+                    e @ 0..=22 => e as i32,
+                    e => bail!("decimal exponent {e} is outside 0..=22"),
+                },
                 mask: match v.get("mask") {
                     None => false,
                     Some(Value::Bool(b)) => *b,
@@ -99,6 +104,13 @@ pub struct Pipeline {
     pub compressors: Vec<Step>,
 }
 
+impl Default for Pipeline {
+    /// `[bytes]`, the pipeline of empty parts.
+    fn default() -> Pipeline {
+        Pipeline { filters: Vec::new(), serializer: Step::Bytes, compressors: Vec::new() }
+    }
+}
+
 impl Pipeline {
     pub fn from_json(v: &Value) -> Result<Pipeline> {
         let steps = v.as_array().ok_or_else(|| format_err(format!("bad pipeline {v}")))?;
@@ -147,6 +159,32 @@ pub fn pipelines_from_json(v: Option<&Value>) -> Result<Vec<Pipeline>> {
         Some(Value::Array(a)) => a.iter().map(Pipeline::from_json).collect(),
         Some(v) => bail!("bad pipelines {v}"),
     }
+}
+
+/// Parse an array's `pipelines` for reading (SPEC §2.6): a pipeline with an unknown step, or
+/// one that fails validation, doesn't stop the array opening; it becomes a `[bytes]`
+/// placeholder, listed with the reason, and only the chunks that use it can't be read.
+pub fn read_pipelines(v: Option<&Value>, dtype: DType) -> Result<(Vec<Pipeline>, BTreeMap<usize, String>)> {
+    let a = match v {
+        None | Some(Value::Null) => return Ok((Vec::new(), BTreeMap::new())),
+        Some(Value::Array(a)) => a,
+        Some(v) => bail!("bad pipelines {v}"),
+    };
+    if a.len() > 256 {
+        bail!("an array has at most 256 pipelines, not {}", a.len());
+    }
+    let mut out = Vec::with_capacity(a.len());
+    let mut bad = BTreeMap::new();
+    for (i, j) in a.iter().enumerate() {
+        match Pipeline::from_json(j).and_then(|p| validate(&p, dtype).map(|_| p)) {
+            Ok(p) => out.push(p),
+            Err(e) => {
+                bad.insert(i, e.to_string());
+                out.push(Pipeline::default());
+            }
+        }
+    }
+    Ok((out, bad))
 }
 
 /// Decode an array of `shape` and `dtype` encoded with `p`.
@@ -387,8 +425,8 @@ fn decode_serialized<'a>(
     for (k, s) in p.compressors.iter().enumerate().rev() {
         bytes = std::borrow::Cow::Owned(match s {
             Step::Zstd { .. } => match size {
-                Some(m) => zstd::bulk::decompress(&bytes, m).map_err(|e| format_err(format!("zstd: {e}")))?,
-                None => zstd_decompress(&bytes)?,
+                Some(m) => zstd_decompress_exact(&bytes, m)?,
+                None => zstd_decompress_max(&bytes, pcodec_max_size(n, ser))?,
             },
             Step::Shuffle { element_size } => {
                 // a last shuffle by the value size: read the values straight from the planes
@@ -409,7 +447,11 @@ fn decode_serialized<'a>(
             if bytes.len() != n * ser.size() {
                 bail!("chunk holds {} bytes, expected {} {} values", bytes.len(), n, ser.name());
             }
-            Data::from_le_bytes(ser, &bytes[..want * ser.size()])?
+            let raw = &bytes[..want * ser.size()];
+            if ser == DType::Bool && raw.iter().any(|&b| b > 1) {
+                bail!("bool values must be bytes 0 or 1");
+            }
+            Data::from_le_bytes(ser, raw)?
         }
         Step::Pcodec { .. } => pcodec_decode(&bytes, ser, n, prefix)?,
         _ => unreachable!(),
@@ -427,14 +469,20 @@ fn check_axis(axis: usize, shape: &[usize]) -> Result<()> {
     Ok(())
 }
 
+/// A bound on the size of a pcodec stream of `n` values of `dtype`: pcodec never needs much
+/// more than the raw values (SPEC §6.3).
+fn pcodec_max_size(n: usize, dtype: DType) -> usize {
+    n.saturating_mul(dtype.size()).saturating_mul(2).saturating_add(1 << 16)
+}
+
 /// Decode `n` pcodec values, or only the first `prefix` of them: pcodec decodes in batches,
-/// and stops once it has them.
+/// and stops once it has them. A stream of more than `n` values is an error, found before
+/// they are decoded. pcodec itself rejects format versions it doesn't support and number
+/// types other than the one asked for (SPEC §5).
 fn pcodec_decode(b: &[u8], dtype: DType, n: usize, prefix: Option<usize>) -> Result<Data> {
     fn go<T: pco::data_types::Number + Default>(b: &[u8], n: usize, prefix: Option<usize>) -> Result<Vec<T>> {
         let err = |e: pco::errors::PcoError| format_err(format!("pcodec: {e}"));
-        let Some(want) = prefix.filter(|&w| w < n) else {
-            return pco::standalone::simple_decompress::<T>(b).map_err(err);
-        };
+        let want = prefix.map_or(n, |w| w.min(n));
         use pco::standalone::{DecompressorItem, FileDecompressor};
         let (fd, mut src) = FileDecompressor::new(b).map_err(err)?;
         // reads are whole batches of 256 (or the rest of a pcodec chunk), so leave room for one
@@ -458,6 +506,16 @@ fn pcodec_decode(b: &[u8], dtype: DType, n: usize, prefix: Option<usize>) -> Res
                 left -= r.n_processed;
             }
             src = cd.into_src();
+            if got >= want {
+                // all of them: nothing may follow
+                if want == n && (left > 0 || matches!(fd.chunk_decompressor::<T, _>(src).map_err(err)?, DecompressorItem::Chunk(_))) {
+                    bail!("pcodec: more than {n} values");
+                }
+                break;
+            }
+        }
+        if got < want {
+            bail!("pcodec: {got} values, expected {n}");
         }
         out.truncate(want);
         Ok(out)
@@ -761,7 +819,7 @@ pub(crate) fn pack_bits(bits: &[bool]) -> Vec<u8> {
 fn decimal_decode(v: &[i64], e: i32, dtype: DType, side: Option<&[u8]>) -> Result<Data> {
     let scale = pow10(e);
     let mask = match side {
-        Some(s) if !s.is_empty() => Some(unpack_bits(&zstd_decompress(s)?, v.len())?),
+        Some(s) if !s.is_empty() => Some(unpack_bits(&zstd_decompress_exact(s, v.len().div_ceil(8))?, v.len())?),
         _ => None,
     };
     let special = |i: usize| -> Result<Option<f64>> {
@@ -1070,14 +1128,32 @@ impl Selection {
 const RANK_MARGIN: f64 = 0.10;
 const RANK_ZSTD_LEVEL: i32 = 1;
 
-/// Encode with one of `pipelines`: (pipeline index, bytes).
-pub fn encode_best(a: &Data, shape: &[usize], pipelines: &[Pipeline], mode: Selection) -> Result<(usize, Vec<u8>)> {
-    if pipelines.is_empty() {
+/// Whether a pipeline uses an extension step (SPEC §5), which core readers lack.
+pub fn uses_extension(p: &Pipeline) -> bool {
+    p.steps().any(|s| matches!(s, Step::Pcodec { .. }))
+}
+
+/// Encode with one of `pipelines`: (pipeline index, bytes). `fallback` is the pipeline that
+/// always applies; ranking uses it only when no other does (SPEC §5). With `core`, pipelines
+/// with extension steps are skipped.
+pub fn encode_best(
+    a: &Data,
+    shape: &[usize],
+    pipelines: &[Pipeline],
+    mode: Selection,
+    fallback: usize,
+    core: bool,
+) -> Result<(usize, Vec<u8>)> {
+    if fallback >= pipelines.len() {
         bail!("no pipelines");
     }
+    if core && uses_extension(&pipelines[fallback]) {
+        bail!("the fallback pipeline {} uses pcodec, which a core-only writer doesn't use", pipelines[fallback].to_json());
+    }
+    let usable = |p: &Pipeline| !(core && uses_extension(p));
     if mode == Selection::Ranked {
         let mut est = Vec::new();
-        for (i, p) in pipelines[..pipelines.len() - 1].iter().enumerate() {
+        for (i, p) in pipelines.iter().enumerate().filter(|(i, p)| *i != fallback && usable(p)) {
             let mut q = p.clone();
             for s in &mut q.compressors {
                 if let Step::Zstd { level } = s {
@@ -1089,10 +1165,10 @@ pub fn encode_best(a: &Data, shape: &[usize], pipelines: &[Pipeline], mode: Sele
             }
         }
         if est.is_empty() {
-            let i = pipelines.len() - 1;
+            let i = fallback;
             return match encode(a, shape, &pipelines[i])? {
                 Some(b) => Ok((i, b)),
-                None => bail!("no pipeline could encode the chunk (last pipeline must be unconditional)"),
+                None => bail!("no pipeline could encode the chunk (the fallback must be unconditional)"),
             };
         }
         let low = est.iter().map(|e| e.2.len()).min().unwrap() as f64;
@@ -1108,7 +1184,7 @@ pub fn encode_best(a: &Data, shape: &[usize], pipelines: &[Pipeline], mode: Sele
         return Ok(best.unwrap());
     }
     let mut best: Option<(usize, Vec<u8>)> = None;
-    for (i, p) in pipelines.iter().enumerate() {
+    for (i, p) in pipelines.iter().enumerate().filter(|(_, p)| usable(p)) {
         let Some(b) = encode(a, shape, p)? else { continue };
         if best.as_ref().is_none_or(|x| b.len() < x.1.len()) {
             best = Some((i, b));
@@ -1117,7 +1193,7 @@ pub fn encode_best(a: &Data, shape: &[usize], pipelines: &[Pipeline], mode: Sele
             break;
         }
     }
-    best.ok_or_else(|| format_err("no pipeline could encode the chunk (last pipeline must be unconditional)"))
+    best.ok_or_else(|| format_err("no pipeline could encode the chunk (the fallback must be unconditional)"))
 }
 
 /// Smallest e in 0..=6 such that every finite value except -0.0 round-trips through
@@ -1138,8 +1214,26 @@ pub fn detect_decimal_exponent(sample: &Data) -> Option<i32> {
 }
 
 /// Candidate pipelines for an array (SPEC §5); `axis` is the dimension to try delta/xor
-/// along (a sorted axis such as time). The last is the unconditional fallback.
-pub fn default_pipelines(dtype: DType, axis: Option<usize>, sample: Option<&Data>) -> Vec<Pipeline> {
+/// along (a sorted axis such as time). The last is the unconditional fallback. With `core`,
+/// only core steps (SPEC §5): byte shuffle and zstd where `pcodec` would be.
+pub fn default_pipelines(dtype: DType, axis: Option<usize>, sample: Option<&Data>, core: bool) -> Vec<Pipeline> {
+    if core {
+        return default_pipelines(dtype, axis, sample, false)
+            .into_iter()
+            .filter_map(|mut p| {
+                if !matches!(p.serializer, Step::Pcodec { .. }) {
+                    return Some(p);
+                }
+                // only the decimal step makes a pcodec pipeline worth keeping without pcodec
+                let ser = *p.dtypes(dtype).ok()?.last()?;
+                (ser != dtype).then(|| {
+                    p.serializer = Step::Bytes;
+                    p.compressors = vec![Step::Shuffle { element_size: ser.size() }, Step::Zstd { level: 5 }];
+                    p
+                })
+            })
+            .collect();
+    }
     let ts = dtype.size();
     let p = |steps: Vec<Step>| {
         let i = steps.iter().position(Step::is_serializer).unwrap();
@@ -1175,8 +1269,8 @@ pub fn default_pipelines(dtype: DType, axis: Option<usize>, sample: Option<&Data
     out
 }
 
-/// Check a pipeline built by hand.
-pub fn validate(p: &Pipeline) -> Result<()> {
+/// Check a pipeline built by hand: steps in their phases, each accepting its input (SPEC §5).
+pub fn validate(p: &Pipeline, dtype: DType) -> Result<()> {
     if !p.filters.iter().all(Step::is_filter) || !p.serializer.is_serializer() {
         bail!("misplaced step in pipeline {}", p.to_json());
     }
@@ -1187,7 +1281,40 @@ pub fn validate(p: &Pipeline) -> Result<()> {
             _ => bail!("misplaced step in pipeline {}", p.to_json()),
         }
     }
+    for s in &p.filters {
+        if let Step::Decimal { exponent, .. } = s
+            && !(0..=22).contains(exponent)
+        {
+            bail!("decimal exponent {exponent} is outside 0..=22");
+        }
+    }
+    let ser = *p.dtypes(dtype)?.last().unwrap();
+    if matches!(p.serializer, Step::Pcodec { .. }) && (ser.size() < 2 || ser == DType::Bool) {
+        bail!("pcodec does not apply to {}", ser.name());
+    }
     Ok(())
+}
+
+/// Whether a pipeline can refuse a chunk (has a conditional step).
+pub fn is_conditional(p: &Pipeline) -> bool {
+    p.filters.iter().any(|s| matches!(s, Step::Decimal { .. }))
+}
+
+/// Check an array's pipelines and fallback (SPEC §5): at most 256 valid pipelines, and a
+/// fallback without conditional steps. Returns the fallback's index.
+pub fn validate_all(pipelines: &[Pipeline], dtype: DType, fallback: Option<usize>) -> Result<usize> {
+    if pipelines.is_empty() || pipelines.len() > 256 {
+        bail!("an array has 1 to 256 pipelines, not {}", pipelines.len());
+    }
+    for p in pipelines {
+        validate(p, dtype)?;
+    }
+    let f = fallback.unwrap_or(pipelines.len() - 1);
+    let Some(fp) = pipelines.get(f) else { bail!("fallback {f} is not a pipeline") };
+    if is_conditional(fp) {
+        bail!("the fallback pipeline {} has a conditional step", fp.to_json());
+    }
+    Ok(f)
 }
 
 /// A JSON object for a step name, for building pipelines by hand.
@@ -1203,6 +1330,67 @@ pub fn step_json(name: &str, params: &[(&str, Value)]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pj(v: Value) -> Pipeline {
+        Pipeline::from_json(&v).unwrap()
+    }
+
+    #[test]
+    fn unsupported_pipelines_are_placeholders() {
+        let v = json!([
+            [{"name": "bytes"}, {"name": "zstd", "level": 3}],
+            [{"name": "lz77"}],
+            [{"name": "decimal", "exponent": 30}, {"name": "bytes"}],
+            [{"name": "bytes"}, {"name": "shuffle", "element_size": 3}],
+            [{"name": "bytes"}]
+        ]);
+        let (p, bad) = read_pipelines(Some(&v), DType::Float32).unwrap();
+        assert_eq!(p.len(), 5);
+        assert_eq!(bad.keys().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(p[1], Pipeline::default());
+        assert!(bad[&1].contains("lz77"), "{}", bad[&1]);
+        // pcodec on an 8-bit type is invalid for that dtype only
+        let v = json!([[{"name": "pcodec"}]]);
+        assert_eq!(read_pipelines(Some(&v), DType::Int8).unwrap().1.len(), 1);
+        assert!(read_pipelines(Some(&v), DType::Int16).unwrap().1.is_empty());
+        let many = Value::Array(vec![json!([{"name": "bytes"}]); 257]);
+        assert!(read_pipelines(Some(&many), DType::Int16).is_err());
+    }
+
+    #[test]
+    fn fallback_rules() {
+        let dec = pj(json!([{"name": "decimal", "exponent": 2}, {"name": "bytes"}]));
+        let raw = pj(json!([{"name": "bytes"}, {"name": "zstd"}]));
+        assert_eq!(validate_all(&[dec.clone(), raw.clone()], DType::Float64, None).unwrap(), 1);
+        assert!(validate_all(&[raw.clone(), dec.clone()], DType::Float64, None).is_err());
+        assert_eq!(validate_all(&[raw.clone(), dec.clone()], DType::Float64, Some(0)).unwrap(), 0);
+        assert!(validate_all(std::slice::from_ref(&raw), DType::Float64, Some(1)).is_err());
+        assert!(validate_all(&[], DType::Float64, None).is_err());
+        assert!(validate_all(&vec![raw.clone(); 257], DType::Float64, None).is_err());
+        // ranked selection skips the fallback while another pipeline applies
+        let a = Data::from_vec(vec![1.25f64, 2.5, 3.75, 4.0]);
+        let ps = [raw.clone(), dec.clone()];
+        assert_eq!(encode_best(&a, &[4], &ps, Selection::Ranked, 0, false).unwrap().0, 1);
+        let b = Data::from_vec(vec![1.2345f64, 2.5, 3.75, 4.0]);
+        assert_eq!(encode_best(&b, &[4], &ps, Selection::Ranked, 0, false).unwrap().0, 0);
+    }
+
+    #[test]
+    fn decode_rejects_bad_payloads() {
+        // bool bytes must be 0 or 1
+        assert!(decode(&[0, 1, 1], &Pipeline::default(), DType::Bool, &[3]).is_ok());
+        assert!(decode(&[0, 1, 2], &Pipeline::default(), DType::Bool, &[3]).is_err());
+        // pcodec holding more values than the chunk
+        let pc = pj(json!([{"name": "pcodec"}]));
+        let b = encode(&Data::from_vec((0..10i32).collect::<Vec<_>>()), &[10], &pc).unwrap().unwrap();
+        assert!(decode(&b, &pc, DType::Int32, &[10]).is_ok());
+        assert!(decode(&b, &pc, DType::Int32, &[5]).is_err());
+        assert!(decode(&b, &pc, DType::Int32, &[20]).is_err());
+        // zstd that decompresses past the chunk's size
+        let z = pj(json!([{"name": "bytes"}, {"name": "zstd"}]));
+        let b = encode(&Data::from_vec(vec![7i32; 10]), &[10], &z).unwrap().unwrap();
+        assert!(decode(&b, &z, DType::Int32, &[5]).is_err());
+    }
 
     #[test]
     fn shuffle_round_trip() {

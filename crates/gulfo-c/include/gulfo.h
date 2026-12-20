@@ -46,6 +46,10 @@ typedef struct gulfo_file gulfo_file;
 #define GULFO_EMBED 0     /* copy the grid into the new file */
 #define GULFO_REFERENCE 1 /* reference it by fingerprint (SPEC §1.5) */
 
+/* flags of the create functions */
+#define GULFO_STREAM 1    /* write as a stream (SPEC §7) */
+#define GULFO_CORE_ONLY 2 /* core codec steps only, never pcodec (SPEC §5) */
+
 /* gulfo_compact */
 #define GULFO_MERGE_NONE 0 /* no merging of slices */
 #define GULFO_MERGE_ALL 1  /* every chunk with slices: for a complete run */
@@ -64,20 +68,28 @@ int64_t gulfo_last_error(char *buf, size_t len);
  * (gulfo-library.json), or a JSON array of those; NULL for none. */
 int gulfo_open(const char *path, const char *mode, const char *grids, gulfo_file **out);
 
-/* Create a file on a new regular grid of nrows x ncols cells. transform is the affine
- * transform (x0, dx, rx, y0, ry, dy) as in GDAL. mask (row-major, nrows*ncols bytes,
- * nonzero = valid cell) may be NULL. levels < 0 adds overview levels until the larger side
- * is at most 256 cells. attrs_json is a JSON object or NULL. With stream nonzero, the file
- * is written as a stream (SPEC §7). */
+/* Create a file on a new regular grid of nrows x ncols cells. crs is "AUTHORITY:CODE"
+ * (such as "EPSG:32615") or a PROJJSON object as JSON text. transform is the affine
+ * [a, b, c, d, e, f] of SPEC §3: x = a*col + b*row + c, y = d*col + e*row + f. mask (row-major, nrows*ncols bytes,
+ * nonzero = valid cell) may be NULL. levels is the default overview depth of new arrays
+ * (not stored in the file); levels < 0 adds levels until the larger side is at most 256
+ * cells. attrs_json is a JSON object or NULL. flags: GULFO_STREAM writes the file as a
+ * stream (SPEC §7); GULFO_CORE_ONLY uses core codec steps only, so that readers without
+ * pcodec can read the whole file (SPEC §5). */
 int gulfo_create_regular(const char *path, const char *crs, const double transform[6], int64_t nrows, int64_t ncols,
-                        const uint8_t *mask, int levels, const char *attrs_json, int stream, gulfo_file **out);
+                        const uint8_t *mask, int levels, const char *attrs_json, int flags, gulfo_file **out);
 
 /* Create a file on the grid of an existing file (grid_path), embedded (GULFO_EMBED) or
  * referenced (GULFO_REFERENCE). With cells (n_cells level-0 cell ids of an irregular grid,
  * in storage order, and GULFO_REFERENCE), the file covers only those cells and its arrays
- * have no overview levels. */
+ * have no overview levels. flags as for gulfo_create_regular; GULFO_CORE_ONLY can't embed
+ * an irregular grid. */
 int gulfo_create_on_grid(const char *path, const char *grid_path, int how, const int64_t *cells, int64_t n_cells,
-                        const char *attrs_json, int stream, gulfo_file **out);
+                        const char *attrs_json, int flags, gulfo_file **out);
+
+/* Use core codec steps only (never pcodec) for what this session writes from now on
+ * (core_only nonzero), or any steps. */
+int gulfo_set_core_only(gulfo_file *f, int core_only);
 
 /* For an append session: compact in place on close (merging full chunks only) when the
  * file exceeds threshold times its live bytes (threshold <= 0: never), or with merge_full
@@ -105,7 +117,8 @@ int gulfo_compact(const char *src, const char *dst, double slack, int merge, con
  *   "dtype"     "int8" ... "uint64", "float32", "float64", "bool" (required)
  *   "chunks"    chunk size per dimension (required)
  *   "axes"      [{"name": ..., "values": [...], "sorted": true|false|null}, ...] in
- *               dimension order (values: numbers or strings; sorted null: detect)
+ *               dimension order (values: numbers or strings; sorted null: detect); an axis
+ *               may add "bounds": {"start": [...], "end": [...]} and "attrs": {...}
  *   "fill_value" number, "NaN", "Infinity", "-Infinity", or null (default: NaN for floats,
  *               none otherwise)
  *   "overview"  "mean", "sum", "min", "max", "mode", "nearest", or null (none)
@@ -134,9 +147,10 @@ int gulfo_extend_axis(gulfo_file *f, const char *name, const char *axis, const c
 
 /* --- reading -------------------------------------------------------------------------- */
 
-/* The file as JSON: {"grid": {type, crs, fingerprint, levels, shapes}, "attrs", "arrays":
+/* The file as JSON: {"grid": {type, crs (a string or PROJJSON object), crs_epoch,
+ * fingerprint, levels (overview levels the grid allows), shapes}, "attrs", "arrays":
  * {name: {dtype, dtype_code, dims, levels, shapes (per level), chunks, n_entries,
- * fill_value, overview, axes: [{name, sorted, values}], attrs}}}. */
+ * fill_value, overview, axes: [{name, sorted, values[, bounds, attrs]}], attrs}}}. */
 int64_t gulfo_info_json(gulfo_file *f, char *buf, size_t len);
 
 /* An array's catalog as JSON: {"rows", "columns": [{"name", "type", "values"}]}. */

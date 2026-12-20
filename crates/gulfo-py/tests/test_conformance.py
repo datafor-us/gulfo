@@ -2,7 +2,6 @@
 
 import json
 import math
-import os
 import pathlib
 import shutil
 
@@ -94,7 +93,11 @@ def test_file(case, tmp_path):
 
 @pytest.mark.parametrize("case", _case("error"))
 def test_error(case):
-    if case["stage"] == "open":
+    if case.get("collection"):
+        with pytest.raises((gulfo.FormatError, gulfo.CollectionError)), \
+                gulfo.open_collection(ROOT / case["path"], grids=_grids(case)) as c:
+            c[case["array"]].read(level=case["level"])
+    elif case["stage"] == "open":
         with pytest.raises(gulfo.FormatError):
             gulfo.open(ROOT / case["path"], grids=_grids(case))
     else:
@@ -126,8 +129,13 @@ def test_journal(case, tmp_path):
 
     q = tmp_path / pathlib.Path(case["path"]).name
     shutil.copy(ROOT / case["path"], q)
-    shutil.copy(ROOT / case["journal"], str(q) + ".gulfo-journal")
-    with gulfo.open(q) as f:
+    jp = pathlib.Path(str(q) + ".gulfo-journal")
+    shutil.copy(ROOT / case["journal"], jp)
+    digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+    before = digest(q), digest(jp)
+    with gulfo.open(q) as f:  # readers read through the journal and change nothing (§4.3)
         _same(f["v"].read().data, np.load(ROOT / case["data"]))
-    assert not os.path.exists(str(q) + ".gulfo-journal")
-    assert hashlib.sha256(q.read_bytes()).hexdigest() == case["sha256_after"]
+    assert jp.exists() and (digest(q), digest(jp)) == before
+    with gulfo.open(q, "a") as f:  # a writer replays or deletes it
+        assert not jp.exists()
+        _same(f["v"].read().data, np.load(ROOT / case["data"]))

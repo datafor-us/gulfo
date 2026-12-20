@@ -1,25 +1,20 @@
 [project]
 name = "gulfo-reference"
 version = "0.1.0.dev0"
-description = "Reference implementation (Python prototype) of the Gulfo grid data format"
+description = "Independent reader and checker for the Gulfo grid data format"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT OR Apache-2.0"
 dependencies = [
     "numpy>=2.0",
-    "numcodecs[pcodec]>=0.15",
+    "pcodec>=0.3",
     "pyarrow>=18",
-    "polars>=1.0",
     "shapely>=2.0",
     "zstandard>=0.23",
-    "pyproj>=3.8.0",
 ]
 
 [project.scripts]
 gulfo-reference = "gulfo_reference.cli:main"
-
-[project.optional-dependencies]
-convert = ["rasterio>=1.4"]
 
 [dependency-groups]
 dev = ["pytest>=8"]

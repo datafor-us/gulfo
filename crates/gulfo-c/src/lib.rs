@@ -21,7 +21,7 @@ use gulfo::codecs::{Selection, pipelines_from_json};
 use gulfo::data::{DType, Data, NdArray, Scalar};
 use gulfo::overview::Method;
 use gulfo::table::{ColType, Column, Table, Values};
-use gulfo::{ArraySpec, Decimals, File, Grid, GridSource, Grids, Merge, NewGrid, RegularGrid};
+use gulfo::{ArraySpec, CreateOptions, Decimals, File, Grid, GridSource, Grids, Merge, NewGrid, RegularGrid};
 use serde_json::{Map, Value, json};
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
@@ -325,7 +325,17 @@ fn spec(v: &Value) -> R<ArraySpec> {
     for a in o.get("axes").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
         let name = a.get("name").and_then(Value::as_str).ok_or("axis needs \"name\"")?;
         let values = column(name, a.get("values").ok_or("axis needs \"values\"")?)?;
-        s = s.axis(name, values, a.get("sorted").and_then(Value::as_bool));
+        let mut x = gulfo::AxisSpec::new(name, values, a.get("sorted").and_then(Value::as_bool));
+        if let Some(b) = a.get("bounds").filter(|b| !b.is_null()) {
+            let part = |k: &str| column(k, b.get(k).ok_or("axis bounds need \"start\" and \"end\"")?);
+            x = x.bounds(part("start")?, part("end")?);
+        }
+        match a.get("attrs") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(m)) => x = x.attrs(m.clone()),
+            Some(_) => return Err("axis attrs must be an object".into()),
+        }
+        s = s.axis_spec(x);
     }
     if let Some(f) = o.get("fill_value").filter(|x| !x.is_null()) {
         s.fill_value = Some(Scalar::from_json(f)?);
@@ -356,8 +366,20 @@ fn info(f: &File) -> Value {
     let g = &f.grid;
     let mut arrays = Map::new();
     for a in &f.arrays {
-        let axes: Vec<Value> =
-            a.axes.iter().map(|x| json!({"name": x.name, "sorted": x.sorted, "values": column_json(&x.values)})).collect();
+        let axes: Vec<Value> = a
+            .axes
+            .iter()
+            .map(|x| {
+                let mut j = json!({"name": x.name, "sorted": x.sorted, "values": column_json(&x.values)});
+                if let Some((s, e)) = &x.bounds {
+                    j["bounds"] = json!({"start": column_json(s), "end": column_json(e)});
+                }
+                if !x.attrs.is_empty() {
+                    j["attrs"] = Value::Object(x.attrs.clone());
+                }
+                j
+            })
+            .collect();
         arrays.insert(
             a.name.clone(),
             json!({
@@ -376,7 +398,7 @@ fn info(f: &File) -> Value {
         );
     }
     json!({
-        "grid": {"type": g.kind(), "crs": g.crs(), "fingerprint": g.fingerprint(), "levels": g.levels(),
+        "grid": {"type": g.kind(), "crs": gulfo::grid::crs_json(g.crs()).unwrap_or(Value::Null), "crs_epoch": g.crs_epoch(), "fingerprint": g.fingerprint(), "levels": g.levels(),
                  "shapes": (0..=g.levels()).map(|l| g.spatial_shape(l)).collect::<Vec<_>>()},
         "attrs": f.attrs(),
         "arrays": arrays,
@@ -426,7 +448,7 @@ pub unsafe extern "C" fn gulfo_create_regular(
     mask: *const u8,
     levels: c_int,
     attrs_json: *const c_char,
-    stream: c_int,
+    flags: c_int,
     out: *mut *mut GulfoFile,
 ) -> c_int {
     status(|| {
@@ -444,8 +466,19 @@ pub unsafe extern "C" fn gulfo_create_regular(
         let levels = (levels >= 0).then_some(levels as usize);
         let g = RegularGrid::new(crs, t, (h, w), mask, levels)?;
         let attrs = parse_json(unsafe { opt_text(attrs_json, "attrs")? }, "attrs")?.unwrap_or_else(|| json!({}));
-        put(out, File::create(path, NewGrid::Regular(g), attrs, stream != 0)?)
+        put(out, File::create_with(path, NewGrid::Regular(g), attrs, create_options(flags)?)?)
     })
+}
+
+pub const GULFO_STREAM: c_int = 1;
+pub const GULFO_CORE_ONLY: c_int = 2;
+
+/// `flags` of the create functions: GULFO_STREAM and GULFO_CORE_ONLY.
+fn create_options(flags: c_int) -> R<CreateOptions> {
+    if flags & !(GULFO_STREAM | GULFO_CORE_ONLY) != 0 {
+        return Err(format!("unknown create flags {flags}").into());
+    }
+    Ok(CreateOptions { stream: flags & GULFO_STREAM != 0, core_only: flags & GULFO_CORE_ONLY != 0 })
 }
 
 pub const GULFO_EMBED: c_int = 0;
@@ -459,7 +492,7 @@ pub unsafe extern "C" fn gulfo_create_on_grid(
     cells: *const i64,
     n_cells: i64,
     attrs_json: *const c_char,
-    stream: c_int,
+    flags: c_int,
     out: *mut *mut GulfoFile,
 ) -> c_int {
     status(|| {
@@ -480,7 +513,16 @@ pub unsafe extern "C" fn gulfo_create_on_grid(
             }
         };
         let attrs = parse_json(unsafe { opt_text(attrs_json, "attrs")? }, "attrs")?.unwrap_or_else(|| json!({}));
-        put(out, File::create(path, ng, attrs, stream != 0)?)
+        put(out, File::create_with(path, ng, attrs, create_options(flags)?)?)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_set_core_only(f: *mut GulfoFile, core_only: c_int) -> c_int {
+    status(|| {
+        let f = unsafe { handle(f)? };
+        f.set_core_only(core_only != 0)?;
+        Ok(())
     })
 }
 

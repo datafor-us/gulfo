@@ -27,8 +27,8 @@ use gulfo::data::{DType, Data, DataMut, DataRef, NdArray, NdRef, Scalar};
 use gulfo::overview::Method;
 use gulfo::table::{ColType, Column, Table, Values};
 use gulfo::{
-    ArraySpec, Collection, Decimals, File, Grid, GridSource, GridTarget, Grids, Merge, NewCells, NewGrid, NewIrregular, NewLevel,
-    RegularGrid,
+    ArraySpec, Collection, CreateOptions, Decimals, File, Grid, GridSource, GridTarget, Grids, Merge, NewCells, NewGrid, NewIrregular,
+    NewLevel, RegularGrid,
 };
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyReadwriteArrayDyn, PyUntypedArrayMethods};
 use pyo3::create_exception;
@@ -347,6 +347,9 @@ struct PyGrids {
     inner: Arc<Grids>,
 }
 
+/// An axis as passed from Python: (name, values, sorted, (lower, upper) bounds, attrs JSON).
+type PyAxis<'py> = (String, Bound<'py, PyAny>, Option<bool>, Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>, Option<String>);
+
 #[pymethods]
 impl PyGrids {
     #[new]
@@ -406,7 +409,8 @@ impl PyGrid {
 
 fn grid_info(g: &Grid) -> Value {
     let mut v = json!({
-        "type": g.kind(), "crs": g.crs(), "fingerprint": g.fingerprint(), "levels": g.levels(),
+        "type": g.kind(), "crs": gulfo::grid::crs_json(g.crs()).unwrap_or(Value::Null), "crs_epoch": g.crs_epoch(), "geographic": g.is_geographic(),
+        "fingerprint": g.fingerprint(), "levels": g.levels(),
         "spatial_dims": g.spatial_dims(),
         "shapes": (0..=g.levels()).map(|l| g.spatial_shape(l)).collect::<Vec<_>>(),
     });
@@ -440,8 +444,8 @@ fn grid_cells(g: &Grid, level: usize, columns: Option<&[&str]>) -> gulfo::Result
 /// Valid cells of a regular grid at `level` (None: every cell is valid).
 fn grid_mask<'py>(py: Python<'py>, g: &Grid, level: usize) -> PyResult<Option<Bound<'py, PyAny>>> {
     let Grid::Regular(r) = g else { return Err(value_error("only regular grids have masks")) };
-    if level > r.levels {
-        return Err(value_error(format!("the grid has {} overview levels", r.levels)));
+    if level > r.max_levels() {
+        return Err(value_error(format!("the grid has {} overview levels", r.max_levels())));
     }
     let (h, w) = r.spatial_shape(level);
     r.mask(level).py()?.map(|m| to_numpy(py, m.to_vec(), &[h, w])).transpose()
@@ -514,7 +518,7 @@ fn array_meta(a: &gulfo::Array) -> Value {
         "overview": a.overview,
         "n_entries": a.n_entries,
         "shapes": (0..=a.levels).map(|l| a.shape(l)).collect::<Vec<_>>(),
-        "axes": a.axes.iter().map(|x| json!({"name": x.name, "sorted": x.sorted})).collect::<Vec<_>>(),
+        "axes": a.axes.iter().map(|x| json!({"name": x.name, "sorted": x.sorted, "bounds": x.bounds.is_some(), "attrs": x.attrs})).collect::<Vec<_>>(),
         "pipelines": a.meta.get("pipelines"),
         "codec_selection": a.meta.get("codec_selection"),
         "attrs": a.attrs,
@@ -617,6 +621,33 @@ impl PyFile {
     /// Array names, in file order.
     fn array_names(&self) -> PyResult<Vec<String>> {
         Ok(self.lock()?.as_ref().unwrap().arrays.iter().map(|a| a.name.clone()).collect())
+    }
+
+    /// `uuid`, `generation`, `created_by` and `written_by` (SPEC §2.4), as JSON.
+    fn identity(&self) -> PyResult<String> {
+        let g = self.lock()?;
+        let f = g.as_ref().unwrap();
+        let id = f.identity();
+        Ok(json!({"uuid": id.uuid, "generation": id.generation, "created_by": id.created_by, "written_by": f.written_by}).to_string())
+    }
+
+    /// Use core codec steps only (never pcodec) for what this session writes from now on.
+    fn set_core_only(&self, core: bool) -> PyResult<()> {
+        let mut g = self.lock()?;
+        g.as_mut().unwrap().set_core_only(core).py()
+    }
+
+    /// Choose a new file's UUID before its first commit.
+    fn set_uuid(&self, uuid: &str) -> PyResult<()> {
+        let mut g = self.lock()?;
+        g.as_mut().unwrap().set_uuid(uuid).py()
+    }
+
+    /// The `written_by` of the manifests this session writes.
+    fn set_written_by(&self, s: &str) -> PyResult<()> {
+        let mut g = self.lock()?;
+        g.as_mut().unwrap().written_by = s.to_string();
+        Ok(())
     }
 
     /// Grid information as JSON.
@@ -722,6 +753,14 @@ impl PyFile {
         column_to_py(py, &x.values)
     }
 
+    /// The `(start, end)` bounds of an axis, as column dicts, or None.
+    fn axis_bounds<'py>(&self, py: Python<'py>, name: &str, axis: &str) -> PyResult<Option<(Bound<'py, PyDict>, Bound<'py, PyDict>)>> {
+        let g = self.lock()?;
+        let a = g.as_ref().unwrap().array(name).ok_or_else(|| no_array(name))?;
+        let x = a.axis(axis).ok_or_else(|| PyKeyError::new_err(format!("array {name:?} has no axis {axis:?}")))?;
+        x.bounds.as_ref().map(|(s, e)| Ok((column_to_py(py, s)?, column_to_py(py, e)?))).transpose()
+    }
+
     fn catalog<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
         let t = self.with_array(py, name, |a| a.catalog().py())?;
         table_to_py(py, &t)
@@ -801,7 +840,7 @@ impl PyFile {
         name: &str,
         dtype: &str,
         chunks: Vec<usize>,
-        axes: Vec<(String, Bound<'_, PyAny>, Option<bool>)>,
+        axes: Vec<PyAxis<'_>>,
         fill_value: Option<Bound<'_, PyAny>>,
         overview: Option<&str>,
         overview_levels: Option<usize>,
@@ -811,8 +850,18 @@ impl PyFile {
         attrs: &str,
     ) -> PyResult<()> {
         let mut s = ArraySpec::new(DType::parse(dtype).py()?, &chunks);
-        for (n, values, sorted) in &axes {
-            s = s.axis(n, column_from_py(values)?, *sorted);
+        for (n, values, sorted, bounds, attrs) in &axes {
+            let mut a = gulfo::AxisSpec::new(n, column_from_py(values)?, *sorted);
+            if let Some((b0, b1)) = bounds {
+                a = a.bounds(column_from_py(b0)?, column_from_py(b1)?);
+            }
+            if let Some(j) = attrs {
+                match serde_json::from_str(j).map_err(|e| value_error(e.to_string()))? {
+                    Value::Object(m) => a = a.attrs(m),
+                    _ => return Err(value_error(format!("axis {n:?} attrs must be a dict"))),
+                }
+            }
+            s = s.axis_spec(a);
         }
         s.fill_value = fill_value.as_ref().map(scalar).transpose()?;
         s.overview = overview.map(Method::parse).transpose().py()?;
@@ -874,9 +923,18 @@ impl PyFile {
         })
     }
 
-    fn extend_axis(&self, py: Python<'_>, name: &str, axis: &str, values: &Bound<'_, PyAny>) -> PyResult<()> {
+    #[pyo3(signature = (name, axis, values, bounds=None))]
+    fn extend_axis(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        axis: &str,
+        values: &Bound<'_, PyAny>,
+        bounds: Option<(Bound<'_, PyAny>, Bound<'_, PyAny>)>,
+    ) -> PyResult<()> {
         let c = column_from_py(values)?;
-        self.with_array(py, name, |a| a.extend_axis(axis, &c).py())
+        let b = bounds.map(|(s, e)| Ok::<_, PyErr>((column_from_py(&s)?, column_from_py(&e)?))).transpose()?;
+        self.with_array(py, name, |a| a.extend_axis_with_bounds(axis, &c, b.as_ref().map(|(s, e)| (s, e))).py())
     }
 }
 
@@ -964,11 +1022,12 @@ fn topology_roundtrip<'py>(py: Python<'py>, rings: Bound<'py, PyDict>, quantum: 
 }
 
 /// Create a file with a new irregular grid. `levels` holds a dict per level: numpy arrays
-/// ids, area, x, y, xmin, ymin, xmax, ymax, parent (overview levels), and either `rings`
-/// (topology; see `new_rings`) or `wkb` (a list of bytes or None).
+/// ids, area, x, y, xmin, ymin, xmax, ymax, parent (overview levels), either `rings`
+/// (topology; see `new_rings`) or `wkb` (a list of bytes or None), and optionally
+/// `attributes`, a list of column dicts of further cells-table columns.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, crs, topology, order, group_rows, levels, attrs, stream))]
+#[pyo3(signature = (path, crs, topology, order, group_rows, levels, attrs, stream, crs_epoch=None, core_only=false))]
 fn create_irregular(
     py: Python<'_>,
     path: PathBuf,
@@ -979,6 +1038,8 @@ fn create_irregular(
     levels: Vec<Bound<'_, PyDict>>,
     attrs: &str,
     stream: bool,
+    crs_epoch: Option<f64>,
+    core_only: bool,
 ) -> PyResult<PyFile> {
     let mut lv = Vec::with_capacity(levels.len());
     for d in &levels {
@@ -996,22 +1057,27 @@ fn create_irregular(
             bounds: [vec_of(d, "xmin")?, vec_of(d, "ymin")?, vec_of(d, "xmax")?, vec_of(d, "ymax")?],
             parent: if d.contains("parent")? { Some(vec_of(d, "parent")?) } else { None },
             cells,
+            attributes: match d.get_item("attributes")? {
+                Some(a) => a.cast::<PyList>()?.iter().map(|c| column_from_py(&c)).collect::<PyResult<_>>()?,
+                None => Vec::new(),
+            },
         });
     }
     let g = NewIrregular {
         crs: crs.to_string(),
+        crs_epoch,
         topology: topology.map(|t| parse_json(t, "topology")).transpose()?,
         order: parse_json(order, "order")?,
         group_rows,
         levels: lv,
     };
     let attrs = parse_json(attrs, "attrs")?;
-    Ok(new_file(py.detach(|| File::create(&path, NewGrid::Irregular(g), attrs, stream)).py()?))
+    Ok(new_file(py.detach(|| File::create_with(&path, NewGrid::Irregular(g), attrs, CreateOptions { stream, core_only })).py()?))
 }
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (path, crs, transform, shape, mask, levels, attrs, stream))]
+#[pyo3(signature = (path, crs, transform, shape, mask, levels, attrs, stream, crs_epoch=None, core_only=false))]
 fn create_regular(
     py: Python<'_>,
     path: PathBuf,
@@ -1022,6 +1088,8 @@ fn create_regular(
     levels: Option<usize>,
     attrs: &str,
     stream: bool,
+    crs_epoch: Option<f64>,
+    core_only: bool,
 ) -> PyResult<PyFile> {
     let mask = match mask {
         Some(m) => {
@@ -1034,15 +1102,17 @@ fn create_regular(
         }
         None => None,
     };
-    let g = RegularGrid::new(crs, transform, shape, mask, levels).py()?;
+    let mut g = RegularGrid::new(crs, transform, shape, mask, levels).py()?;
+    g.crs_epoch = crs_epoch;
     let attrs = parse_json(attrs, "attrs")?;
-    Ok(new_file(py.detach(|| File::create(&path, NewGrid::Regular(g), attrs, stream)).py()?))
+    Ok(new_file(py.detach(|| File::create_with(&path, NewGrid::Regular(g), attrs, CreateOptions { stream, core_only })).py()?))
 }
 
 /// Create a file on the grid of another file: embedded, referenced, or (with `cells`) a
 /// reference to some of its level-0 cells.
 #[pyfunction]
-#[pyo3(signature = (path, source, reference, cells, attrs, stream))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (path, source, reference, cells, attrs, stream, core_only=false))]
 fn create_on_grid(
     py: Python<'_>,
     path: PathBuf,
@@ -1051,7 +1121,9 @@ fn create_on_grid(
     cells: Option<PyReadonlyArray1<'_, i64>>,
     attrs: &str,
     stream: bool,
+    core_only: bool,
 ) -> PyResult<PyFile> {
+    let opts = CreateOptions { stream, core_only };
     let cells = cells.map(|c| c.as_array().to_vec());
     let attrs = parse_json(attrs, "attrs")?;
     // the grid of an open file or collection (already resolved, even if the file references
@@ -1069,7 +1141,7 @@ fn create_on_grid(
             (None, true) => NewGrid::Reference(grid),
             (None, false) => NewGrid::Embed(grid),
         };
-        File::create(&path, ng, attrs, stream).py()
+        File::create_with(&path, ng, attrs, opts).py()
     })?;
     Ok(new_file(f))
 }
@@ -1077,7 +1149,7 @@ fn create_on_grid(
 /// Compact `src` in place or into `dst`; returns (size_before, size_after, rewritten).
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (src, dst, slack, merge, grids, workers=None, max_memory=None))]
+#[pyo3(signature = (src, dst, slack, merge, grids, workers=None, max_memory=None, spatial_major=false, share_chunks=false))]
 fn compact(
     py: Python<'_>,
     src: PathBuf,
@@ -1087,6 +1159,8 @@ fn compact(
     grids: Option<PyRef<'_, PyGrids>>,
     workers: Option<usize>,
     max_memory: Option<u64>,
+    spatial_major: bool,
+    share_chunks: bool,
 ) -> PyResult<(u64, u64, u64)> {
     let merge = match merge {
         "all" => Merge::All,
@@ -1095,9 +1169,87 @@ fn compact(
         m => return Err(value_error(format!("merge must be True, False or 'full', not {m:?}"))),
     };
     let g = resolver(grids);
-    let workers = workers.unwrap_or_else(gulfo::default_workers);
-    let st = py.detach(|| gulfo::compact_with(&src, dst.as_deref(), slack, merge, &g, workers, max_memory)).py()?;
+    let opts = gulfo::CompactOptions { workers: workers.unwrap_or_else(gulfo::default_workers), max_memory, spatial_major, share_chunks };
+    let st = py.detach(|| gulfo::compact_opts(&src, dst.as_deref(), slack, merge, &g, &opts)).py()?;
     Ok((st.size_before, st.size_after, st.rewritten))
+}
+
+/// An in-place compaction that stops before replaying its journal, as a crash would (for tests).
+#[pyfunction]
+fn _compact_journal_only(py: Python<'_>, src: PathBuf, grids: Option<PyRef<'_, PyGrids>>) -> PyResult<()> {
+    let g = resolver(grids);
+    py.detach(|| gulfo::compact_journal_only(&src, 0.01, Merge::All, &g)).py()?;
+    Ok(())
+}
+
+/// Take the write lock and release it, which replays (or deletes) a leftover journal (for tests).
+#[pyfunction]
+fn _replay_journal(py: Python<'_>, path: PathBuf) -> PyResult<()> {
+    py.detach(|| gulfo::container::WriteLock::acquire(&path, false).map(drop)).py()?;
+    Ok(())
+}
+
+/// A NumPy array's dtype name, as a Gulfo data type.
+fn dtype_of(obj: &Bound<'_, PyAny>) -> PyResult<DType> {
+    let name: String = obj.getattr("dtype")?.getattr("name")?.extract()?;
+    DType::parse(&name).py()
+}
+
+/// Encode `data` with one pipeline (JSON): the stored bytes, or None if it doesn't apply (for benchmarks).
+#[pyfunction]
+fn _encode<'py>(py: Python<'py>, data: &Bound<'py, PyAny>, pipeline: &str) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    let (d, shape) = numpy_to_data(data, dtype_of(data)?)?;
+    let v: Value = serde_json::from_str(pipeline).map_err(|e| value_error(e.to_string()))?;
+    let p = gulfo::codecs::Pipeline::from_json(&v).py()?;
+    let b = gulfo::codecs::encode(&d, &shape, &p).py()?;
+    Ok(b.map(|b| PyBytes::new(py, &b)))
+}
+
+/// Encode `data` with the best of `pipelines` (JSON list) under a selection mode: (index, bytes) (for benchmarks).
+#[pyfunction]
+#[pyo3(signature = (data, pipelines, mode="ranked"))]
+fn _encode_best<'py>(py: Python<'py>, data: &Bound<'py, PyAny>, pipelines: &str, mode: &str) -> PyResult<(usize, Bound<'py, PyBytes>)> {
+    let (d, shape) = numpy_to_data(data, dtype_of(data)?)?;
+    let v: Value = serde_json::from_str(pipelines).map_err(|e| value_error(e.to_string()))?;
+    let ps = pipelines_from_json(Some(&v)).py()?;
+    let fallback = ps.len().saturating_sub(1);
+    let (i, b) = gulfo::codecs::encode_best(&d, &shape, &ps, Selection::parse(mode).py()?, fallback, false).py()?;
+    Ok((i, PyBytes::new(py, &b)))
+}
+
+/// The default pipelines (JSON) for an array of `sample`'s dtype with a time-like axis (for benchmarks).
+#[pyfunction]
+#[pyo3(signature = (sample, axis=Some(1), core_only=false))]
+fn _default_pipelines(sample: &Bound<'_, PyAny>, axis: Option<usize>, core_only: bool) -> PyResult<String> {
+    let dtype = dtype_of(sample)?;
+    let (d, _) = numpy_to_data(sample, dtype)?;
+    let ps = gulfo::codecs::default_pipelines(dtype, axis, Some(&d), core_only);
+    Ok(Value::Array(ps.iter().map(|p| p.to_json()).collect()).to_string())
+}
+
+/// Encode a table (columns as from `_table.to_native`) as a BLOB payload (for benchmarks).
+#[pyfunction]
+#[pyo3(signature = (columns, rows, group_rows=None))]
+fn _encode_table<'py>(
+    py: Python<'py>,
+    columns: &Bound<'py, PyList>,
+    rows: usize,
+    group_rows: Option<usize>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let t = table_from_py(columns, rows)?;
+    Ok(PyBytes::new(py, &gulfo::table::encode(&t, group_rows).py()?))
+}
+
+/// Decode a BLOB table payload and return its row count (for timing the decoder in benchmarks).
+#[pyfunction]
+fn _decode_table(py: Python<'_>, payload: &[u8]) -> PyResult<usize> {
+    py.detach(|| gulfo::table::decode(payload).map(|t| t.rows)).py()
+}
+
+/// Turn compaction's reuse of a neighbouring chunk's pipeline on or off (for benchmarks).
+#[pyfunction]
+fn _set_pipeline_hints(on: bool) {
+    gulfo::compact::set_pipeline_hints(on);
 }
 
 // --- collections ----------------------------------------------------------------------------
@@ -1224,6 +1376,13 @@ fn collection_of(
     let http = reader_options.map(http_options).transpose()?.unwrap_or_default();
     let opts = gulfo::ReadOptions { http, workers, max_memory };
     Ok(PyCollection { inner: py.detach(|| Collection::from_members_with(&paths, g, opts)).py()? })
+}
+
+/// Reproducible UUIDs for new files (seed), or random ones again (None).
+#[pyfunction]
+#[pyo3(signature = (seed=None))]
+fn set_uuid_seed(seed: Option<u64>) {
+    gulfo::set_uuid_seed(seed);
 }
 
 /// Write a collection index for member files; returns its manifest as JSON.
@@ -1399,8 +1558,8 @@ impl PyLibrary {
         self.inner.data.to_string()
     }
 
-    fn href(&self, href: &str) -> std::ffi::OsString {
-        self.inner.href(href).into_os_string()
+    fn href(&self, href: &str) -> PyResult<std::ffi::OsString> {
+        Ok(self.inner.href(href).py()?.into_os_string())
     }
 
     fn child(&self, py: Python<'_>, href: &str) -> PyResult<PyLibrary> {
@@ -1443,6 +1602,18 @@ fn library_options(
         })
     });
     Ok(gulfo::LibraryOptions { title, description, attrs, max_distinct, bbox_wgs84 })
+}
+
+/// Let collection paths and library hrefs lead outside the file's directory (SPEC §6.3).
+#[pyfunction]
+fn allow_outside_paths(allow: bool) {
+    gulfo::remote::allow_outside_paths(allow);
+}
+
+/// Whether writers wait for another writer's lock or fail at once (SPEC §6.2).
+#[pyfunction]
+fn set_lock_wait(wait: bool) {
+    gulfo::container::set_lock_wait(wait);
 }
 
 /// The library record of `root` as JSON text. `bbox_wgs84(crs, bbox)` returns the WGS84 box
@@ -1496,14 +1667,25 @@ fn _gulfo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(topology_roundtrip, m)?)?;
     m.add_function(wrap_pyfunction!(create_on_grid, m)?)?;
     m.add_function(wrap_pyfunction!(compact, m)?)?;
+    m.add_function(wrap_pyfunction!(_compact_journal_only, m)?)?;
+    m.add_function(wrap_pyfunction!(_replay_journal, m)?)?;
+    m.add_function(wrap_pyfunction!(_encode, m)?)?;
+    m.add_function(wrap_pyfunction!(_encode_best, m)?)?;
+    m.add_function(wrap_pyfunction!(_default_pipelines, m)?)?;
+    m.add_function(wrap_pyfunction!(_set_pipeline_hints, m)?)?;
+    m.add_function(wrap_pyfunction!(_encode_table, m)?)?;
+    m.add_function(wrap_pyfunction!(_decode_table, m)?)?;
     m.add_function(wrap_pyfunction!(open_collection, m)?)?;
     m.add_function(wrap_pyfunction!(collection_of, m)?)?;
     m.add_function(wrap_pyfunction!(write_collection_index, m)?)?;
+    m.add_function(wrap_pyfunction!(set_uuid_seed, m)?)?;
     m.add_class::<PyCrosswalk>()?;
     m.add_class::<PyLibrary>()?;
     m.add_function(wrap_pyfunction!(open_crosswalk, m)?)?;
     m.add_function(wrap_pyfunction!(resample, m)?)?;
     m.add_function(wrap_pyfunction!(open_library, m)?)?;
+    m.add_function(wrap_pyfunction!(allow_outside_paths, m)?)?;
+    m.add_function(wrap_pyfunction!(set_lock_wait, m)?)?;
     m.add_function(wrap_pyfunction!(build_library, m)?)?;
     m.add_function(wrap_pyfunction!(write_library, m)?)?;
     Ok(())

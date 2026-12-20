@@ -2,30 +2,31 @@
 index sizes (SPEC §4.6) and the Blosc comparison (SPEC §5), on a synthetic annual int32
 raster (see synthetic.py) written one year per session.
 
-    uv run --project reference python benchmarks/raster_figures.py [OUT_DIR] [--height 3072 --width 4096 --years 45]
+    uv run --project crates/gulfo-py python benchmarks/raster_figures.py [OUT_DIR] [--height 3072 --width 4096 --years 45]
 
-The run is written once as slices. Each way of compacting it then works on a copy. For
-"single pipeline" and "first" the copy is compacted with the array's pipelines or selection
-mode overridden; slices are the same either way, since they use the first pipeline.
+Each way of compacting works on its own file, written the same way. "single pipeline" and
+"first" declare their pipelines or selection mode on the array; slices are the same in every
+file, since they use the first pipeline, and for int32 with a time axis the default list starts
+with the single pipeline. Stored sizes and pipeline choices are read with the independent reader.
 """
 
 import argparse
+import json
 import os
 import shutil
 import sys
 import time
-from unittest import mock
 
 import numcodecs
 import numpy as np
 import zstandard
 
+import gulfo
 import gulfo_reference
-from gulfo_reference import codecs
-from gulfo_reference import container as C
-from gulfo_reference import file as F
+from gulfo import _gulfo
 
 sys.path.insert(0, os.path.dirname(__file__))
+import measure as M
 import synthetic as S
 
 ap = argparse.ArgumentParser()
@@ -47,21 +48,22 @@ def gb(n):
 
 yy, xx = np.mgrid[0:H, 0:W]
 mask = np.sin(xx / 900) + np.cos(yy / 700) + 0.4 * np.sin((xx + yy) / 230) > -0.6
-grid = gulfo_reference.RegularGrid(S.CRS, [10.0, 0, S.X0, 0, -10.0, S.Y0 + H * 10], (H, W), mask=mask)
+grid = gulfo.RegularGrid(S.CRS, [10.0, 0, S.X0, 0, -10.0, S.Y0 + H * 10], (H, W), mask=mask)
 del yy, xx
 years = np.arange(2030, 2030 + YEARS)
 
 
-def session_writes(path, after=None):
-    """Write one year per session; ``after(year index)`` runs after each session. Returns the
-    largest size the file reached."""
-    with gulfo_reference.create(path, grid) as f:
+def session_writes(path, after=None, **array):
+    """Write one year per session; ``after(year index)`` runs after each session. ``array``
+    goes to ``create_array`` (pipelines, codec_selection). Returns the largest size the file
+    reached."""
+    with gulfo.create(path, grid) as f:
         f.create_array("v", "int32", axes={"calendar_year": years}, chunks=CHUNKS, fill_value=FILL,
-                       overview="mean").append({"run": [1]})
+                       overview="mean", **array).append({"run": [1]})
     peak = 0
     for y, data in S.annual_raster((H, W), YEARS):
         data[~mask] = FILL
-        with gulfo_reference.open(path, "a") as f:
+        with gulfo.open(path, "a") as f:
             f["v"].write(data[None, None], entry=0, calendar_year=y)
         peak = max(peak, os.path.getsize(path))
         if after:
@@ -70,20 +72,9 @@ def session_writes(path, after=None):
     return peak
 
 
-def compact(path, **override):
-    """gulfo_reference.compact, with the array's pipelines or codec_selection replaced if asked."""
-    real = F.open_file
-
-    def opened(*a, **k):
-        f = real(*a, **k)
-        for arr in f.arrays.values():
-            for key, v in override.items():
-                setattr(arr, key, v)
-        return f
-
+def compact(path):
     t0 = time.perf_counter()
-    with mock.patch.object(F, "open_file", opened):
-        gulfo_reference.compact(path)
+    gulfo.compact(path)
     return time.perf_counter() - t0
 
 
@@ -97,8 +88,11 @@ results = {}
 for label, over in (("ranked", {}), ("smallest", {"codec_selection": "smallest"}), ("first", {"codec_selection": "first"}),
                     ("single pipeline", {"pipelines": [DELTA_PCODEC]})):
     p = f"{OUT}/raster_{label.replace(' ', '_')}.gulfo"
-    shutil.copyfile(raw, p)
-    results[label] = (compact(p, **over), os.path.getsize(p))
+    if over:
+        session_writes(p, **over)
+    else:
+        shutil.copyfile(raw, p)
+    results[label] = (compact(p), os.path.getsize(p))
     print(f"compaction, {label}: {results[label][0]:.0f} s, {gb(results[label][1])}")
 t_r, s_r = results["ranked"]
 for label in ("smallest", "first", "single pipeline"):
@@ -113,14 +107,17 @@ def merge_full_run(label, hints=True):
     def after(y):
         if (y + 1) % CHUNKS[1] == 0 and y + 1 < YEARS:  # a time block is complete
             t0 = time.perf_counter()
-            gulfo_reference.compact(p, merge="full")
+            gulfo.compact(p, merge="full")
             times.append(time.perf_counter() - t0)
 
-    with mock.patch.object(F, "_hint", F._hint if hints else (lambda *a: None)):
+    _gulfo._set_pipeline_hints(hints)
+    try:
         peak = session_writes(p, after)
         t0 = time.perf_counter()
-        gulfo_reference.compact(p)
+        gulfo.compact(p)
         final = time.perf_counter() - t0
+    finally:
+        _gulfo._set_pipeline_hints(True)
     print(f"merge_full ({label}): mid-run compactions {', '.join(f'{t:.0f}' for t in times)} s, final {final:.0f} s; "
           f"peak {gb(peak)}, final {gb(os.path.getsize(p))}")
     return os.path.getsize(p)
@@ -132,36 +129,40 @@ without = merge_full_run("rank every chunk", hints=False)
 print(f"  pipeline reuse: {with_hints / without - 1:+.3%} in size")
 
 # --- how often a chunk's ranked pipeline equals the one of the time block before it
+def pages(a, lv):
+    """Each entry chunk's chunk index page as an array of (offset, length), empty positions
+    included, in the page's row order."""
+    n = a.n_chunks(lv)
+    for e, row in enumerate(a.directory(lv)):
+        shape = [int(x) for x in row[4:]] + n[1 + a.k:]
+        c = np.zeros((*shape, 2), np.int64)
+        for coords, (ref, _) in a.page(lv, e)["chunks"].items():
+            c[coords[1:]] = ref["offset"], ref["length"]
+        yield c
+
+
 with gulfo_reference.open(f"{OUT}/raster_ranked.gulfo") as f:
     a = f["v"]
     same = total = 0
     counts = []
     for lv in range(a.levels + 1):
-        pages = a._level(lv).all()
-        n = sum(int((pg.c[..., 1] > 0).sum()) for pg in pages.values())
-        counts.append(n)
-        for pg in pages.values():
-            c = pg.c
-
-            def pipe(off, c=c):
-                return f._reader.read_at(int(off) + C.RECORD_HEADER.size + C.CHUNK_KEY.size + 4 * c.ndim, 1)[0]
-
-            for idx in zip(*np.nonzero(c[1:, ..., 1])):
-                prev, cur = idx, (idx[0] + 1, *idx[1:])
-                if c[prev][1]:
-                    total += 1
-                    same += pipe(c[cur][0]) == pipe(c[prev][0])
+        refs = dict(M.chunk_refs(a, lv))
+        counts.append(len(refs))
+        for coords, ref in refs.items():
+            prev = (coords[0], coords[1] - 1, *coords[2:])
+            if prev in refs:
+                total += 1
+                same += M.chunk_pipeline(f, ref) == M.chunk_pipeline(f, refs[prev])
     print(f"ranked: {same / total:.1%} of {total:,} chunks chose the pipeline of the time block before them")
 
     # --- SPEC §4.6: index sizes for this raster, and for 300 such runs in one file
-    d = [a._level(lv).directory() for lv in range(a.levels + 1)]
-    chunk_pages = sum(int(x[:, 1].sum()) for x in d)
+    chunk_pages = sum(int(a.directory(lv)[:, 1].sum()) for lv in range(a.levels + 1))
+    levels = a.levels
+    idx = [np.concatenate([c.reshape(-1, 2) for c in pages(a, lv)]) for lv in range(levels + 1)]
 with gulfo_reference.open(raw) as f:
     a = f["v"]
-    d = [a._level(lv).directory() for lv in range(a.levels + 1)]
-    slice_pages = sum(int(x[:, 3].sum()) for x in d)
-    n_slices = [sum(len(pg.rows) for pg in a._level(lv).all().values()) for lv in range(a.levels + 1)]
-    levels = a.levels
+    slice_pages = sum(int(a.directory(lv)[:, 3].sum()) for lv in range(a.levels + 1))
+    n_slices = [sum(len(a.page(lv, e)["slices"]) for e in range(len(a.directory(lv)))) for lv in range(a.levels + 1)]
 print(f"index: {levels + 1} levels, {sum(counts):,} chunks per entry ({counts[0]:,} at level 0), "
       f"{chunk_pages / 1e3:.1f} KB of chunk index pages; {sum(n_slices):,} slices before compaction "
       f"({n_slices[0]:,} at level 0), {slice_pages / 1e3:.1f} KB of slice index pages")
@@ -171,8 +172,6 @@ zc = zstandard.ZstdCompressor(level=3)
 dirs = sum(len(zc.compress(np.c_[np.arange(RUNS) * run_bytes, np.full(RUNS, chunk_pages // (levels + 1)),
                                   np.arange(RUNS) * run_bytes + 1000, np.full(RUNS, 0)].astype("<i8").tobytes()))
            for _ in range(levels + 1))
-with gulfo_reference.open(f"{OUT}/raster_ranked.gulfo") as f:
-    idx = [np.concatenate([pg.c.reshape(-1, 2) for pg in f["v"]._level(lv).all().values()]) for lv in range(levels + 1)]
 single = sum(len(zc.compress(np.concatenate([i + [r * run_bytes, 0] * (i[:, 1:] > 0) for r in range(RUNS)])
                              .astype("<u8").tobytes())) for i in idx)
 print(f"{RUNS} runs in one file, one year of one run per session: commits {(chunk_pages + slice_pages + dirs) / 1e6:.2f} MB "
@@ -200,10 +199,10 @@ def blosc(cs, shuffle):
 for label, cs in data.items():
     ts = cs[0].dtype.itemsize
     pre = [{"name": "delta", "axis": 1}] if cs[0].dtype.kind in "iu" else []
-    own = sum(len(codecs.encode(c[None], pre + [{"name": "bytes"}, {"name": "shuffle", "element_size": ts},
-                                                 {"name": "zstd", "level": 5}])) for c in cs)
-    pipes = codecs.default_pipelines(cs[0].dtype, 1, cs[0][None])
-    best = sum(len(codecs.encode_best(c[None], pipes, "smallest")[1]) for c in cs)
+    own = sum(len(_gulfo._encode(c[None], json.dumps(pre + [{"name": "bytes"}, {"name": "shuffle", "element_size": ts},
+                                                             {"name": "zstd", "level": 5}]))) for c in cs)
+    pipes = _gulfo._default_pipelines(cs[0][None], 1)
+    best = sum(len(_gulfo._encode_best(c[None], pipes, "smallest")[1]) for c in cs)
     byte, bit = blosc(cs, numcodecs.Blosc.SHUFFLE), blosc(cs, numcodecs.Blosc.BITSHUFFLE)
     print(f"{label}: shuffle+zstd {own / byte - 1:+.2%} vs Blosc byte shuffle+zstd; Blosc bit shuffle "
           f"{bit / byte - 1:+.2%} vs byte shuffle; smallest default pipeline {best / min(byte, bit) - 1:+.2%} vs the "

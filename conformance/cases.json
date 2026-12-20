@@ -20,6 +20,20 @@
    "expect": "expected/regular_compacted.json"
   },
   {
+   "name": "features",
+   "kind": "file",
+   "path": "files/features.gulfo",
+   "about": "core steps only (no pcodec, §5); an int64 fill written as a string (§2.4); an axis with bounds and attributes; a masked grid with a uint16 array without a fill value, which reads 0 at masked cells (§4.4); an array of constant chunks",
+   "expect": "expected/features.json"
+  },
+  {
+   "name": "features_spatial",
+   "kind": "file",
+   "path": "files/features_spatial.gulfo",
+   "about": "features.gulfo compacted spatial-major, with identical chunks stored once and shared between index entries (§4.3, §4.6)",
+   "expect": "expected/features_spatial.json"
+  },
+  {
    "name": "topology_grid",
    "kind": "file",
    "path": "files/topo.grid.gulfo",
@@ -31,7 +45,7 @@
    "kind": "file",
    "path": "files/topo.gulfo",
    "grids": {
-    "sha256:86ea1b329622d9660a52b8cb17ab10886361f3f45652ad792311241ef9b7312e": "files/topo.grid.gulfo"
+    "gulfo1-sha256:86629f863ee954abf79f024e95d3d428bbbfddcd07d4cbc08a8c64b4db031140": "files/topo.grid.gulfo"
    },
    "about": "float32 data on an external topology grid, referenced by fingerprint; date32 axis; one entry filled over three sessions (slices); NaN values, and days without data that split an entry's coverage",
    "expect": "expected/topo.json"
@@ -41,7 +55,7 @@
    "kind": "file",
    "path": "files/topo_subset.gulfo",
    "grids": {
-    "sha256:86ea1b329622d9660a52b8cb17ab10886361f3f45652ad792311241ef9b7312e": "files/topo.grid.gulfo"
+    "gulfo1-sha256:86629f863ee954abf79f024e95d3d428bbbfddcd07d4cbc08a8c64b4db031140": "files/topo.grid.gulfo"
    },
    "about": "float32 data on 25 cells of the external topology grid (a cell subset: level 0 only, spatial chunks over the subset's cells, the last one partial) (§1.5)",
    "expect": "expected/topo_subset.json"
@@ -50,7 +64,7 @@
    "name": "polygons",
    "kind": "file",
    "path": "files/polygons.gulfo",
-   "about": "embedded irregular grid with overlapping cells stored as WKB, in row groups of 32 with a bbox index; int32 array without axes; sum overviews",
+   "about": "embedded irregular grid with overlapping cells stored as WKB, in row groups of 32 with a bbox index, sparse ids with an id index and two attribute columns (§3.2); int32 array without axes; sum overviews",
    "expect": "expected/polygons.json"
   },
   {
@@ -65,7 +79,7 @@
    "kind": "file",
    "path": "files/ignorable.gulfo",
    "expect": "expected/small.json",
-   "about": "small.gulfo plus an unknown record type, an unknown flag bit and nonzero reserved header bytes, all of which readers must ignore (§2.2, §6)"
+   "about": "small.gulfo plus an unknown record type and nonzero reserved header bytes, which readers must ignore (§2.2, §6)"
   },
   {
    "name": "uncommitted_tail",
@@ -103,11 +117,11 @@
    "about": "cut short: the footer lies past the end (§6)"
   },
   {
-   "name": "not_a_footer",
-   "kind": "error",
-   "path": "files/not_a_footer.gulfo",
-   "stage": "open",
-   "about": "the header's footer pointer locates a record that isn't FOOT (§6)"
+   "name": "torn_header",
+   "kind": "file",
+   "path": "files/torn_header.gulfo",
+   "expect": "expected/small.json",
+   "about": "the header's footer pointer locates a record that isn't FOOT, as after a torn header write; readers fall back to the trailer (§6)"
   },
   {
    "name": "bad_footer_crc",
@@ -115,6 +129,71 @@
    "path": "files/bad_footer_crc.gulfo",
    "stage": "open",
    "about": "a FOOT payload whose CRC doesn't match (§6)"
+  },
+  {
+   "name": "unknown_flag",
+   "kind": "error",
+   "path": "files/unknown_flag.gulfo",
+   "stage": "open",
+   "about": "an unknown required flag bit (§2.6)"
+  },
+  {
+   "name": "unknown_requires",
+   "kind": "error",
+   "path": "files/unknown_requires.gulfo",
+   "stage": "open",
+   "about": "the file requires an unknown feature for reading (§2.6)"
+  },
+  {
+   "name": "reserved_axis",
+   "kind": "error",
+   "path": "files/reserved_axis.gulfo",
+   "stage": "open",
+   "about": "an axis named cell, a reserved name (§2.4)"
+  },
+  {
+   "name": "unknown_step",
+   "kind": "error",
+   "path": "files/unknown_step.gulfo",
+   "stage": "read",
+   "about": "every pipeline ends in an unknown codec step, so the file opens but no chunk decodes (§2.6, §5)",
+   "array": "v",
+   "level": 0
+  },
+  {
+   "name": "ref_type",
+   "kind": "error",
+   "path": "files/ref_type.gulfo",
+   "stage": "open",
+   "about": "the catalog reference locates a CHNK record, not a BLOB (§2.2)"
+  },
+  {
+   "name": "ref_length",
+   "kind": "error",
+   "path": "files/ref_length.gulfo",
+   "stage": "open",
+   "about": "a reference whose length isn't its record's (§2.2)"
+  },
+  {
+   "name": "ref_outside",
+   "kind": "error",
+   "path": "files/ref_outside.gulfo",
+   "stage": "open",
+   "about": "a reference past the end of the file (§2.2)"
+  },
+  {
+   "name": "multi_frame",
+   "kind": "error",
+   "path": "files/multi_frame.gulfo",
+   "stage": "open",
+   "about": "a FOOT payload of two zstd frames: payloads hold exactly one (§2)"
+  },
+  {
+   "name": "zstd_bomb",
+   "kind": "error",
+   "path": "files/zstd_bomb.gulfo",
+   "stage": "open",
+   "about": "a FOOT frame whose header claims 1 TiB of content: readers must bound what they decode rather than trust it (§8)"
   },
   {
    "name": "bad_chunk_crc",
@@ -131,7 +210,7 @@
    "path": "files/mismatch.gulfo",
    "stage": "open",
    "grids": {
-    "sha256:d24375f9e115a36ed3cfcd42bfa9a304c60c35e46cb178dd893962cc09964a62": "files/mismatch.grid.gulfo"
+    "gulfo1-sha256:8923f001b117e7d19a6c41f78637ff9a1f36620c84c3ee56ccbdda4de24e1f4f": "files/mismatch.grid.gulfo"
    },
    "about": "the grid file given for the fingerprint the data file references holds another grid (§1.5)"
   },
@@ -140,7 +219,7 @@
    "kind": "collection",
    "path": "files/c.gulfoc",
    "grids": {
-    "sha256:426081bee590ab2bcd6765f67229786f28248bfbc50e6828f98f704ba66e18a4": "files/cgrid.grid.gulfo"
+    "gulfo1-sha256:e55249fa2bb5a4ea3720ab0f16a06a1ac09b61540328a4d0071567566ad56f35": "files/cgrid.grid.gulfo"
    },
    "about": "collection index over three members sharing an external grid; one member's sorted axis is a prefix of the others' (§8)",
    "expect": "expected/c.json"
@@ -151,7 +230,7 @@
    "path": "files/stale.gulfoc",
    "array": "elev",
    "grids": {
-    "sha256:426081bee590ab2bcd6765f67229786f28248bfbc50e6828f98f704ba66e18a4": "files/cgrid.grid.gulfo"
+    "gulfo1-sha256:e55249fa2bb5a4ea3720ab0f16a06a1ac09b61540328a4d0071567566ad56f35": "files/cgrid.grid.gulfo"
    },
    "about": "after indexing, s0.gulfo had values rewritten (its footer moved but its entries and axes didn't, so the index still holds) and s1.gulfo gained an entry (the index is stale for it). Collection entries 0-1 must read s0's new values; reading entry 2 must fail (§8.2)",
    "readable": {
@@ -168,13 +247,26 @@
    }
   },
   {
+   "name": "collection_escape",
+   "kind": "error",
+   "path": "files/escape.gulfoc",
+   "stage": "read",
+   "collection": true,
+   "array": "elev",
+   "level": 0,
+   "grids": {
+    "gulfo1-sha256:e55249fa2bb5a4ea3720ab0f16a06a1ac09b61540328a4d0071567566ad56f35": "files/cgrid.grid.gulfo"
+   },
+   "about": "a collection whose first member path leads outside the index's directory, which readers reject unless told to allow it (§6.3, §8.2)"
+  },
+  {
    "name": "journal_truncated",
    "kind": "journal",
    "path": "files/journal_truncated.gulfo",
    "journal": "files/journal_truncated.gulfo.gulfo-journal",
-   "about": "an in-place compaction that crashed after truncating the file, before copying the journal's tail back. A reader must replay the journal (work on a copy): afterwards the journal is gone and the file has the given SHA-256",
+   "about": "an in-place compaction that crashed after truncating the file, before copying the journal's tail back. A reader reads the file through the journal and changes neither; a writer replays it (work on a copy), after which the journal is gone and the file has the given SHA-256 (§4.3)",
    "journal_valid": true,
-   "sha256_after": "ae1d61cd593843ae9816c32293d38e14c2d54d8bd85c74433c1f3df60b98791e",
+   "sha256_after": "3d4af4d94102c0c284c385c95cc0daf7bea779286c0eca16e3dd808f62cb2f76",
    "data": "expected/journal.v.L0.npy"
   },
   {
@@ -182,9 +274,9 @@
    "kind": "journal",
    "path": "files/journal_corrupt.gulfo",
    "journal": "files/journal_corrupt.gulfo.gulfo-journal",
-   "about": "a journal whose CRC doesn't check, so the compaction never modified the file. A reader must delete the journal (work on a copy) and read the file as it is",
+   "about": "a journal whose CRC doesn't check, so the compaction never modified the file. A reader ignores it and reads the file as it is; a writer deletes it (§4.3)",
    "journal_valid": false,
-   "sha256_after": "1f39dfb30fab408e59ebcc1c365d7d4850c4f3e7bf5b5fa88da2d537a9002eba",
+   "sha256_after": "12b42931eebfa60d55ecd93a1534e1d39c68f0e33d784e5cfd5219a69b8b7212",
    "data": "expected/journal.v.L0.npy"
   },
   {

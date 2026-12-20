@@ -58,7 +58,7 @@
  },
  "grid": {
   "type": "regular",
-  "fingerprint": "sha256:77a913a8d64ef9d9f70c36ee227b84e5cc29549f9d9bd5664ff96969fdd20319",
+  "fingerprint": "gulfo1-sha256:b4d78f7de72caf366d245cd900f47c4bdfd4db732cc2030ef9f5bc40f1b18b5b",
   "levels": [
    {
     "shape": [
@@ -71,6 +71,41 @@
     "shape": [
      12,
      20
+    ],
+    "mask": null
+   },
+   {
+    "shape": [
+     6,
+     10
+    ],
+    "mask": null
+   },
+   {
+    "shape": [
+     3,
+     5
+    ],
+    "mask": null
+   },
+   {
+    "shape": [
+     2,
+     3
+    ],
+    "mask": null
+   },
+   {
+    "shape": [
+     1,
+     2
+    ],
+    "mask": null
+   },
+   {
+    "shape": [
+     1,
+     1
     ],
     "mask": null
    }

@@ -3,12 +3,12 @@
 //! Layout: `[u32 n][zstd(JSON header), n bytes][part bytes ...]`. Columns are stored one
 //! after another; each column's parts repeat per row group, in group order.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::codecs::{self, Pipeline, pack_bits, unpack_bits};
-use crate::container::zstd_decompress;
-use crate::data::{DType, Data, with_data};
+use crate::container::{parse_json, zstd_decompress};
+use crate::data::{DType, Data, Scalar, with_data};
 use crate::error::{Result, bail, format_err};
 use crate::jcs;
 
@@ -280,6 +280,8 @@ pub struct Column {
     /// Per-row validity; `None` when every row is valid.
     pub validity: Option<Vec<bool>>,
     pub values: Values,
+    /// Column metadata (SPEC §2.7): `description`, `units`.
+    pub attrs: Map<String, Value>,
 }
 
 impl Column {
@@ -295,7 +297,7 @@ impl Column {
     }
 
     pub fn new(name: impl Into<String>, ty: ColType, values: Values) -> Column {
-        Column { name: name.into(), ty, tz: None, validity: None, values }
+        Column { name: name.into(), ty, tz: None, validity: None, values, attrs: Map::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -318,9 +320,38 @@ impl Column {
         }
     }
 
+    /// The smallest and largest non-null values (SPEC §2.5) in their JSON form: numbers and
+    /// `fill_value` strings for numeric and `bool` columns, integers for date and time
+    /// columns, strings (compared by UTF-8 bytes) for `string` columns. `Ok(None)` for types
+    /// without statistics, `[null, null]` when there are no values.
+    pub fn stats(&self) -> Option<(Value, Value)> {
+        let valid = self.validity.as_deref();
+        match (&self.ty, &self.values) {
+            (ColType::Prim(_) | ColType::Date32 | ColType::Timestamp(_) | ColType::Duration(_), Values::Prim(d)) => {
+                Some(d.min_max(valid).map_or((Value::Null, Value::Null), |(a, b)| (a.to_json(), b.to_json())))
+            }
+            (ColType::String, Values::Bytes { lens, data }) => {
+                let o = Values::offsets(lens);
+                let mut it = (0..lens.len()).filter(|&i| valid.is_none_or(|m| m[i])).map(|i| &data[o[i]..o[i + 1]]);
+                let Some(first) = it.next() else { return Some((Value::Null, Value::Null)) };
+                let (lo, hi) = it.fold((first, first), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                let s = |b: &[u8]| Value::String(String::from_utf8_lossy(b).into_owned());
+                Some((s(lo), s(hi)))
+            }
+            _ => None,
+        }
+    }
+
     pub fn take(&self, idx: &[usize]) -> Column {
         let validity = self.validity.as_ref().map(|v| idx.iter().map(|&i| v[i]).collect::<Vec<bool>>()).filter(|v| v.iter().any(|b| !b));
-        Column { name: self.name.clone(), ty: self.ty.clone(), tz: self.tz.clone(), validity, values: self.values.take(idx) }
+        Column {
+            name: self.name.clone(),
+            ty: self.ty.clone(),
+            tz: self.tz.clone(),
+            validity,
+            values: self.values.take(idx),
+            attrs: self.attrs.clone(),
+        }
     }
 }
 
@@ -355,7 +386,7 @@ impl Table {
             for (a, b) in out.columns.iter_mut().zip(&t.columns) {
                 let mut b = std::borrow::Cow::Borrowed(b);
                 if a.ty != b.ty {
-                    // a null column (or list of nulls) takes the other side's type, as in the reference implementation
+                    // a null column (or list of nulls) takes the other side's type
                     let Some(ty) = ColType::unify_null(&a.ty, &b.ty) else {
                         bail!("column {:?}: {} and {}", a.name, a.ty.name(), b.ty.name());
                     };
@@ -475,7 +506,7 @@ fn value_parts(v: &Values, ty: &ColType, valid: Option<&[bool]>, out: &mut Vec<D
 
 const ZLEVEL: i32 = 9;
 
-fn part_candidates(a: &Data) -> Vec<Pipeline> {
+fn part_candidates(a: &Data, core: bool) -> Vec<Pipeline> {
     use codecs::Step::*;
     let p = |f: Vec<codecs::Step>, s: codecs::Step, c: Vec<codecs::Step>| Pipeline { filters: f, serializer: s, compressors: c };
     let size = a.dtype().size();
@@ -483,7 +514,12 @@ fn part_candidates(a: &Data) -> Vec<Pipeline> {
         return vec![p(vec![], Bytes, vec![Zstd { level: ZLEVEL }])];
     }
     let mut out = Vec::new();
-    if a.dtype().is_int() {
+    if core {
+        // core steps only (SPEC §5)
+        if a.dtype().is_int() {
+            out.push(p(vec![Delta { axis: 0 }], Bytes, vec![Shuffle { element_size: size }, Zstd { level: ZLEVEL }]));
+        }
+    } else if a.dtype().is_int() {
         out.push(p(vec![Delta { axis: 0 }], Pcodec { level: 8 }, vec![]));
         out.push(p(vec![], Pcodec { level: 8 }, vec![]));
     } else {
@@ -498,8 +534,20 @@ fn part_candidates(a: &Data) -> Vec<Pipeline> {
 }
 
 /// Encode a table BLOB payload (SPEC §2.5). With `group_rows` (and more rows than that),
-/// each column's parts repeat per group of that many rows.
+/// each column's parts repeat per group of that many rows, and columns that have
+/// statistics get them per group.
 pub fn encode(t: &Table, group_rows: Option<usize>) -> Result<Vec<u8>> {
+    encode_with(t, group_rows, false, false)
+}
+
+/// `encode` for a writer: with core steps only when it is core-only (SPEC §5).
+pub(crate) fn encode_for(w: &crate::container::Writer, t: &Table, group_rows: Option<usize>) -> Result<Vec<u8>> {
+    encode_with(t, group_rows, false, w.core_only())
+}
+
+/// `encode`, with column statistics also for a table of one group when `stats` is set,
+/// and with core steps only (no `pcodec`) when `core` is set.
+pub fn encode_with(t: &Table, group_rows: Option<usize>, stats: bool, core: bool) -> Result<Vec<u8>> {
     if group_rows == Some(0) {
         bail!("group_rows must be positive");
     }
@@ -517,6 +565,8 @@ pub fn encode(t: &Table, group_rows: Option<usize>) -> Result<Vec<u8>> {
         };
         let nulls = c.ty != ColType::Null && c.null_count() > 0;
         let mut parts = Vec::new();
+        // statistics per row group, for readers that fetch only some groups
+        let stats: Option<Vec<(Value, Value)>> = if grouped.is_some() || stats { pieces.iter().map(Column::stats).collect() } else { None };
         for piece in &pieces {
             // every group has a validity part when the column has nulls anywhere
             let mut raw = Vec::new();
@@ -526,8 +576,8 @@ pub fn encode(t: &Table, group_rows: Option<usize>) -> Result<Vec<u8>> {
                     parts.push(json!([0, [{"name": "bytes"}]]));
                     continue;
                 }
-                let cands = part_candidates(&a);
-                let (i, b) = codecs::encode_best(&a, &[a.len()], &cands, codecs::Selection::Smallest)?;
+                let cands = part_candidates(&a, core);
+                let (i, b) = codecs::encode_best(&a, &[a.len()], &cands, codecs::Selection::Smallest, cands.len() - 1, false)?;
                 parts.push(json!([b.len(), cands[i].to_json()]));
                 data.extend_from_slice(&b);
             }
@@ -538,6 +588,13 @@ pub fn encode(t: &Table, group_rows: Option<usize>) -> Result<Vec<u8>> {
         }
         if let (ColType::Timestamp(_), Some(tz)) = (&c.ty, &c.tz) {
             o["tz"] = Value::String(tz.clone());
+        }
+        if let Some(st) = stats {
+            let (lo, hi): (Vec<Value>, Vec<Value>) = st.into_iter().unzip();
+            o["stats"] = json!({"min": lo, "max": hi});
+        }
+        if !c.attrs.is_empty() {
+            o["attrs"] = Value::Object(c.attrs.clone());
         }
         cols.push(o);
     }
@@ -618,9 +675,69 @@ pub fn decode(b: &[u8]) -> Result<Table> {
     decode_columns(b, None)
 }
 
-/// Decode only the columns named in `names` (all of them with None), in table order; the
-/// others are skipped without decompressing them. Names the table lacks are ignored.
-pub fn decode_columns(b: &[u8], names: Option<&[&str]>) -> Result<Table> {
+/// A table header (SPEC §2.5): what a reader needs to fetch some columns of some groups.
+#[derive(Clone, Debug)]
+pub struct Header {
+    pub rows: usize,
+    /// Row count of each group.
+    pub groups: Vec<usize>,
+    pub columns: Vec<ColumnHeader>,
+    /// Where the column parts start in the payload.
+    pub data_start: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColumnHeader {
+    pub name: String,
+    /// None for a type this reader doesn't know; such a column is skipped.
+    pub ty: Option<ColType>,
+    pub nulls: bool,
+    pub tz: Option<String>,
+    pub attrs: Map<String, Value>,
+    /// (byte length, pipeline) of every part, group by group.
+    pub parts: Vec<(usize, Pipeline)>,
+    /// Per-group (min, max) statistics, when the header has them.
+    pub stats: Option<Vec<(Value, Value)>>,
+    /// Offset of the column's first part in the payload.
+    pub start: usize,
+}
+
+impl ColumnHeader {
+    /// Byte range in the payload of group `g`'s parts.
+    pub fn group_range(&self, g: usize, n_groups: usize) -> (usize, usize) {
+        let k = self.parts.len() / n_groups.max(1);
+        let lo: usize = self.parts[..g * k].iter().map(|p| p.0).sum();
+        let len: usize = self.parts[g * k..(g + 1) * k].iter().map(|p| p.0).sum();
+        (self.start + lo, self.start + lo + len)
+    }
+}
+
+impl Header {
+    pub fn column(&self, name: &str) -> Option<&ColumnHeader> {
+        self.columns.iter().find(|c| c.name == name)
+    }
+
+    /// The groups whose `[min, max]` statistics of column `name` can meet `[lo, hi]` (every
+    /// group when the column has none).
+    pub fn groups_meeting(&self, name: &str, lo: f64, hi: f64) -> Vec<usize> {
+        let all = (0..self.groups.len()).collect();
+        let Some(st) = self.column(name).and_then(|c| c.stats.as_ref()) else { return all };
+        let num = |v: &Value| match v {
+            Value::Number(n) => n.as_f64(),
+            Value::String(s) => Scalar::from_json(&Value::String(s.clone())).ok().map(|x| x.as_f64()),
+            _ => None,
+        };
+        (0..self.groups.len())
+            .filter(|&g| match (num(&st[g].0), num(&st[g].1)) {
+                (Some(a), Some(b)) => a <= hi && b >= lo,
+                _ => !st[g].0.is_null(),
+            })
+            .collect()
+    }
+}
+
+/// Parse a table header from the start of a payload (`b` may hold just the header).
+pub fn read_header(b: &[u8]) -> Result<Header> {
     if b.len() < 4 {
         bail!("truncated table header");
     }
@@ -628,61 +745,169 @@ pub fn decode_columns(b: &[u8], names: Option<&[&str]>) -> Result<Table> {
     if 4 + hn > b.len() {
         bail!("truncated table header");
     }
-    let h: Value = serde_json::from_slice(&zstd_decompress(&b[4..4 + hn])?)?;
-    let rows = h["rows"].as_u64().ok_or_else(|| format_err("table header has no rows"))? as usize;
-    let sizes: Vec<usize> = match h.get("group_rows").and_then(Value::as_u64) {
-        Some(0) => bail!("group_rows must be positive"),
-        Some(g) => (0..rows).step_by(g as usize).map(|s| (g as usize).min(rows - s)).collect(),
-        None => vec![rows],
+    let text = zstd_decompress(&b[4..4 + hn])?;
+    let h = parse_json(&text)?;
+    if let Some(f) = crate::compat::unsupported(&h, false).into_iter().next() {
+        bail!("table needs unsupported feature {f:?}");
+    }
+    let rows = h.get("rows").and_then(Value::as_u64).ok_or_else(|| format_err("table header has no rows"))? as usize;
+    let groups: Vec<usize> = match h.get("group_rows") {
+        None | Some(Value::Null) => vec![rows],
+        Some(g) => match g.as_u64() {
+            Some(g) if g > 0 && (g as usize) < rows => {
+                // every group lists its parts in the header: no more groups than header bytes
+                if rows.div_ceil(g as usize) > text.len() {
+                    bail!("table header has more row groups than it can describe");
+                }
+                (0..rows).step_by(g as usize).map(|s| (g as usize).min(rows - s)).collect()
+            }
+            _ => bail!("group_rows must be between 0 and rows (exclusive)"),
+        },
     };
-    let ng = sizes.len().max(1);
+    let ng = groups.len();
     let mut pos = 4 + hn;
     let mut columns = Vec::new();
-    for c in h["columns"].as_array().ok_or_else(|| format_err("table header has no columns"))? {
-        let name = c["name"].as_str().ok_or_else(|| format_err("table column has no name"))?.to_string();
-        let ty = ColType::parse(c["type"].as_str().ok_or_else(|| format_err("table column has no type"))?)?;
+    for c in h.get("columns").and_then(Value::as_array).ok_or_else(|| format_err("table header has no columns"))? {
+        let name = c.get("name").and_then(Value::as_str).ok_or_else(|| format_err("table column has no name"))?.to_string();
+        let ty = ColType::parse(c.get("type").and_then(Value::as_str).ok_or_else(|| format_err("table column has no type"))?).ok();
         let nulls = c.get("nulls").and_then(Value::as_bool).unwrap_or(false);
         let mut parts = Vec::new();
-        for p in c["parts"].as_array().ok_or_else(|| format_err("table column has no parts"))? {
-            let len = p[0].as_u64().ok_or_else(|| format_err("bad table part"))? as usize;
-            parts.push((len, Pipeline::from_json(&p[1])?));
+        for p in c.get("parts").and_then(Value::as_array).ok_or_else(|| format_err("table column has no parts"))? {
+            let len = p.get(0).and_then(Value::as_u64).ok_or_else(|| format_err("bad table part"))? as usize;
+            // a column of unknown type is skipped, so its pipelines needn't be readable
+            let pipe = match &ty {
+                Some(_) => Pipeline::from_json(p.get(1).ok_or_else(|| format_err("bad table part"))?)?,
+                None => Pipeline::default(),
+            };
+            parts.push((len, pipe));
         }
         if parts.len() % ng != 0 {
             bail!("column {name:?}: {} parts in {ng} groups", parts.len());
         }
-        if names.is_some_and(|n| !n.contains(&name.as_str())) {
-            let size: usize = parts.iter().map(|p| p.0).sum();
-            if pos + size > b.len() {
-                bail!("truncated table column {name:?}");
+        let size = parts.iter().try_fold(0usize, |a, p| a.checked_add(p.0)).ok_or_else(|| format_err("bad table part"))?;
+        let stats = match c.get("stats") {
+            Some(st) => {
+                let get = |k: &str| st.get(k).and_then(Value::as_array).filter(|v| v.len() == ng);
+                match (get("min"), get("max")) {
+                    (Some(lo), Some(hi)) => Some(lo.iter().cloned().zip(hi.iter().cloned()).collect()),
+                    _ => bail!("column {name:?}: stats need one min and max per group"),
+                }
             }
-            pos += size;
+            None => None,
+        };
+        let attrs = c.get("attrs").and_then(Value::as_object).cloned().unwrap_or_default();
+        let tz = c.get("tz").and_then(Value::as_str).map(String::from);
+        columns.push(ColumnHeader { name, ty, nulls, tz, attrs, parts, stats, start: pos });
+        pos = pos.checked_add(size).ok_or_else(|| format_err("bad table part"))?;
+    }
+    let max = crate::container::limits().table_bytes;
+    if rows.checked_mul(8 * columns.len()).is_none_or(|n| n > max) {
+        bail!("table of {rows} rows and {} columns exceeds the limit of {max} bytes", columns.len());
+    }
+    Ok(Header { rows, groups, columns, data_start: 4 + hn })
+}
+
+/// Decode only the columns named in `names` (all of them with None), in table order; the
+/// others are skipped without decompressing them. Names the table lacks are ignored, and so
+/// are columns of unknown types.
+pub fn decode_columns(b: &[u8], names: Option<&[&str]>) -> Result<Table> {
+    let h = read_header(b)?;
+    let end = h.columns.last().map_or(h.data_start, |c| c.start + c.parts.iter().map(|p| p.0).sum::<usize>());
+    if end != b.len() {
+        bail!("table payload has {} bytes, its header describes {end}", b.len());
+    }
+    let all: Vec<usize> = (0..h.groups.len()).collect();
+    decode_groups(b, &h, names, &all)
+}
+
+/// Decode groups `groups` (ascending) of the columns named in `names` (all with None). `b` is
+/// the payload, or anything that holds the bytes of those groups at their payload offsets.
+pub fn decode_groups(b: &[u8], h: &Header, names: Option<&[&str]>, groups: &[usize]) -> Result<Table> {
+    let ng = h.groups.len();
+    let rows: usize = groups.iter().map(|&g| h.groups[g]).sum();
+    let mut columns = Vec::new();
+    for c in &h.columns {
+        let Some(ty) = &c.ty else { continue };
+        if names.is_some_and(|n| !n.contains(&c.name.as_str())) {
             continue;
         }
-        let k = parts.len() / ng;
+        let k = c.parts.len() / ng.max(1);
         let mut validity: Vec<bool> = Vec::new();
-        let mut values = Values::empty(&ty);
-        for (g, &n) in sizes.iter().enumerate() {
-            let gp = &parts[g * k..(g + 1) * k];
-            let size: usize = gp.iter().map(|p| p.0).sum();
-            if pos + size > b.len() {
-                bail!("truncated table column {name:?}");
+        let mut values = Values::empty(ty);
+        for &g in groups {
+            let n = h.groups[g];
+            let (lo, hi) = c.group_range(g, ng);
+            if hi > b.len() {
+                bail!("truncated table column {:?}", c.name);
             }
-            let mut p = Parts { parts: gp, buf: &b[pos..pos + size], i: 0, pos: 0 };
-            if nulls {
+            let gp = &c.parts[g * k..(g + 1) * k];
+            let mut p = Parts { parts: gp, buf: &b[lo..hi], i: 0, pos: 0 };
+            if c.nulls {
                 let Data::UInt8(bits) = p.take(DType::UInt8, n.div_ceil(8))? else { unreachable!() };
                 validity.extend(unpack_bits(&bits, n)?);
             }
-            values.append(decode_values(&mut p, &ty, n)?)?;
+            values.append(decode_values(&mut p, ty, n)?)?;
             if p.i != gp.len() {
-                bail!("column {name:?}: {} parts, {} used", gp.len(), p.i);
+                bail!("column {:?}: {} parts, {} used", c.name, gp.len(), p.i);
             }
-            pos += size;
         }
-        let validity = if nulls && validity.iter().any(|v| !v) { Some(validity) } else { None };
-        let tz = c.get("tz").and_then(Value::as_str).map(String::from);
-        columns.push(Column { name, ty, tz, validity, values });
+        let validity = if c.nulls && validity.iter().any(|v| !v) { Some(validity) } else { None };
+        columns.push(Column { name: c.name.clone(), ty: ty.clone(), tz: c.tz.clone(), validity, values, attrs: c.attrs.clone() });
     }
     Ok(Table { rows, columns })
+}
+
+/// The column `name` of `t`, which must have type `ty` (SPEC §2.5: auxiliary tables).
+pub fn require<'a>(t: &'a Table, name: &str, ty: &ColType) -> Result<&'a Column> {
+    let c = t.column(name).ok_or_else(|| format_err(format!("table has no column {name:?}")))?;
+    if &c.ty != ty {
+        bail!("table column {name:?} has type {}, expected {}", c.ty.name(), ty.name());
+    }
+    if c.null_count() > 0 {
+        bail!("table column {name:?} has nulls");
+    }
+    Ok(c)
+}
+
+/// An auxiliary table of one column (SPEC §2.5).
+pub fn single(name: &str, d: Data) -> Table {
+    let rows = d.len();
+    Table { rows, columns: vec![Column::new(name, ColType::Prim(d.dtype()), Values::Prim(d))] }
+}
+
+/// Encode an auxiliary table of int64 columns, `names` over the row-major `values`.
+pub fn encode_i64(names: &[String], values: &[i64], core: bool) -> Result<Vec<u8>> {
+    let k = names.len();
+    let rows = values.len().checked_div(k).unwrap_or(0);
+    let columns = names
+        .iter()
+        .enumerate()
+        .map(|(j, n)| {
+            Column::new(n.clone(), ColType::Prim(DType::Int64), Values::Prim(Data::Int64((0..rows).map(|i| values[i * k + j]).collect())))
+        })
+        .collect();
+    encode_with(&Table { rows, columns }, None, false, core)
+}
+
+/// Decode an auxiliary table of int64 columns `names` into row-major values.
+pub fn decode_i64(b: &[u8], names: &[String]) -> Result<Vec<i64>> {
+    let t = decode_columns(b, Some(&names.iter().map(String::as_str).collect::<Vec<_>>()))?;
+    let cols = names.iter().map(|n| require(&t, n, &ColType::Prim(DType::Int64))).collect::<Result<Vec<_>>>()?;
+    let mut out = vec![0i64; t.rows * names.len()];
+    for (j, c) in cols.iter().enumerate() {
+        let Values::Prim(Data::Int64(v)) = &c.values else { unreachable!() };
+        for (i, &x) in v.iter().enumerate() {
+            out[i * names.len() + j] = x;
+        }
+    }
+    Ok(out)
+}
+
+/// The values of a one-column auxiliary table (SPEC §2.5), as `Data` of type `dtype`.
+pub fn decode_single(b: &[u8], name: &str, dtype: DType) -> Result<Data> {
+    let t = decode_columns(b, Some(&[name]))?;
+    let Values::Prim(d) = &require(&t, name, &ColType::Prim(dtype))?.values else { unreachable!() };
+    Ok(d.clone())
 }
 
 #[cfg(test)]

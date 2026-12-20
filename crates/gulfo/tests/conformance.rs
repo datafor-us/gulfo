@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use gulfo::container::{FileSource, Ref, read_manifest, read_record, zstd_decompress};
+use gulfo::container::{FileSource, Ref, read_manifest, read_record};
 use gulfo::data::{DType, Data, NdArray};
 use gulfo::grid::compute_fingerprint;
 use gulfo::table::{self, Column, Table, Values};
@@ -147,9 +147,9 @@ fn record_table(src: &FileSource, r: &Value) -> Table {
     table::decode(&read_record(src, Ref::from_json(r).unwrap()).unwrap()).unwrap()
 }
 
-fn record_i32(src: &FileSource, r: &Value) -> Vec<i64> {
-    let b = zstd_decompress(&read_record(src, Ref::from_json(r).unwrap()).unwrap()).unwrap();
-    b.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c) as i64).collect()
+fn record_cells(src: &FileSource, r: &Value) -> Vec<i64> {
+    let t = record_table(src, r);
+    t.columns.iter().find(|c| c.name == "cell").and_then(|c| c.values.as_i64()).expect("a cell column")
 }
 
 // --- what a reader decodes from a file (generate.py's file_json) --------------------------------
@@ -158,14 +158,14 @@ fn grid_json(src: &FileSource, gdef: &Value, grid: &Grid, masks: &mut Vec<Option
     if gdef.get("type").is_none() {
         let mut e = json!({"fingerprint": gdef["fingerprint"]});
         if let Some(c) = gdef.get("cells") {
-            e["cells"] = json!(record_i32(src, c));
+            e["cells"] = json!(record_cells(src, c));
         }
         return e;
     }
     let mut levels = Vec::new();
     match grid {
         Grid::Regular(g) => {
-            for lv in 0..=g.levels {
+            for lv in 0..=g.max_levels() {
                 let (h, w) = g.spatial_shape(lv);
                 let m = g.mask(lv).unwrap().map(|m| NdArray::new(vec![h, w], Data::Bool(m.iter().map(|&b| b as u8).collect())).unwrap());
                 levels.push(json!({"shape": [h, w], "mask": m.as_ref().map(|_| masks.len())}));
@@ -409,6 +409,18 @@ fn check_collection_stale(case: &Value, fails: &mut Vec<String>) {
 fn check_error(case: &Value, fails: &mut Vec<String>) {
     let name = case["name"].as_str().unwrap();
     let path = root().join(case["path"].as_str().unwrap());
+    if case["collection"] == true {
+        let arr = case["array"].as_str().unwrap();
+        let level = case["level"].as_u64().unwrap() as usize;
+        let res = Collection::open(&path, Arc::new(Grids::new(grids_of(case)))).and_then(|c| {
+            let n = c.array(arr).expect("array").catalog.rows;
+            c.read_entries(arr, &(0..n).collect::<Vec<_>>(), level)
+        });
+        if res.is_ok() {
+            fails.push(format!("{name}: no error"));
+        }
+        return;
+    }
     let grids = Grids::new(grids_of(case));
     let res = File::open(&path, &grids).and_then(|f| {
         if case["stage"] == "read" {
@@ -441,7 +453,10 @@ fn check_journal(case: &Value, fails: &mut Vec<String>) {
     let path = root().join(case["path"].as_str().unwrap());
     let q = tmp.join(path.file_name().unwrap());
     std::fs::copy(&path, &q).unwrap();
-    std::fs::copy(root().join(case["journal"].as_str().unwrap()), gulfo::container::journal_path(&q)).unwrap();
+    let jp = gulfo::container::journal_path(&q);
+    std::fs::copy(root().join(case["journal"].as_str().unwrap()), &jp).unwrap();
+    let (file_before, journal_before) = (sha256(&q), sha256(&jp));
+    // a reader reads through the journal and changes neither file (SPEC §4.3)
     match File::open(&q, &Grids::none()).and_then(|f| f.array("v").unwrap().read(0)) {
         Ok(d) => {
             if let Err(e) = same(&d, &root().join(case["data"].as_str().unwrap())) {
@@ -450,7 +465,12 @@ fn check_journal(case: &Value, fails: &mut Vec<String>) {
         }
         Err(e) => fails.push(format!("{name}: {e}")),
     }
-    if gulfo::container::journal_path(&q).exists() {
+    if !jp.exists() || sha256(&jp) != journal_before || sha256(&q) != file_before {
+        fails.push(format!("{name}: a reader changed the file or the journal"));
+    }
+    // a writer replays (complete) or deletes (incomplete) it once it holds the lock
+    drop(gulfo::container::WriteLock::acquire(&q, false).unwrap());
+    if jp.exists() {
         fails.push(format!("{name}: journal not removed"));
     }
     if sha256(&q) != case["sha256_after"].as_str().unwrap() {

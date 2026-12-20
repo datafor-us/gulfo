@@ -1,14 +1,14 @@
 //! Sequential (non-seeking) reading of a Gulfo file or stream (SPEC §7): records are read in
 //! order from any `Read` and turned into events as they arrive.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
 
 use crate::array::Axis;
-use crate::codecs::{Pipeline, decode, pipelines_from_json};
+use crate::codecs::{Pipeline, decode, read_pipelines};
 use crate::container::{
     HEADER_SIZE, RECORD_HEADER_SIZE, Source, TRAILER_MAGIC, TRAILER_SIZE, parse_chunk_payload, parse_slice_payload, unpack_header,
     unpack_record_header, zstd_decompress,
@@ -68,6 +68,8 @@ struct Schema {
     dtype: DType,
     chunks: Vec<usize>,
     pipelines: Vec<Pipeline>,
+    /// Pipelines this reader can't decode, with the reason (SPEC §2.6).
+    unsupported: BTreeMap<usize, String>,
 }
 
 /// Reads records from `r` strictly sequentially and yields `Event`s. A chunk key can appear
@@ -133,6 +135,9 @@ impl<R: Read> StreamReader<R> {
         if !self.decode {
             return Ok(None);
         }
+        if let Some(why) = s.unsupported.get(&pipeline) {
+            return Err(format_err(format!("array {:?}: pipeline {pipeline} uses a step this reader doesn't support: {why}", s.name)));
+        }
         let p = s.pipelines.get(pipeline).ok_or_else(|| format_err(format!("array {:?} has no pipeline {pipeline}", s.name)))?;
         Ok(Some(NdArray { data: decode(data, p, s.dtype, &shape)?, shape }))
     }
@@ -181,6 +186,9 @@ impl<R: Read> StreamReader<R> {
                     let name = meta.get("name").and_then(Value::as_str).ok_or_else(|| format_err("schema has no name"))?.to_string();
                     let id = meta.get("id").and_then(Value::as_u64).and_then(|i| u16::try_from(i).ok());
                     let id = id.ok_or_else(|| format_err(format!("schema of {name:?} has no id")))?;
+                    if meta.get("shared_chunks").and_then(Value::as_bool) == Some(true) {
+                        return Err(format_err(format!("array {name:?} has shared chunks, which a stream reader can't place (SPEC §4.6)")));
+                    }
                     let dtype = DType::parse(meta.get("dtype").and_then(Value::as_str).unwrap_or_default())?;
                     let chunks = meta
                         .get("chunks")
@@ -189,10 +197,7 @@ impl<R: Read> StreamReader<R> {
                         .iter()
                         .map(|c| c.as_u64().map(|c| c as usize).ok_or_else(|| format_err("bad chunk size")))
                         .collect::<Result<Vec<_>>>()?;
-                    let pipelines = match meta.get("pipelines") {
-                        None | Some(Value::Null) => Vec::new(),
-                        p => pipelines_from_json(p)?,
-                    };
+                    let (pipelines, unsupported) = read_pipelines(meta.get("pipelines"), dtype)?;
                     let axes = meta
                         .get("axes")
                         .and_then(Value::as_array)
@@ -201,7 +206,7 @@ impl<R: Read> StreamReader<R> {
                         .iter()
                         .map(|a| Axis::read(a, &*self.blobs))
                         .collect::<Result<Vec<_>>>()?;
-                    self.arrays.insert(id, Schema { name: name.clone(), dtype, chunks, pipelines });
+                    self.arrays.insert(id, Schema { name: name.clone(), dtype, chunks, pipelines, unsupported });
                     return Ok(Event::Schema { name, meta, axes });
                 }
                 b"CATL" => {
@@ -219,24 +224,18 @@ impl<R: Read> StreamReader<R> {
                     let grid = self.grid.as_ref().ok_or_else(|| format_err("CHNK before the GRID"))?;
                     let level = key.level as usize;
                     let coords: Vec<usize> = key.coords.iter().map(|&c| c as usize).collect();
-                    if coords.len() != s.chunks.len() {
-                        return Err(format_err(format!("chunk key of {:?} has {} coordinates", s.name, coords.len())));
-                    }
-                    // entry and axis chunks are full size; spatial edge chunks are trimmed
-                    let spatial = grid.spatial_shape(level);
-                    let k = s.chunks.len() - spatial.len();
-                    let start: Vec<usize> = coords.iter().zip(&s.chunks).map(|(c, n)| c * n).collect();
-                    let shape: Vec<usize> = (0..s.chunks.len())
-                        .map(|d| if d < k { s.chunks[d] } else { s.chunks[d].min(spatial[d - k].saturating_sub(start[d])) })
-                        .collect();
+                    let (start, shape) = chunk_box(s, grid, level, &coords)?;
                     let data = self.decode_data(s, pidx, data, shape)?;
                     return Ok(Event::Chunk { name: s.name.clone(), level, coords, start, data });
                 }
                 b"SLCE" => {
                     let p = parse_slice_payload(&payload)?;
                     let s = self.schema(p.key.array_id, "SLCE")?;
+                    let grid = self.grid.as_ref().ok_or_else(|| format_err("SLCE before the GRID"))?;
                     let coords: Vec<usize> = p.key.coords.iter().map(|&c| c as usize).collect();
-                    let start = coords.iter().zip(&s.chunks).zip(&p.box_start).map(|((c, n), b)| c * n + b).collect();
+                    let (c0, cshape) = chunk_box(s, grid, p.key.level as usize, &coords)?;
+                    p.check_box(&cshape)?;
+                    let start = c0.iter().zip(&p.box_start).map(|(c, b)| c + b).collect();
                     let data = self.decode_data(s, p.pipeline, p.data, p.box_shape.clone())?;
                     return Ok(Event::Slice { name: s.name.clone(), level: p.key.level as usize, coords, start, data });
                 }
@@ -252,6 +251,23 @@ impl<R: Read> StreamReader<R> {
             }
         }
     }
+}
+
+/// Start and shape of chunk `coords` of level `level`: entry and axis chunks are full size,
+/// spatial edge chunks are trimmed (SPEC §2.3).
+fn chunk_box(s: &Schema, grid: &Grid, level: usize, coords: &[usize]) -> Result<(Vec<usize>, Vec<usize>)> {
+    if coords.len() != s.chunks.len() {
+        return Err(format_err(format!("chunk key of {:?} has {} coordinates", s.name, coords.len())));
+    }
+    if level > grid.levels() {
+        return Err(format_err(format!("chunk key of {:?} has level {level}", s.name)));
+    }
+    let spatial = grid.spatial_shape(level);
+    let k = s.chunks.len().checked_sub(spatial.len()).ok_or_else(|| format_err(format!("array {:?} has too few chunk sizes", s.name)))?;
+    let start: Vec<usize> = coords.iter().zip(&s.chunks).map(|(c, n)| c * n).collect();
+    let shape: Vec<usize> =
+        (0..s.chunks.len()).map(|d| if d < k { s.chunks[d] } else { s.chunks[d].min(spatial[d - k].saturating_sub(start[d])) }).collect();
+    Ok((start, shape))
 }
 
 impl<R: Read> Iterator for StreamReader<R> {

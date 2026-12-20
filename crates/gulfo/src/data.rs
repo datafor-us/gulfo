@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::error::{Result, bail, value_err};
+use crate::error::{Result, bail, format_err, value_err};
 
 /// Element type of an array (SPEC §2.4 `dtype`), named as in numpy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -112,6 +112,10 @@ impl Scalar {
                 "NaN" => Scalar::Float(f64::NAN),
                 "Infinity" => Scalar::Float(f64::INFINITY),
                 "-Infinity" => Scalar::Float(f64::NEG_INFINITY),
+                _ if is_int_string(s) => match s.parse::<i64>() {
+                    Ok(i) => Scalar::Int(i),
+                    Err(_) => Scalar::UInt(s.parse::<u64>().map_err(|_| format_err(format!("fill value {s:?} is out of range")))?),
+                },
                 _ => bail!("bad fill value {s:?}"),
             },
             _ => bail!("bad fill value {v}"),
@@ -145,6 +149,15 @@ impl Scalar {
         }
     }
 }
+
+/// Whether `s` is a decimal integer string: digits with an optional leading `-` (SPEC §2.4).
+fn is_int_string(s: &str) -> bool {
+    let d = s.strip_prefix('-').unwrap_or(s);
+    !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Largest integer magnitude written as a JSON number; larger ones are strings (SPEC §2.4).
+const JSON_INT_MAX: u64 = 1 << 53;
 
 /// A typed buffer. `Bool` holds 0 or 1 per element.
 #[derive(Clone, Debug)]
@@ -262,14 +275,6 @@ pub(crate) fn vec_from_le<T: Element>(b: &[u8]) -> Vec<T> {
     b.chunks_exact(T::SIZE).map(T::read_le).collect()
 }
 
-pub(crate) fn vec_to_le<T: Element>(v: &[T]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * T::SIZE);
-    for x in v {
-        x.write_le(&mut out);
-    }
-    out
-}
-
 impl Data {
     pub fn dtype(&self) -> DType {
         match self {
@@ -309,6 +314,43 @@ impl Data {
             DType::UInt64 => Data::UInt64(vec![u64::from_scalar(fill); n]),
             DType::Float32 => Data::Float32(vec![f32::from_scalar(fill); n]),
             DType::Float64 => Data::Float64(vec![f64::from_scalar(fill); n]),
+        }
+    }
+
+    /// `values` cast to `dtype`.
+    pub fn from_scalars(dtype: DType, values: &[Scalar]) -> Data {
+        fn go<T: Element>(v: &[Scalar]) -> Vec<T> {
+            v.iter().map(|&s| T::from_scalar(s)).collect()
+        }
+        match dtype {
+            DType::Bool => Data::Bool(values.iter().map(|s| (s.as_f64() != 0.0) as u8).collect()),
+            DType::Int8 => Data::Int8(go(values)),
+            DType::Int16 => Data::Int16(go(values)),
+            DType::Int32 => Data::Int32(go(values)),
+            DType::Int64 => Data::Int64(go(values)),
+            DType::UInt8 => Data::UInt8(go(values)),
+            DType::UInt16 => Data::UInt16(go(values)),
+            DType::UInt32 => Data::UInt32(go(values)),
+            DType::UInt64 => Data::UInt64(go(values)),
+            DType::Float32 => Data::Float32(go(values)),
+            DType::Float64 => Data::Float64(go(values)),
+        }
+    }
+
+    /// Element `i`.
+    pub fn scalar(&self, i: usize) -> Scalar {
+        match self {
+            Data::Bool(v) => Scalar::Bool(v[i] != 0),
+            Data::Int8(v) => Scalar::Int(v[i] as i64),
+            Data::Int16(v) => Scalar::Int(v[i] as i64),
+            Data::Int32(v) => Scalar::Int(v[i] as i64),
+            Data::Int64(v) => Scalar::Int(v[i]),
+            Data::UInt8(v) => Scalar::UInt(v[i] as u64),
+            Data::UInt16(v) => Scalar::UInt(v[i] as u64),
+            Data::UInt32(v) => Scalar::UInt(v[i] as u64),
+            Data::UInt64(v) => Scalar::UInt(v[i]),
+            Data::Float32(v) => Scalar::Float(v[i] as f64),
+            Data::Float64(v) => Scalar::Float(v[i]),
         }
     }
 
@@ -618,11 +660,66 @@ impl Scalar {
     pub fn to_json(self) -> Value {
         match self {
             Scalar::Bool(b) => Value::Bool(b),
+            Scalar::Int(i) if i.unsigned_abs() > JSON_INT_MAX => Value::String(i.to_string()),
+            Scalar::UInt(u) if u > JSON_INT_MAX => Value::String(u.to_string()),
             Scalar::Int(i) => Value::from(i),
             Scalar::UInt(u) => Value::from(u),
             Scalar::Float(f) if f.is_nan() => Value::String("NaN".into()),
             Scalar::Float(f) if f.is_infinite() => Value::String(if f > 0.0 { "Infinity" } else { "-Infinity" }.into()),
             Scalar::Float(f) => Value::from(f),
+        }
+    }
+
+    /// This value as an element of `dtype` (SPEC §2.4: a fill value must be representable in
+    /// the dtype): integers in range, `bool` only for `bool`, whole floats for integer types,
+    /// and finite values within range for `float32` (rounded to the nearest `float32`).
+    pub fn for_dtype(self, dtype: DType) -> Result<Scalar> {
+        let bad = || value_err(format!("fill value {} is not representable in {}", self.to_json(), dtype.name()));
+        if dtype == DType::Bool || matches!(self, Scalar::Bool(_)) {
+            return match self {
+                Scalar::Bool(_) if dtype == DType::Bool => Ok(self),
+                _ => Err(bad()),
+            };
+        }
+        if dtype.is_float() {
+            let f = self.as_f64();
+            if matches!(self, Scalar::Int(_) | Scalar::UInt(_)) && f as i128 != self.as_i128() {
+                return Err(bad());
+            }
+            return match dtype {
+                DType::Float32 if f.is_finite() && (f as f32).is_infinite() => Err(bad()),
+                DType::Float32 if !matches!(self, Scalar::Float(_)) && f as f32 as f64 != f => Err(bad()),
+                DType::Float32 => Ok(Scalar::Float(f as f32 as f64)),
+                _ => Ok(Scalar::Float(f)),
+            };
+        }
+        let v = match self {
+            Scalar::Float(f) if f.fract() == 0.0 && f.abs() < 2f64.powi(64) => f as i128,
+            Scalar::Float(_) => return Err(bad()),
+            _ => self.as_i128(),
+        };
+        let (lo, hi): (i128, i128) = match dtype {
+            DType::Int8 => (i8::MIN.into(), i8::MAX.into()),
+            DType::Int16 => (i16::MIN.into(), i16::MAX.into()),
+            DType::Int32 => (i32::MIN.into(), i32::MAX.into()),
+            DType::Int64 => (i64::MIN.into(), i64::MAX.into()),
+            DType::UInt8 => (0, u8::MAX.into()),
+            DType::UInt16 => (0, u16::MAX.into()),
+            DType::UInt32 => (0, u32::MAX.into()),
+            _ => (0, u64::MAX.into()),
+        };
+        if v < lo || v > hi {
+            return Err(bad());
+        }
+        Ok(if v <= i64::MAX as i128 { Scalar::Int(v as i64) } else { Scalar::UInt(v as u64) })
+    }
+
+    pub(crate) fn as_i128(self) -> i128 {
+        match self {
+            Scalar::Bool(b) => b as i128,
+            Scalar::Int(i) => i as i128,
+            Scalar::UInt(u) => u as i128,
+            Scalar::Float(f) => f as i128,
         }
     }
 }
@@ -683,6 +780,43 @@ impl Data {
             Data::UInt64(v) => go(v, fill, |_| false),
             Data::Float32(v) => go(v, fill, f32::is_nan),
             Data::Float64(v) => go(v, fill, f64::is_nan),
+        }
+    }
+
+    /// The smallest and largest elements where `valid` is true (every element without it),
+    /// NaN excluded and -0 ordered before +0 (SPEC §2.5); None when there are none.
+    pub fn min_max(&self, valid: Option<&[bool]>) -> Option<(Scalar, Scalar)> {
+        fn ord<T: Copy>(
+            v: &[T],
+            valid: Option<&[bool]>,
+            skip: impl Fn(T) -> bool,
+            cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+        ) -> Option<(T, T)> {
+            let mut it = v.iter().enumerate().filter(|(i, x)| valid.is_none_or(|m| m[*i]) && !skip(**x)).map(|(_, &x)| x);
+            let first = it.next()?;
+            Some(
+                it.fold((first, first), |(lo, hi), x| {
+                    (if cmp(&x, &lo).is_lt() { x } else { lo }, if cmp(&x, &hi).is_gt() { x } else { hi })
+                }),
+            )
+        }
+        macro_rules! int {
+            ($v:expr, $s:expr) => {
+                ord($v, valid, |_| false, |a, b| a.cmp(b)).map(|(a, b)| ($s(a), $s(b)))
+            };
+        }
+        match self {
+            Data::Bool(v) => int!(v, |x: u8| Scalar::Bool(x != 0)),
+            Data::Int8(v) => int!(v, |x: i8| Scalar::Int(x as i64)),
+            Data::Int16(v) => int!(v, |x: i16| Scalar::Int(x as i64)),
+            Data::Int32(v) => int!(v, |x: i32| Scalar::Int(x as i64)),
+            Data::Int64(v) => int!(v, Scalar::Int),
+            Data::UInt8(v) => int!(v, |x: u8| Scalar::UInt(x as u64)),
+            Data::UInt16(v) => int!(v, |x: u16| Scalar::UInt(x as u64)),
+            Data::UInt32(v) => int!(v, |x: u32| Scalar::UInt(x as u64)),
+            Data::UInt64(v) => int!(v, Scalar::UInt),
+            Data::Float32(v) => ord(v, valid, f32::is_nan, f32::total_cmp).map(|(a, b)| (Scalar::Float(a as f64), Scalar::Float(b as f64))),
+            Data::Float64(v) => ord(v, valid, f64::is_nan, f64::total_cmp).map(|(a, b)| (Scalar::Float(a), Scalar::Float(b))),
         }
     }
 
@@ -1033,5 +1167,31 @@ impl<'a> NdRef<'a> {
             out
         });
         Ok(NdArray { shape: shape.to_vec(), data })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_for_dtype() {
+        let ok = |s: Scalar, d: DType| s.for_dtype(d).unwrap();
+        assert_eq!(ok(Scalar::Int(-128), DType::Int8), Scalar::Int(-128));
+        assert!(Scalar::Int(-129).for_dtype(DType::Int8).is_err());
+        assert!(Scalar::Int(-1).for_dtype(DType::UInt64).is_err());
+        assert_eq!(ok(Scalar::UInt(u64::MAX), DType::UInt64), Scalar::UInt(u64::MAX));
+        assert!(Scalar::UInt(u64::MAX).for_dtype(DType::Int64).is_err());
+        assert_eq!(ok(Scalar::Float(3.0), DType::Int16), Scalar::Int(3));
+        assert!(Scalar::Float(0.5).for_dtype(DType::Int16).is_err());
+        assert!(Scalar::Float(f64::NAN).for_dtype(DType::Int32).is_err());
+        assert!(Scalar::Bool(true).for_dtype(DType::UInt8).is_err());
+        assert!(Scalar::Int(1).for_dtype(DType::Bool).is_err());
+        assert_eq!(ok(Scalar::Float(0.1), DType::Float32), Scalar::Float(0.1f32 as f64));
+        assert!(Scalar::Float(1e300).for_dtype(DType::Float32).is_err());
+        assert!(ok(Scalar::Float(f64::NEG_INFINITY), DType::Float32).as_f64().is_infinite());
+        assert!(Scalar::Int(i64::MAX).for_dtype(DType::Float64).is_err());
+        assert!(Scalar::Int(16_777_217).for_dtype(DType::Float32).is_err());
+        assert_eq!(ok(Scalar::Int(-9999), DType::Float32), Scalar::Float(-9999.0));
     }
 }

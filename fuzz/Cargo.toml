@@ -1,0 +1,37 @@
+# Fuzz targets for the reader (SPEC §6.3). Needs nightly and cargo-fuzz:
+#   cargo install cargo-fuzz
+#   cargo +nightly fuzz run open      # or table, pipeline
+# Seed the corpus with real files, e.g. `cp conformance/files/*.gulfo fuzz/corpus/open/`.
+[package]
+name = "gulfo-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gulfo = { path = "../crates/gulfo", default-features = false }
+
+[[bin]]
+name = "open"
+path = "fuzz_targets/open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "table"
+path = "fuzz_targets/table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pipeline"
+path = "fuzz_targets/pipeline.rs"
+test = false
+doc = false
+bench = false

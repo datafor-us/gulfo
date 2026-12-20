@@ -1,7 +1,7 @@
 """A static file server that honours single HTTP Range requests (http.server doesn't),
 with optional added latency per request to imitate a remote object store.
 
-    uv run --project reference python reference/tests/range_server.py DIR [--port 8765] [--latency-ms 20]
+    uv run --project crates/gulfo-py python crates/gulfo-py/tests/range_server.py DIR [--port 8765] [--latency-ms 20]
 """
 
 import argparse
