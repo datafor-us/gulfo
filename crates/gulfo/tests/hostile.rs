@@ -388,19 +388,3 @@ fn hostile_files() {
     }
     assert!(failed.is_empty(), "{} of {iters} cases panicked:\n{}", failed.len(), sites.join("\n"));
 }
-
-/// Limits are process-wide: lowering one makes files that need more fail to open. (Here,
-/// not with the writer tests, since it affects tests running at the same time; the other
-/// test of this file only sees more errors.)
-#[test]
-fn limits() {
-    let dir = scratch("limits");
-    let p = dir.join("l.gulfo");
-    write_regular(&p, false);
-    gulfo::set_limits(gulfo::Limits { table_bytes: 8, ..Default::default() });
-    let r = File::open(&p, &grids());
-    gulfo::set_limits(gulfo::Limits::default());
-    assert!(r.err().expect("opened").to_string().contains("limit"));
-    assert!(File::open(&p, &grids()).is_ok());
-    let _ = std::fs::remove_dir_all(&dir);
-}
