@@ -94,13 +94,8 @@ def read_stream(f, grids=None):
             out[ev.name]["chunks"].append((ev.level, ev.start, ev.data))  # applied in stream order
     result = {}
     for name, a in out.items():
-        parts = {}
-        for start, rows in a["catalog"]:
-            for i, row in enumerate(rows.iter_rows()):
-                parts[start + i] = row
-        n = len(parts)
-        cols = a["catalog"][0][1].columns if a["catalog"] else []
-        cat = pl.DataFrame([parts[i] for i in range(n)], schema=cols, orient="row") if n else pl.DataFrame()
+        cat = _catalog(a["catalog"])
+        n = cat.height
         m = a["meta"]
         alens = [len(v) for v in a["axes"].values()]
         levels = {}
@@ -113,3 +108,18 @@ def read_stream(f, grids=None):
             dst[sl] = data[tuple(slice(0, x.stop - x.start) for x in sl)]
         result[name] = {"catalog": cat, "axes": a["axes"], "levels": levels}
     return grid, result
+
+
+_ROW = "__gulfo_row"
+
+
+def _catalog(pieces) -> pl.DataFrame:
+    """The catalog from its (first row, rows) pieces in stream order; a later piece's rows
+    replace an earlier one's. The pieces are joined as frames, so the columns keep their
+    stored types."""
+    frames = [rows.with_columns(pl.int_range(start, start + rows.height, dtype=pl.Int64).alias(_ROW))
+              for start, rows in pieces if rows.height]
+    if not frames:
+        return pl.DataFrame()
+    cat = pl.concat(frames, how="vertical").unique(_ROW, keep="last", maintain_order=True).sort(_ROW)
+    return cat.drop(_ROW)

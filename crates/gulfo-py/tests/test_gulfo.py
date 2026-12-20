@@ -8,6 +8,7 @@ import io
 import json
 import math
 import os
+import pathlib
 import shutil
 import sys
 
@@ -1295,7 +1296,7 @@ def test_stream_read(tmp_path, grid_file, build):
         assert gb.fingerprint == f.grid.fingerprint and gb.spatial_shape(0) == f.grid.spatial_shape(0)
         assert sorted(rb) == sorted(f.arrays)
         for name in rb:
-            assert len(rb[name]["catalog"]) == len(f[name].catalog)
+            _frames(rb[name]["catalog"], f[name].catalog)
             assert sorted(rb[name]["levels"]) == list(range(f[name].levels + 1))
             if build != "regular":  # (the regular build overwrites chunks after an axis grows)
                 for lv, x in rb[name]["levels"].items():
@@ -1316,6 +1317,24 @@ def test_stream_read(tmp_path, grid_file, build):
     bad[200] ^= 0xFF
     with pytest.raises(gulfo.FormatError):
         list(gulfo.stream.iter_stream(io.BytesIO(bytes(bad)), grids=grids))
+
+
+def test_stream_read_keeps_catalog_types():
+    """Every column type of the corpus's catalogs comes back from a stream as stored."""
+    path = pathlib.Path(__file__).parents[3] / "conformance" / "files" / "regular.gulfo"
+    _, rb = gulfo.stream.read_stream(io.BytesIO(path.read_bytes()))
+    with gulfo.open(path) as f:
+        for name in f.arrays:
+            _frames(rb[name]["catalog"], f[name].catalog)
+
+
+def test_stream_catalog_pieces():
+    """A later piece's rows replace an earlier one's; rows come back in order."""
+    a = pl.DataFrame({"k": pl.Series([1, 2, 3], dtype=pl.UInt8), "s": ["a", "b", "c"]})
+    b = pl.DataFrame({"k": pl.Series([9], dtype=pl.UInt8), "s": ["z"]})
+    got = gulfo.stream._catalog([(0, a), (3, a.head(1)), (1, b)])
+    _frames(got, pl.DataFrame({"k": pl.Series([1, 9, 3, 1], dtype=pl.UInt8), "s": ["a", "z", "c", "a"]}))
+    assert gulfo.stream._catalog([]).is_empty()
 
 
 def test_stream_read_errors_pass_through(tmp_path):
