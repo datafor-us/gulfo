@@ -1,6 +1,7 @@
 [project]
 name = "gulfo"
-version = "0.1.0.dev0"
+# from the workspace version in Cargo.toml, which Release Please bumps
+dynamic = ["version"]
 description = "Python bindings for the Rust implementation of the Gulfo grid data format"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -16,6 +17,10 @@ dependencies = [
     "polars>=1.0",
     "pyarrow>=18",
 ]
+
+[project.urls]
+Repository = "https://github.com/datafor-us/gulfo"
+Changelog = "https://github.com/datafor-us/gulfo/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # cell geometries, crosswalk writing, and comparing CRSs and WGS84 boxes in libraries

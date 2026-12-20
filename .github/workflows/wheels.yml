@@ -1,11 +1,11 @@
 # Wheels of the Python bindings (gulfo): one abi3 wheel per platform for every Python >= 3.12,
 # plus an sdist. Each wheel that runs on its build machine is smoke-tested there on the
-# oldest and newest supported Pythons. Nothing is published: the wheels are artifacts.
+# oldest and newest supported Pythons. The wheels are artifacts; release.yml calls this
+# workflow and publishes them.
 name: Wheels
 
 on:
-  push:
-    tags: ["v*"]
+  workflow_call:
   pull_request:
     paths:
       - ".github/workflows/wheels.yml"
@@ -16,9 +16,10 @@ on:
       - "crates/gulfo-py/pyproject.toml"
   workflow_dispatch:
 
+# a literal group: when release.yml calls this, github.workflow is the caller's name
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

@@ -1,0 +1,107 @@
+# Releases with Release Please. Every push to main updates a release PR that bumps the
+# version (Cargo.toml, the Cargo.lock files; the Python package takes its version from Cargo)
+# and the changelog from conventional commits. Merging that PR tags the release and creates
+# the GitHub release; this workflow then builds the wheels and sdist (wheels.yml), and only
+# if all of them build, publishes the gulfo and gulfo-c crates to crates.io, the gulfo
+# wheels and sdist to PyPI, and attaches the wheels and sdist to the GitHub release.
+# Setup: RELEASING.md.
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release-please:
+    name: Release Please
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v5
+        id: release
+        with:
+          # a token other than GITHUB_TOKEN lets the release PR trigger CI (RELEASING.md)
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  wheels:
+    name: Build
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/wheels.yml
+
+  pypi:
+    name: Publish to PyPI
+    needs: [release-please, wheels]
+    if: needs.release-please.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/gulfo/
+    permissions:
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  crates:
+    name: Publish to crates.io
+    needs: [release-please, wheels]
+    if: needs.release-please.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/gulfo
+    permissions:
+      contents: read
+      id-token: write # trusted publishing
+    env:
+      # only for the first release, before the crates exist (RELEASING.md)
+      BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+        if: env.BOOTSTRAP_TOKEN == ''
+      # gulfo first, then gulfo-c, which depends on it; gulfo-py isn't published
+      - run: cargo publish --workspace --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ env.BOOTSTRAP_TOKEN || steps.auth.outputs.token }}
+
+  assets:
+    name: Attach to the GitHub release
+    needs: [release-please, wheels]
+    if: needs.release-please.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release-please.outputs.tag }}
