@@ -1,0 +1,83 @@
+# Changelog
+
+## 0.1.0 (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* make gulfo_reference an independent reader; write with Rust
+* **format:** replace per-entry extent with exact coverage
+* **stream:** drop the STREAMED flag and mark streams with a zero
+* **format:** files written before this change are not readable.
+
+### Features
+
+* add draft spec and prototype ([9d29e1e](https://github.com/datafor-us/gulfo/commit/9d29e1e99923401d48cc10bc73154ee3260ba45d))
+* add max_memory budget, read(out=), and tiled irregular overviews ([2e3efd5](https://github.com/datafor-us/gulfo/commit/2e3efd5d0a9ea3ba3f3074550358b00e49501433))
+* **codecs:** store -0.0 under decimal's NaN mask ([df2be1a](https://github.com/datafor-us/gulfo/commit/df2be1a27eab6ca231f398163d2e109412b87fbc))
+* collection indexes, memory budgets and stream reading in gulfo ([1b1b09f](https://github.com/datafor-us/gulfo/commit/1b1b09ff0e5aa7fe860b39197d6f7905ea54f4af))
+* compact full chunks on close and reuse neighbors' pipelines ([6bf9e78](https://github.com/datafor-us/gulfo/commit/6bf9e78089d2e58a0a5918fb29fa7eee2cc655ca))
+* **compact:** merge only full chunks in mid-run compactions ([f71a4c0](https://github.com/datafor-us/gulfo/commit/f71a4c0dfee037a5738d6882b4a7159a17969a6b))
+* **format:** add crosswalks between grids and projection ([82f52cc](https://github.com/datafor-us/gulfo/commit/82f52cc8ef40bd53b9bda30d0417158958d26b8d))
+* **format:** page chunk and slice indexes by entry chunk ([0dd1d4c](https://github.com/datafor-us/gulfo/commit/0dd1d4c11c5e22f2f91bb95748a58bf30d6ea801))
+* **format:** reference external grids by fingerprint only; add cell ([42d427c](https://github.com/datafor-us/gulfo/commit/42d427cb0c75498eff45500e0e4d3c6a2132d100))
+* **format:** replace per-entry extent with exact coverage ([e113daa](https://github.com/datafor-us/gulfo/commit/e113daa6e42aee6d18a0c2425bf00a446e1e8653))
+* **grid:** compute fingerprints with RFC 8785 canonical JSON ([5a4d292](https://github.com/datafor-us/gulfo/commit/5a4d2922df560ac6fa8d2ff8110c0f76ca58d9a3))
+* **http:** cap merged range requests and cache chunk ranges ([12a1aee](https://github.com/datafor-us/gulfo/commit/12a1aee769e720766fdc460f85bec80e3297474d))
+* I/O stats in Python, reader options for collections, speed ([be7eaef](https://github.com/datafor-us/gulfo/commit/be7eaefa9a677c8cb66f6da36b6f935ffcc952ee))
+* **library:** add weft-library.json index of datasets, grids and ([7fbbcbc](https://github.com/datafor-us/gulfo/commit/7fbbcbc4bb4572bed7f307ca46bcfe89db9f8457))
+* **overview:** round float mean and sum overviews to the data's ([cc49797](https://github.com/datafor-us/gulfo/commit/cc4979783820449c95ea0ccb3409f3dcdcd89323))
+* **py:** expose reader resource limits as gulfo.set_limits ([1727a7f](https://github.com/datafor-us/gulfo/commit/1727a7f57a81b1a15e568557a952df324fcb8523))
+* **python:** build irregular grids in gulfo ([bb51b38](https://github.com/datafor-us/gulfo/commit/bb51b38d0087f1306c7fe9b3a3c20cd26972d13e))
+* **python:** write crosswalks and add the gulfo command ([b01058a](https://github.com/datafor-us/gulfo/commit/b01058ab5cec4d843a91700f301b6257f9ea0188))
+* row groups in tables and a bbox index for irregular grids ([cda263b](https://github.com/datafor-us/gulfo/commit/cda263ba93b2f9f8b186ff2416534ca0e524acb2))
+* **rust:** add a reusable grid resolver to the bindings ([8fc8369](https://github.com/datafor-us/gulfo/commit/8fc8369de60a1434538888bc465b19998bd40b1f))
+* **rust:** add C ABI and Fortran module ([9f2bdb7](https://github.com/datafor-us/gulfo/commit/9f2bdb7b7bdee7734db9d9ec6bc6a674197bb058))
+* **rust:** add Python bindings (weft-rs) and test the Fortran module ([1876b5c](https://github.com/datafor-us/gulfo/commit/1876b5cf0c3fb5a0430ad7d651edcdd2942f60bb))
+* **rust:** add Rust reader passing the conformance corpus ([e239240](https://github.com/datafor-us/gulfo/commit/e239240a3cb40909fc52381142307e02eb0cb0a2))
+* **rust:** add writer with create, append, overviews and compaction ([336c7ef](https://github.com/datafor-us/gulfo/commit/336c7ef7eab788d2ec955b7bda2d6a8ef2eee6a9))
+* **rust:** make the writer byte-identical to the reference ([3732dd6](https://github.com/datafor-us/gulfo/commit/3732dd6d40d80447bac947c229861613f15fb51e))
+* **rust:** read crosswalks and build and read libraries ([8720568](https://github.com/datafor-us/gulfo/commit/8720568a0b531427be49e6e54c7beeb1736e773f))
+* **rust:** read files over HTTP range requests ([4b4b7a5](https://github.com/datafor-us/gulfo/commit/4b4b7a5d95b7520ed534a07b759f8bb5a516d0fa))
+* store partial-chunk writes as slices; parallel encode and decode ([ef74740](https://github.com/datafor-us/gulfo/commit/ef74740af45b28ee360a49e7f0d3cd1c159f86bb))
+* **stream:** drop the STREAMED flag and mark streams with a zero ([4239111](https://github.com/datafor-us/gulfo/commit/42391115a6d5c33890a8dbf834ae6cbf68509e1c))
+* **writer:** write chunks that reach the axis end whole, padded with ([bdc335a](https://github.com/datafor-us/gulfo/commit/bdc335ad99932acc589e0a27dcd16729a460cd3c))
+
+
+### Bug Fixes
+
+* **compact:** reclaim dead records right before the rewritten tail ([c8f2707](https://github.com/datafor-us/gulfo/commit/c8f2707a4e1b528c0ce9ee77c010cc1ab91b7a4f))
+* **file:** choose default pipelines from the first data after catalog ([469128c](https://github.com/datafor-us/gulfo/commit/469128cd0c4d1195c8cb79271f0a675574403dd8))
+* **grid:** drop cells that vanish when clean_coverage re-cleans ([bf034b4](https://github.com/datafor-us/gulfo/commit/bf034b43ac12f299b5e7e287386dbe89d923bff2))
+* **grid:** fingerprint grid content instead of encoded BLOB bytes ([fe14f6c](https://github.com/datafor-us/gulfo/commit/fe14f6cf887b807498962b5f9e57fa0a730682a3))
+* **overview:** record explicit exact overview means as null decimals ([c2efd13](https://github.com/datafor-us/gulfo/commit/c2efd13daa2c36080716947ebac700ef5a6d1ba6))
+* **overview:** store rounded -0 overview results as +0 ([89c51a6](https://github.com/datafor-us/gulfo/commit/89c51a6db87000f209715b1e258701f57f332c91))
+* remove blosc codec from spec and code ([855c014](https://github.com/datafor-us/gulfo/commit/855c0149a0135b5f07df3eb1b8c5e406191d52dc))
+* remove Parquet and Arrow from spec and code ([2dbe070](https://github.com/datafor-us/gulfo/commit/2dbe0706043932b86185f94a69c0a3cbb22302c8))
+* **rust:** create files on the grid of an open file ([ad2a72d](https://github.com/datafor-us/gulfo/commit/ad2a72dd97ec119ce125dc35f65647aaa5b1dceb))
+* **writer:** keep -0.0 from disabling the decimal step ([dbb9138](https://github.com/datafor-us/gulfo/commit/dbb9138f0b549bf728c62dd8024d6dd5dbaaeed3))
+
+
+### Performance Improvements
+
+* **codecs:** faster delta/xor and cheaper ranked selection ([0a0fbac](https://github.com/datafor-us/gulfo/commit/0a0fbac3cf37480de347b2ff8686776a0439664f))
+* **container:** copy the compaction journal back by reference ([707f8f6](https://github.com/datafor-us/gulfo/commit/707f8f6ab635b72375adc080d888ff6ed6a2c062))
+* faster raster reads and writes ([200a5e2](https://github.com/datafor-us/gulfo/commit/200a5e24a52c74e3c0cb5f412dff3f02b88541de))
+* faster small reads and compaction ([d70aa31](https://github.com/datafor-us/gulfo/commit/d70aa310e8d738cb290b1e3dd76197278303299d))
+* **grid:** snap topology representative points to the quantum ([7633ef2](https://github.com/datafor-us/gulfo/commit/7633ef20a0344dd244f96b20ecacca4304fc4555))
+* halve the cost of year-by-year raster writes ([17e822f](https://github.com/datafor-us/gulfo/commit/17e822f0916abb90a856a001d323895a6ac0bd81))
+* rank codec candidates by fast estimates instead of encoding all ([4e3d147](https://github.com/datafor-us/gulfo/commit/4e3d14706f029fc225b11111748800aa595a106b))
+* **read:** decode only the requested region of each chunk ([e33fd17](https://github.com/datafor-us/gulfo/commit/e33fd178f5696eeb82af843ab548a333847ac140))
+* **rust:** decode and encode chunks on worker threads ([0fd861c](https://github.com/datafor-us/gulfo/commit/0fd861cec090a78c8c78bc50f954bec91a44aac0))
+* **rust:** decode only the grid data a read needs ([eb2c1e6](https://github.com/datafor-us/gulfo/commit/eb2c1e67fb342b71c5ff4c13bc7d9c202f541932))
+* vectorise read grouping and parallelise irregular overviews ([121c7ca](https://github.com/datafor-us/gulfo/commit/121c7ca5c446e291d8bd4c29652111073f97f8a8))
+
+
+### Miscellaneous Chores
+
+* release 0.1.0 ([b20c0ea](https://github.com/datafor-us/gulfo/commit/b20c0eab3d3c7302ac1fb5a2a72b9dcb895b14cf))
+
+
+### Code Refactoring
+
+* make gulfo_reference an independent reader; write with Rust ([26c3013](https://github.com/datafor-us/gulfo/commit/26c30133f8c6fb340f516b7160354c7c07463c06))
