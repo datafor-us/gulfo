@@ -30,8 +30,9 @@ geo = ["shapely>=2.1", "pyproj>=3.8"]
 gulfo = "gulfo.cli:main"
 
 [dependency-groups]
-# the independent Python reader (reference/) that checks what the bindings write
-dev = ["pytest>=8", "gulfo-reference"]
+# the independent Python reader (reference/) that checks what the bindings write, and pyproj
+# for comparing CRSs
+dev = ["pytest>=8", "gulfo-reference", "pyproj>=3.8"]
 
 [tool.uv.sources]
 gulfo-reference = { path = "../../reference", editable = true }

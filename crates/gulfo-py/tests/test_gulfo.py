@@ -9,6 +9,7 @@ import json
 import math
 import os
 import shutil
+import sys
 
 import gulfo
 import gulfo.stream
@@ -963,7 +964,7 @@ def test_write_crosswalk_zones(tmp_path):
     _same(pixels[0], pixels[1])
 
 
-def test_write_crosswalk_errors(tmp_path, grid_file):
+def test_write_crosswalk_errors(tmp_path, grid_file, monkeypatch):
     r = _grid_of(tmp_path, "r", gulfo.RegularGrid("EPSG:26915", [10, 0, 0, 0, -10, 300], (30, 40)))
     r4326 = _grid_of(tmp_path, "r4326", gulfo.RegularGrid("EPSG:4326", [1, 0, 0, 0, -1, 0], (3, 4)))
     rot = _grid_of(tmp_path, "rot", gulfo.RegularGrid("EPSG:26915", [10, 1, 0, 0, -10, 300], (30, 40)))
@@ -972,6 +973,10 @@ def test_write_crosswalk_errors(tmp_path, grid_file):
         gulfo.write_crosswalk(out, grid_file, r)
     with pytest.raises(ValueError, match="different CRSs"):
         gulfo.write_crosswalk(out, r4326, grid_file)
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "pyproj", None)  # without pyproj, different CRS strings can't be compared
+        with pytest.raises(ValueError, match="install pyproj"):
+            gulfo.write_crosswalk(out, r4326, grid_file)
     with pytest.raises(NotImplementedError):
         gulfo.write_crosswalk(out, rot, grid_file)
     with gulfo.create(tmp_path / "s.gulfo", grid_file=grid_file, cells=gulfo.open(grid_file).grid.ids()[:5]) as s, \

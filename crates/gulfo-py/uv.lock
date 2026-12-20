@@ -38,6 +38,7 @@ geo = [
 [package.dev-dependencies]
 dev = [
     { name = "gulfo-reference" },
+    { name = "pyproj" },
     { name = "pytest" },
 ]
 
@@ -54,6 +55,7 @@ provides-extras = ["geo"]
 [package.metadata.requires-dev]
 dev = [
     { name = "gulfo-reference", editable = "../../reference" },
+    { name = "pyproj", specifier = ">=3.8" },
     { name = "pytest", specifier = ">=8" },
 ]
 
