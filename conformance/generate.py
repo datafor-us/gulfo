@@ -95,7 +95,7 @@ class Out:
         return f"expected/{name}"
 
     def json(self, name, obj) -> str:
-        with open(os.path.join(self.root, "expected", name), "w") as fh:
+        with open(os.path.join(self.root, "expected", name), "w", encoding="utf-8") as fh:
             json.dump(obj, fh, indent=1, ensure_ascii=False, allow_nan=False)
             fh.write("\n")
         return f"expected/{name}"
@@ -105,7 +105,7 @@ class Out:
 
     def finish(self):
         doc = {"format": "gulfo", "version": list(C.VERSION), "cases": self.cases}
-        with open(os.path.join(self.root, "cases.json"), "w") as fh:
+        with open(os.path.join(self.root, "cases.json"), "w", encoding="utf-8") as fh:
             json.dump(doc, fh, indent=1, ensure_ascii=False)
             fh.write("\n")
 
@@ -764,7 +764,7 @@ def _same(a, b):
 
 def check(root) -> list[str]:
     """Check the reference reader against a corpus; returns the failures."""
-    with open(os.path.join(root, "cases.json")) as fh:
+    with open(os.path.join(root, "cases.json"), encoding="utf-8") as fh:
         cases = json.load(fh)["cases"]
     fails = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -775,7 +775,7 @@ def check(root) -> list[str]:
             grids = grids_of(root, case)
             try:
                 if kind == "file":
-                    with open(os.path.join(root, case["expect"])) as fh:
+                    with open(os.path.join(root, case["expect"]), encoding="utf-8") as fh:
                         want = json.load(fh)
                     got = file_json(scratch, name, path, grids)
                     rep = validate(path, grids)
@@ -794,7 +794,7 @@ def check(root) -> list[str]:
                     if json.loads(json.dumps(got)) != want:
                         fails.append(f"{name}: decoded metadata differs")
                 elif kind == "collection":
-                    with open(os.path.join(root, case["expect"])) as fh:
+                    with open(os.path.join(root, case["expect"]), encoding="utf-8") as fh:
                         want = json.load(fh)
                     with gulfo_reference.open_collection(path, grids=grids) as c:
                         for arr, a in want["arrays"].items():
