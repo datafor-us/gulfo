@@ -12,7 +12,7 @@ import pytest
 from gulfo import _table
 
 ROOT = pathlib.Path(__file__).resolve().parents[3] / "conformance"
-CASES = json.loads((ROOT / "cases.json").read_text())["cases"]
+CASES = json.loads((ROOT / "cases.json").read_text(encoding="utf-8"))["cases"]
 
 
 def _case(kind):
@@ -57,7 +57,7 @@ def _table_json(cols: list[dict]) -> dict:
 
 @pytest.mark.parametrize("case", _case("file"))
 def test_file(case, tmp_path):
-    want = json.loads((ROOT / case["expect"]).read_text())
+    want = json.loads((ROOT / case["expect"]).read_text(encoding="utf-8"))
     path = tmp_path / pathlib.Path(case["path"]).name
     shutil.copy(ROOT / case["path"], path)  # some readers modify files; keep the corpus intact
     with gulfo.open(path, grids=_grids(case)) as f:
@@ -107,7 +107,7 @@ def test_error(case):
 
 @pytest.mark.parametrize("case", _case("collection"))
 def test_collection(case):
-    want = json.loads((ROOT / case["expect"]).read_text())
+    want = json.loads((ROOT / case["expect"]).read_text(encoding="utf-8"))
     with gulfo.open_collection(ROOT / case["path"], grids=_grids(case)) as c:
         for name, w in want["arrays"].items():
             for lv, rel in enumerate(w["data"]):

@@ -650,7 +650,7 @@ def test_http(http_dir, grid_file):
     (d / "lib").mkdir()
     shutil.copy(grid_file, d / "lib" / "g.gulfo")
     fp = gulfo.open(grid_file).grid.fingerprint
-    (d / "lib" / "gulfo-library.json").write_text(json.dumps({"gulfo_library": 1, "grids": [{"fingerprint": fp, "href": "g.gulfo"}]}))
+    (d / "lib" / "gulfo-library.json").write_text(json.dumps({"gulfo_library": 1, "grids": [{"fingerprint": fp, "href": "g.gulfo"}]}), encoding="utf-8")
     for i in range(2):
         _build_irregular(d / f"m{i}.gulfo", grid_file, "reference")
     want = _ref_read(d / "m0.gulfo", "v", grid_file)
@@ -1035,7 +1035,7 @@ def test_library_read(tmp_path, grid_file):
     _library_dir(tmp_path, grid_file)
     path = gulfo.write_library(tmp_path, title="Lib")
     assert path == str(tmp_path / "gulfo-library.json")
-    text = (tmp_path / "gulfo-library.json").read_text()
+    text = (tmp_path / "gulfo-library.json").read_text(encoding="utf-8")
     assert text.startswith('{\n "gulfo_library": 1,\n "updated": "') and text.endswith("}\n")
     lb = gulfo.open_library(tmp_path)
     assert lb.location == str(tmp_path / "gulfo-library.json") and lb.title == "Lib"
@@ -1059,7 +1059,7 @@ def test_library_read(tmp_path, grid_file):
     (tmp_path / "embed.gulfo").unlink()
     assert [r["href"] for r in lb.stale()] == ["embed.gulfo", "regular.gulfo", "regular.gulfo"]
     with pytest.raises(gulfo.FormatError):
-        (tmp_path / "x.json").write_text('{"title": "no"}')
+        (tmp_path / "x.json").write_text('{"title": "no"}', encoding="utf-8")
         gulfo.open_library(tmp_path / "x.json")
 
 
@@ -1096,7 +1096,7 @@ def test_cli(tmp_path, grid_file, capsys):
     assert run("stale", str(tmp_path)) == (1, "embed.gulfo\n", "")
     code, out, err = run("stale", str(tmp_path / "none"))
     assert code == 2 and out == "" and err.startswith("gulfo: ")
-    (tmp_path / "bad.json").write_text("{}")
+    (tmp_path / "bad.json").write_text("{}", encoding="utf-8")
     code, _, err = run("stale", str(tmp_path / "bad.json"))
     assert code == 2 and err.startswith("gulfo: ")
     with pytest.raises(SystemExit):
