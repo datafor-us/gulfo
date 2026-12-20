@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.1](https://github.com/datafor-us/gulfo/compare/v0.1.0...v0.1.1) (2026-12-20)
+
+
+### Bug Fixes
+
+* lock one byte on Windows so writing doesn't block itself ([bb5f743](https://github.com/datafor-us/gulfo/commit/bb5f74307006d252373123415d24f6b9813dbea6))
+* **py:** depend on tzdata on Windows for time-zone-aware catalogs ([bfb118a](https://github.com/datafor-us/gulfo/commit/bfb118ae264b2f3a7ff8f841da71bff00cec0708))
+* **py:** keep catalog column types in read_stream ([a6749b6](https://github.com/datafor-us/gulfo/commit/a6749b6a697af0fdbddca9f0f0274868b02859d9))
+
 ## 0.1.0 (2026-12-20)
 
 

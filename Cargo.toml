@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -14,4 +14,4 @@ categories = ["science::geo", "encoding"]
 
 # Release Please bumps the versions above and here together (release-please-config.json)
 [workspace.dependencies]
-gulfo = { path = "crates/gulfo", version = "0.1.0" }
+gulfo = { path = "crates/gulfo", version = "0.1.1" }
