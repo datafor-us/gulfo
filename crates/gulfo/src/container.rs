@@ -902,11 +902,16 @@ pub fn set_lock_wait(wait: bool) {
     LOCK_WAIT.store(wait, Relaxed);
 }
 
-/// The write lock of a file (SPEC §6.2): an exclusive advisory lock on the file itself,
-/// held until dropped. Taking it finishes an interrupted compaction (`replay_journal`).
+/// The write lock of a file (SPEC §6.2), held until dropped: `flock(LOCK_EX)` on the file on
+/// Unix, and on Windows an exclusive `LockFileEx` lock on the one byte at `LOCK_BYTE`.
+/// Taking it finishes an interrupted compaction (`replay_journal`).
 pub struct WriteLock {
     file: fs::File,
 }
+
+/// The offset of the byte that Windows writers lock (SPEC §6.2): far past the end of any file,
+/// so the lock, which Windows enforces, never blocks reading or writing the file's bytes.
+pub const LOCK_BYTE: u64 = (1 << 63) - 1;
 
 impl WriteLock {
     /// Lock the file at `path`, creating it (empty) with `create`.
@@ -914,16 +919,8 @@ impl WriteLock {
         let path = path.as_ref();
         loop {
             let file = fs::OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path)?;
-            if LOCK_WAIT.load(Relaxed) {
-                file.lock()?;
-            } else {
-                match file.try_lock() {
-                    Ok(()) => {}
-                    Err(fs::TryLockError::WouldBlock) => {
-                        return Err(format_err(format!("{} is locked by another writer", path.display())));
-                    }
-                    Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-                }
+            if !lock_file(&file, LOCK_WAIT.load(Relaxed))? {
+                return Err(format_err(format!("{} is locked by another writer", path.display())));
             }
             // a copy compaction may have renamed another file over the path meanwhile
             if same_file(&file, path)? {
@@ -933,6 +930,59 @@ impl WriteLock {
                 return Ok(WriteLock { file });
             }
         }
+    }
+}
+
+/// Take the write lock on `file`, waiting for it with `wait`; false if another writer holds it.
+#[cfg(not(windows))]
+fn lock_file(file: &fs::File, wait: bool) -> Result<bool> {
+    if wait {
+        file.lock()?;
+        return Ok(true);
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+#[cfg(windows)]
+fn lock_file(file: &fs::File, wait: bool) -> Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    let mut ov = lock_overlapped();
+    let flags = LOCKFILE_EXCLUSIVE_LOCK | if wait { 0 } else { LOCKFILE_FAIL_IMMEDIATELY };
+    // SAFETY: the handle is open for the call, and `ov` outlives it (the handle isn't
+    // overlapped, so the call completes before returning).
+    if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut ov) } != 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    if !wait && e.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        return Ok(false);
+    }
+    Err(e.into())
+}
+
+#[cfg(windows)]
+fn lock_overlapped() -> windows_sys::Win32::System::IO::OVERLAPPED {
+    // SAFETY: OVERLAPPED is plain data, valid when zeroed.
+    let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.Anonymous.Anonymous.Offset = LOCK_BYTE as u32;
+    ov.Anonymous.Anonymous.OffsetHigh = (LOCK_BYTE >> 32) as u32;
+    ov
+}
+
+/// Windows releases a closed handle's locks only eventually, so unlock at once.
+#[cfg(windows)]
+impl Drop for WriteLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        let mut ov = lock_overlapped();
+        // SAFETY: as in `lock_file`.
+        unsafe { windows_sys::Win32::Storage::FileSystem::UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut ov) };
     }
 }
 

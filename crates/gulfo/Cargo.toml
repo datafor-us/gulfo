@@ -25,3 +25,6 @@ zstd = "0.13"
 default = ["http"]
 # read files, collection indexes and libraries at http(s) URLs
 http = ["dep:ureq"]
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
