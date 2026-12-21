@@ -40,7 +40,8 @@ impl Method {
         }
     }
 
-    fn rounds(self) -> bool {
+    /// `mean` and `sum` compute a value in float64; the others pick a child's value as it is.
+    fn computes(self) -> bool {
         matches!(self, Method::Mean | Method::Sum)
     }
 }
@@ -69,9 +70,9 @@ fn round_decimals(x: f64, d: i32) -> f64 {
     }
 }
 
-/// Results to `dtype` (SPEC §1.6): float results rounded to `decimals` (-0 stored as +0),
-/// integer results rounded half to even and clamped to the dtype's range (the saturating
-/// cast), and the fill value, exactly, where nothing was valid.
+/// `mean`/`sum` results to `dtype` (SPEC §1.6): float results rounded to `decimals` (-0
+/// stored as +0), integer results rounded half to even and clamped to the dtype's range (the
+/// saturating cast), and the fill value, exactly, where nothing was valid.
 fn finish(mut out: Vec<f64>, has: &[bool], fill: Option<Scalar>, dtype: DType, decimals: Option<i32>) -> Data {
     for o in &mut out {
         if let (Some(d), true) = (decimals, dtype.is_float()) {
@@ -87,13 +88,21 @@ fn finish(mut out: Vec<f64>, has: &[bool], fill: Option<Scalar>, dtype: DType, d
     d
 }
 
+/// The values at `idx`, exactly, and the fill value where `has` is false.
+fn pick(values: &Data, idx: &[usize], has: &[bool], fill: Option<Scalar>) -> Data {
+    let mut d = values.take(idx);
+    d.mask_with(has, fill.unwrap_or(Scalar::Int(0)));
+    d
+}
+
 /// The sum of `a` in order (SPEC §1.6: children are added in child order).
 fn ordered_sum(a: impl IntoIterator<Item = f64>) -> f64 {
     a.into_iter().fold(0.0, |s, x| s + x)
 }
 
 /// 2×2 reduction over the last two axes of `values` (validity `valid`) to `out_shape`;
-/// invalid children are ignored. `decimals` rounds float mean and sum results.
+/// invalid children are ignored, except by `nearest`, which takes the upper-left child as it
+/// is. `decimals` rounds float mean and sum results.
 pub fn aggregate_regular(
     values: &NdArray,
     valid: &[bool],
@@ -113,18 +122,38 @@ pub fn aggregate_regular(
     }
     let lead: usize = values.shape[..nd - 2].iter().product();
     let n_out = lead * h2 * w2;
-    let mut out = vec![0.0; n_out];
     let mut has = vec![false; n_out];
     // read the typed values directly: no f64 copy of the input
-    with_data!(&values.data, v => reduce(v, valid, method, (lead, h, w), (h2, w2), &mut out, &mut has));
+    let data = if method.computes() {
+        let mut out = vec![0.0; n_out];
+        with_data!(&values.data, v => compute_regular(v, valid, method, (lead, h, w), (h2, w2), &mut out, &mut has));
+        finish(out, &has, fill, values.dtype(), decimals)
+    } else {
+        let mut idx = vec![0; n_out];
+        with_data!(&values.data, v => select_regular(v, valid, method, (lead, h, w), (h2, w2), &mut idx, &mut has));
+        pick(&values.data, &idx, &has, fill)
+    };
     let mut shape = values.shape[..nd - 2].to_vec();
     shape.extend([h2, w2]);
-    let decimals = if method.rounds() { decimals } else { None };
-    NdArray::new(shape, finish(out, &has, fill, values.dtype(), decimals))
+    NdArray::new(shape, data)
 }
 
-/// The 2×2 reduction of `aggregate_regular` into `out` and `has`.
-fn reduce<T: Element>(
+/// The positions of the children upper-left, upper-right, lower-left, lower-right of
+/// parent `(l, r, c)` and whether each is valid; padding beyond `(h, w)` is invalid.
+fn children(valid: &[bool], (l, r, c): (usize, usize, usize), (h, w): (usize, usize)) -> ([usize; 4], [bool; 4]) {
+    let (mut pos, mut ok) = ([0; 4], [false; 4]);
+    for (k, (i, j)) in [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().enumerate() {
+        let (rr, cc) = (2 * r + i, 2 * c + j);
+        if rr < h && cc < w {
+            pos[k] = (l * h + rr) * w + cc;
+            ok[k] = valid[pos[k]];
+        }
+    }
+    (pos, ok)
+}
+
+/// `mean` and `sum` of `aggregate_regular`, in float64, into `out` and `has`.
+fn compute_regular<T: Element>(
     vf: &[T],
     valid: &[bool],
     method: Method,
@@ -133,67 +162,68 @@ fn reduce<T: Element>(
     out: &mut [f64],
     has: &mut [bool],
 ) {
-    let mut kv = [0.0; 4];
-    let mut ok = [false; 4];
     for l in 0..lead {
         for r in 0..h2 {
             for c in 0..w2 {
-                // children UL, UR, LL, LR; padding is 0 and invalid
-                for (k, (i, j)) in [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().enumerate() {
-                    let (rr, cc) = (2 * r + i, 2 * c + j);
-                    if rr < h && cc < w {
-                        let p = (l * h + rr) * w + cc;
-                        kv[k] = vf[p].to_f64();
-                        ok[k] = valid[p];
-                    } else {
-                        kv[k] = 0.0;
-                        ok[k] = false;
-                    }
-                }
+                let (pos, ok) = children(valid, (l, r, c), (h, w));
                 let o = (l * h2 + r) * w2 + c;
                 has[o] = ok.iter().any(|&b| b);
-                out[o] = match method {
-                    Method::Mean | Method::Sum => {
-                        let mut s = if ok[0] { kv[0] } else { 0.0 };
-                        let mut n = ok[0] as i64;
-                        for k in 1..4 {
-                            s += if ok[k] { kv[k] } else { 0.0 };
-                            n += ok[k] as i64;
-                        }
-                        if method == Method::Mean { s / n.max(1) as f64 } else { s }
-                    }
-                    Method::Min | Method::Max => {
-                        let bad = if method == Method::Min { f64::INFINITY } else { f64::NEG_INFINITY };
-                        let mut s = if ok[0] { kv[0] } else { bad };
-                        for k in 1..4 {
-                            let x = if ok[k] { kv[k] } else { bad };
-                            s = if method == Method::Min { s.min(x) } else { s.max(x) };
-                        }
-                        s
-                    }
-                    Method::Nearest => {
-                        let mut s = kv[3];
-                        for k in (0..3).rev() {
-                            if ok[k] {
-                                s = kv[k];
-                            }
-                        }
-                        s
-                    }
-                    Method::Mode => {
-                        let mut best = (0, i64::MIN);
-                        for k in 0..4 {
-                            let n = if ok[k] { (0..4).filter(|&j| ok[j] && kv[j] == kv[k]).count() as i64 } else { -1 };
-                            if n > best.1 {
-                                best = (k, n);
-                            }
-                        }
-                        kv[best.0]
-                    }
-                };
+                let s = ordered_sum((0..4).map(|k| if ok[k] { vf[pos[k]].to_f64() } else { 0.0 }));
+                let n = ok.iter().filter(|&&b| b).count();
+                out[o] = if method == Method::Mean { s / n.max(1) as f64 } else { s };
             }
         }
     }
+}
+
+/// `min`, `max`, `mode` and `nearest` of `aggregate_regular`: the position of the chosen
+/// child into `idx`, and into `has` whether there is one.
+fn select_regular<T: Element + PartialOrd>(
+    vf: &[T],
+    valid: &[bool],
+    method: Method,
+    (lead, h, w): (usize, usize, usize),
+    (h2, w2): (usize, usize),
+    idx: &mut [usize],
+    has: &mut [bool],
+) {
+    for l in 0..lead {
+        for r in 0..h2 {
+            for c in 0..w2 {
+                let (pos, ok) = children(valid, (l, r, c), (h, w));
+                let x = |k: usize| vf[pos[k]];
+                let valid_k = (0..4).filter(|&k| ok[k]);
+                let chosen = match method {
+                    // nearest keeps the upper-left child even when it is invalid (SPEC §1.6)
+                    Method::Nearest => ok[0].then_some(0),
+                    // the first child in child order with the extreme value
+                    Method::Min => valid_k.reduce(|b, k| if x(k) < x(b) { k } else { b }),
+                    Method::Max => valid_k.reduce(|b, k| if x(k) > x(b) { k } else { b }),
+                    // the most frequent value, first in child order among ties
+                    Method::Mode => {
+                        let count = |k: usize| (0..4).filter(|&j| ok[j] && x(j) == x(k)).count();
+                        valid_k.reduce(|b, k| if count(k) > count(b) { k } else { b })
+                    }
+                    Method::Mean | Method::Sum => unreachable!(),
+                };
+                let o = (l * h2 + r) * w2 + c;
+                if let Some(k) = chosen {
+                    (idx[o], has[o]) = (pos[k], true);
+                }
+            }
+        }
+    }
+}
+
+/// The child with the largest area, then the lowest storage index (`seg` is in cell order).
+fn largest_child(seg: &[usize], weights: &[f64]) -> usize {
+    let mut best = (seg[0], f64::NEG_INFINITY);
+    for &i in seg {
+        if weights[i] > best.1 {
+            best = (i, weights[i]);
+        }
+    }
+    best.0
 }
 
 /// Aggregate the last axis of `values` from child cells to `n_out` parent cells; `parent`
@@ -229,60 +259,78 @@ pub fn aggregate_irregular(
             _ => segs.push((p, vec![i])),
         }
     }
-    let vf = values.data.to_f64();
-    let mut out = vec![0.0; lead * n_out];
     let mut has = vec![false; lead * n_out];
-    for l in 0..lead {
-        let row = l * n;
-        for (p, seg) in &segs {
-            let o = l * n_out + p;
-            has[o] = seg.iter().any(|&i| valid[row + i]);
-            out[o] = match method {
-                Method::Mean | Method::Sum => {
-                    let ok = seg.iter().copied().filter(|&i| valid[row + i]);
-                    if method == Method::Mean {
-                        let s = ordered_sum(ok.clone().map(|i| vf[row + i] * weights[i]));
-                        s / ordered_sum(ok.map(|i| weights[i])).max(1e-300)
-                    } else {
-                        ordered_sum(ok.map(|i| vf[row + i]))
-                    }
-                }
-                Method::Min => seg.iter().map(|&i| if valid[row + i] { vf[row + i] } else { f64::INFINITY }).fold(f64::INFINITY, f64::min),
-                Method::Max => {
-                    seg.iter().map(|&i| if valid[row + i] { vf[row + i] } else { f64::NEG_INFINITY }).fold(f64::NEG_INFINITY, f64::max)
-                }
-                Method::Nearest => {
-                    // the largest area, then the lowest storage index (seg is in cell order)
-                    let mut best = (seg[0], f64::NEG_INFINITY);
-                    for &i in seg.iter().filter(|&&i| valid[row + i]) {
-                        if weights[i] > best.1 {
-                            best = (i, weights[i]);
-                        }
-                    }
-                    vf[row + best.0]
-                }
-                Method::Mode => {
-                    // the smallest of the values with the largest total area (SPEC §1.6)
-                    let mut vals: Vec<f64> = seg.iter().filter(|&&i| valid[row + i]).map(|&i| vf[row + i]).collect();
-                    vals.sort_by(f64::total_cmp);
-                    vals.dedup();
-                    let (mut best, mut val) = (f64::NEG_INFINITY, 0.0);
-                    for c in vals {
-                        let wc = ordered_sum(seg.iter().filter(|&&i| valid[row + i] && vf[row + i] == c).map(|&i| weights[i]));
-                        if wc > best {
-                            best = wc;
-                            val = c;
-                        }
-                    }
-                    val
-                }
-            };
+    let data = if method.computes() {
+        let vf = values.data.to_f64();
+        let mut out = vec![0.0; lead * n_out];
+        for l in 0..lead {
+            let row = l * n;
+            for (p, seg) in &segs {
+                let o = l * n_out + p;
+                let ok = seg.iter().copied().filter(|&i| valid[row + i]);
+                has[o] = ok.clone().next().is_some();
+                out[o] = if method == Method::Mean {
+                    let s = ordered_sum(ok.clone().map(|i| vf[row + i] * weights[i]));
+                    s / ordered_sum(ok.map(|i| weights[i])).max(1e-300)
+                } else {
+                    ordered_sum(ok.map(|i| vf[row + i]))
+                };
+            }
         }
-    }
+        finish(out, &has, fill, values.dtype(), decimals)
+    } else {
+        let mut idx = vec![0; lead * n_out];
+        with_data!(&values.data, v => select_irregular(v, valid, weights, &segs, method, (lead, n, n_out), &mut idx, &mut has));
+        pick(&values.data, &idx, &has, fill)
+    };
     let mut shape = values.shape[..nd - 1].to_vec();
     shape.push(n_out);
-    let decimals = if method.rounds() { decimals } else { None };
-    NdArray::new(shape, finish(out, &has, fill, values.dtype(), decimals))
+    NdArray::new(shape, data)
+}
+
+/// `min`, `max`, `mode` and `nearest` of `aggregate_irregular`: the position of the chosen
+/// child into `idx`, and into `has` whether there is one.
+#[allow(clippy::too_many_arguments)]
+fn select_irregular<T: Element + PartialOrd>(
+    vf: &[T],
+    valid: &[bool],
+    weights: &[f64],
+    segs: &[(usize, Vec<usize>)],
+    method: Method,
+    (lead, n, n_out): (usize, usize, usize),
+    idx: &mut [usize],
+    has: &mut [bool],
+) {
+    for l in 0..lead {
+        let row = l * n;
+        let x = |i: usize| vf[row + i];
+        for (p, seg) in segs {
+            let valid_i = seg.iter().copied().filter(|&i| valid[row + i]);
+            let chosen = match method {
+                // nearest keeps the largest child even when it is invalid (SPEC §1.6)
+                Method::Nearest => Some(largest_child(seg, weights)).filter(|&i| valid[row + i]),
+                Method::Min => valid_i.reduce(|b, i| if x(i) < x(b) { i } else { b }),
+                Method::Max => valid_i.reduce(|b, i| if x(i) > x(b) { i } else { b }),
+                // the smallest of the values with the largest total area (SPEC §1.6)
+                Method::Mode => {
+                    let area = |i: usize| ordered_sum(seg.iter().filter(|&&j| valid[row + j] && x(j) == x(i)).map(|&j| weights[j]));
+                    let mut best: Option<(usize, f64)> = None;
+                    for i in valid_i {
+                        let a = area(i);
+                        if best.is_none_or(|(b, ab)| a > ab || (a == ab && x(i) < x(b))) {
+                            best = Some((i, a));
+                        }
+                    }
+                    best.map(|(i, _)| i)
+                }
+                Method::Mean | Method::Sum => unreachable!(),
+            };
+            let o = l * n_out + p;
+            if let Some(i) = chosen {
+                (idx[o], has[o]) = (row + i, true);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -307,8 +355,12 @@ mod tests {
         // mode: 7 and 3 both twice; 3 comes first in child order (UR before LL)
         assert_eq!(reg(Data::Int16(vec![5, 3, 7, 3]), &t, Method::Mode, None, None), Data::Int16(vec![3]));
         assert_eq!(reg(Data::Int16(vec![7, 3, 7, 3]), &t, Method::Mode, None, None), Data::Int16(vec![7]));
-        // nearest: the first valid child
-        assert_eq!(reg(Data::Int16(vec![1, 2, 3, 4]), &[false, false, true, true], Method::Nearest, None, None), Data::Int16(vec![3]));
+        // nearest: the upper-left child, even when it is invalid (the parent then gets the fill)
+        assert_eq!(reg(Data::Int16(vec![1, 2, 3, 4]), &t, Method::Nearest, None, None), Data::Int16(vec![1]));
+        assert_eq!(
+            reg(Data::Int16(vec![1, 2, 3, 4]), &[false, true, true, true], Method::Nearest, Some(Scalar::Int(-9)), None),
+            Data::Int16(vec![-9])
+        );
         // integer mean: ties to even
         assert_eq!(reg(Data::Int16(vec![1, 2, 2, 0]), &t, Method::Mean, None, None), Data::Int16(vec![1])); // 1.25
         assert_eq!(reg(Data::Int16(vec![1, 1, 2, 2]), &t, Method::Mean, None, None), Data::Int16(vec![2])); // 1.5
@@ -341,9 +393,10 @@ mod tests {
         assert_eq!(irr(Data::Int32(vec![5, 2, 9, 9]), &t, &p, &[0.0; 4], Method::Mode), Data::Int32(vec![2]));
         // nearest: the largest area, then the lowest storage index
         assert_eq!(irr(Data::Int32(vec![1, 2, 3, 4]), &t, &p, &[1.0, 4.0, 4.0, 2.0], Method::Nearest), Data::Int32(vec![2]));
+        // even when it is invalid: the parent then gets the fill (-9 in `irr`)
         assert_eq!(
             irr(Data::Int32(vec![1, 2, 3, 4]), &[true, false, true, true], &p, &[1.0, 4.0, 4.0, 2.0], Method::Nearest),
-            Data::Int32(vec![3])
+            Data::Int32(vec![-9])
         );
         // children of a parent are added in storage order, whatever order the parents come in
         let v = vec![1e16, 7.0, 1.0, 1.0, -1e16];
@@ -353,5 +406,28 @@ mod tests {
         // a parent without valid children gets the fill value
         let d = irr(Data::Int32(vec![1, 2]), &[false, true], &[0, 1], &[1.0; 2], Method::Mean);
         assert_eq!(d, Data::Int32(vec![-9, 2]));
+    }
+
+    #[test]
+    fn selections_are_exact() {
+        // int64 values that are equal as float64 (2^53 + 1 rounds to 2^53): the selection
+        // methods store a child's value as it is and compare values exactly
+        let b = 1i64 << 53;
+        let v = || Data::Int64(vec![b + 1, b, b + 3, b + 1]);
+        let t = [true; 4];
+        assert_eq!(reg(v(), &t, Method::Nearest, None, None), Data::Int64(vec![b + 1]));
+        assert_eq!(reg(v(), &t, Method::Min, None, None), Data::Int64(vec![b]));
+        assert_eq!(reg(v(), &t, Method::Max, None, None), Data::Int64(vec![b + 3]));
+        assert_eq!(reg(Data::Int64(vec![b, b + 1, b + 1, b + 2]), &t, Method::Mode, None, None), Data::Int64(vec![b + 1]));
+        let p = [0, 0, 0, 0];
+        let w = [1.0, 1.0, 2.0, 1.0];
+        assert_eq!(irr(v(), &t, &p, &w, Method::Nearest), Data::Int64(vec![b + 3]));
+        assert_eq!(irr(v(), &t, &p, &w, Method::Min), Data::Int64(vec![b]));
+        assert_eq!(irr(v(), &t, &p, &w, Method::Max), Data::Int64(vec![b + 3]));
+        // b + 1 has area 2, as has b + 3: the smaller wins (as float64 all four would tie)
+        assert_eq!(irr(v(), &t, &p, &w, Method::Mode), Data::Int64(vec![b + 1]));
+        // and keep -0.0, which `mean` and `sum` store as +0.0
+        let Data::Float64(z) = reg(Data::Float64(vec![-0.0, 1.0, 1.0, 1.0]), &t, Method::Nearest, None, None) else { panic!() };
+        assert!(z[0] == 0.0 && z[0].is_sign_negative());
     }
 }
