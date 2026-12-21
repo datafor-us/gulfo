@@ -3,6 +3,7 @@
 Gulfo is a single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
 
 - [SPEC.md](SPEC.md): format specification, draft 0.1
+- [ANALYSIS.md](ANALYSIS.md): analysis files, pipelines that derive arrays from Gulfo datasets (draft, not yet implemented)
 - [crates/gulfo](crates/gulfo): the Rust implementation (reader and writer)
 - [crates/gulfo-py](crates/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
 - [crates/gulfo-c](crates/gulfo-c): its C ABI ([gulfo.h](crates/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](crates/gulfo-c/fortran/gulfo.f90))
