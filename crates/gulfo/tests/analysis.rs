@@ -414,3 +414,84 @@ outputs:
         }
     }
 }
+
+/// Opens inputs as `Paths` does, keeping the files so their reads can be counted.
+struct Tracking {
+    paths: plan::Paths,
+    files: std::sync::Mutex<Vec<Arc<File>>>,
+}
+
+impl plan::Resolver for Tracking {
+    fn dataset(&self, id: &str) -> gulfo::Result<Arc<dyn plan::Dataset>> {
+        self.paths.dataset(id)
+    }
+    fn href(&self, href: &str) -> gulfo::Result<Arc<dyn plan::Dataset>> {
+        let f = Arc::new(File::open(self.paths.base.join(href), &self.paths.grids)?);
+        self.files.lock().unwrap().push(f.clone());
+        Ok(f)
+    }
+    fn grid(&self, fingerprint: &str) -> gulfo::Result<Arc<gulfo::grid::Grid>> {
+        self.paths.grid(fingerprint)
+    }
+    fn record(&self, id: &str) -> gulfo::Result<serde_json::Value> {
+        self.paths.record(id)
+    }
+    fn crosswalk(
+        &self,
+        a: &Arc<gulfo::grid::Grid>,
+        b: &Arc<gulfo::grid::Grid>,
+        name: Option<&str>,
+    ) -> gulfo::Result<Option<gulfo::crosswalk::Crosswalk>> {
+        self.paths.crosswalk(a, b, name)
+    }
+}
+
+/// Reads of a selection touch only the input chunks it needs (ANALYSIS §6).
+#[test]
+fn reads_push_down() {
+    const S: usize = 64;
+    let dir = scratch("analysis-pushdown");
+    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, S as f64 * 10.0, 0.0, -10.0], (S, S), None, None).unwrap();
+    let mut f = File::create(dir.join("p.gulfo"), NewGrid::Regular(g), json!({}), false).unwrap();
+    // 4 entries x 2 years; chunks of one entry, both years and 16 x 16 cells: 16 per entry
+    f.create_array("v", ArraySpec::new(DType::Float32, &[1, 2, 16, 16]).axis("year", ints("year", &[2030, 2040]), Some(true))).unwrap();
+    let v: Vec<f32> = (0..4 * 2 * S * S).map(|i| (i % 97) as f32).collect();
+    let cat = table(vec![strings("scenario", &["a", "a", "b", "b"])]);
+    f.array_mut("v").unwrap().append(&cat, Some(&NdArray::new(vec![4, 2, S, S], Data::Float32(v)).unwrap())).unwrap();
+    f.close().unwrap();
+    let doc = "gulfo_analysis: 1
+inputs:
+  v: {href: p.gulfo, array: v}
+steps:
+  - select: {scenario: b}
+  - calculate: v * 2
+outputs:
+  out: {}";
+    // reads of the input by an analysis read at `idx`, on a newly opened input
+    let analysis_reads = |idx: &[Vec<usize>]| {
+        let t = Tracking { paths: plan::Paths::new(dir.clone(), Arc::new(Grids::none()), None), files: Default::default() };
+        let a = plan::build(doc::parse(doc, false).unwrap(), &t, &Map::new()).unwrap();
+        let file = t.files.lock().unwrap()[0].clone();
+        let r0 = file.source().stats().reads;
+        let out = a.read_positions("out", idx, 0).unwrap();
+        (file.source().stats().reads - r0, out.shape)
+    };
+    // reads by a direct read of the input at `idx`
+    let direct_reads = |idx: &[Vec<usize>]| {
+        let file = File::open(dir.join("p.gulfo"), &Grids::none()).unwrap();
+        let r0 = file.source().stats().reads;
+        file.array("v").unwrap().read_positions(idx, 0).unwrap();
+        file.source().stats().reads - r0
+    };
+    let (rows, cols): (Vec<usize>, Vec<usize>) = ((10..30).collect(), (14..34).collect());
+    let all: Vec<usize> = (0..S).collect();
+    // one entry of scenario b (the input's entry 3), one year, a window across 2 x 2 chunks
+    let (window, shape) = analysis_reads(&[vec![1], vec![0], rows.clone(), cols.clone()]);
+    assert_eq!(shape, [1, 1, 20, 20]);
+    assert_eq!(window, direct_reads(&[vec![3], vec![0], rows, cols]));
+    // the whole output: the input's entries 2 and 3
+    let (whole, _) = analysis_reads(&[vec![0, 1], vec![0, 1], all.clone(), all.clone()]);
+    assert_eq!(whole, direct_reads(&[vec![2, 3], vec![0, 1], all.clone(), all]));
+    assert!(window * 4 < whole, "{window} reads for a window, {whole} for all");
+    let _ = std::fs::remove_dir_all(&dir);
+}

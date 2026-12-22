@@ -35,3 +35,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Stor
 [[test]]
 name = "analysis"
 required-features = ["analysis"]
+
+[[test]]
+name = "analysis_memory"
+required-features = ["analysis"]
