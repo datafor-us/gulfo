@@ -436,6 +436,49 @@ def test_collection_index(tmp_path, grid_file, build):
         gulfo.write_collection_index(tmp_path / "i" / "c.gulfoc", paths, grids=grids)
 
 
+def test_collection_index_attrs(tmp_path):
+    """An index's attrs are the given ones, or else those all members share; a library lists
+    them, with the collection's id."""
+    paths = [tmp_path / f"m{i}.gulfo" for i in range(3)]
+    for i, p in enumerate(paths):
+        _build_regular(p)
+        with gulfo.open(p, "a") as f:
+            f.attrs["dataset"] = {"variable": "depth", "grid": "g", "run": i, "deep": {"a": 1, "b": i}}
+            f.attrs["solo"] = i
+    man = gulfo.write_collection_index(tmp_path / "c.gulfoc", paths)
+    want = {k: v for k, v in ATTRS.items()} | {"edited": True, "dataset": {"variable": "depth", "grid": "g", "deep": {"a": 1}}}
+    assert man["attrs"] == want
+    with gulfo.open_collection(tmp_path / "c.gulfoc") as c:
+        pass
+    man = gulfo.write_collection_index(tmp_path / "d.gulfoc", paths, attrs={"id": "depth/all", "title": "Depth"})
+    assert man["attrs"] == {"id": "depth/all", "title": "Depth"}
+    lib = gulfo.build_library(tmp_path)
+    recs = {d["href"]: d for d in lib["datasets"]}
+    assert recs["c.gulfoc"]["id"] == "c" and recs["c.gulfoc"]["attrs"] == want
+    assert recs["d.gulfoc"]["id"] == "depth/all" and recs["d.gulfoc"]["title"] == "Depth"
+
+
+def test_library_ids(tmp_path):
+    """Dataset ids come from attrs or the href; a duplicate id is skipped; lookups search
+    children too."""
+    (tmp_path / "a").mkdir()
+    _build_regular(tmp_path / "a" / "x.gulfo")
+    _build_regular(tmp_path / "y.gulfo")
+    _build_regular(tmp_path / "z.gulfo")
+    with gulfo.open(tmp_path / "z.gulfo", "a") as f:
+        f.attrs["id"] = "y"
+    (tmp_path / "kid").mkdir()
+    _build_regular(tmp_path / "kid" / "k.gulfo")
+    gulfo.write_library(tmp_path / "kid")
+    gulfo.write_library(tmp_path)
+    lib = gulfo.open_library(tmp_path)
+    assert sorted(d["id"] for d in lib.datasets) == ["a/x", "y"]
+    assert [s["href"] for s in lib.data["skipped"]] == ["z.gulfo"]
+    found, rec = lib.find("k")
+    assert rec["href"] == "k.gulfo" and found.href(rec) == str(tmp_path / "kid" / "k.gulfo")
+    assert lib.find("nope") is None
+
+
 def test_cell_lookups_read_few_columns(tmp_path, grid_file):
     """Reads by cell ids or bbox decode only the cells-table columns they need, and agree
     with whole reads and with the whole table."""

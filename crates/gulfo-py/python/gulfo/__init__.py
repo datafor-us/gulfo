@@ -1088,14 +1088,17 @@ def open_collection(source, *, grids=None, workers=None, max_memory=None, reader
     return Collection(_gulfo.collection_of(paths, _resolver(grids), opts, workers, max_memory))
 
 
-def write_collection_index(path, members, *, grids=None) -> dict:
+def write_collection_index(path, members, *, grids=None, attrs=None) -> dict:
     """Write a collection index: a small Gulfo file without arrays of its own. Its manifest
     lists the members (paths relative to the index, footer pointers, entry counts) and, per
     array, the signature, axes and overview levels; BLOBs hold the axis values and the union
     catalog (with ``__member`` and ``__entry`` columns). The grid is referenced by
-    fingerprint; ``grids`` is needed if the members reference it too. Returns the manifest."""
+    fingerprint; ``grids`` is needed if the members reference it too. ``attrs`` (a dict)
+    become the index's manifest attrs, which describe the collection in a library; by
+    default, the attrs that all members share. Returns the manifest."""
     paths = [os.fspath(p) for p in members]
-    return json.loads(_gulfo.write_collection_index(os.fspath(path), paths, _resolver(grids)))
+    a = None if attrs is None else json.dumps(attrs)
+    return json.loads(_gulfo.write_collection_index(os.fspath(path), paths, _resolver(grids), a))
 
 
 # --------------------------------------------------------------------------------------
@@ -1406,6 +1409,17 @@ class Library:
             if d["href"] == href:
                 return d
         raise KeyError(href)
+
+    def find(self, id) -> tuple[Library, dict] | None:
+        """The library holding the dataset record with ``id``, and the record: this library's
+        datasets first, then its children in order (SPEC §8.3)."""
+        for d in self.datasets:
+            if d.get("id") == id:
+                return self, d
+        for c in self.children:
+            if (r := self.child(c).find(id)) is not None:
+                return r
+        return None
 
     def grid_href(self, fingerprint) -> str | None:
         """Absolute href of a file holding the grid with ``fingerprint``: this library's grid

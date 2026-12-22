@@ -135,6 +135,23 @@ impl Library {
         self.datasets().iter().find(|d| d.get("href").and_then(Value::as_str) == Some(href))
     }
 
+    /// The dataset record with `id` (SPEC §8.3), searching this library and then its
+    /// children in order, with the record's href resolved to a path or URL.
+    pub fn dataset_by_id(&self, id: &str) -> Result<Option<(PathBuf, Value)>> {
+        if let Some(d) = self.datasets().iter().find(|d| d.get("id").and_then(Value::as_str) == Some(id)) {
+            let h = d.get("href").and_then(Value::as_str).ok_or_else(|| format_err("dataset record has no href"))?;
+            return Ok(Some((self.href(h)?, d.clone())));
+        }
+        for c in self.children() {
+            if let Some(h) = c.get("href").and_then(Value::as_str)
+                && let Some(r) = self.child(h)?.dataset_by_id(id)?
+            {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
     /// Crosswalk records with `fingerprint` as source or target; each serves both directions.
     pub fn crosswalks_for(&self, fingerprint: &str) -> Vec<&Value> {
         let is = |x: &Value, k: &str| x.get(k).and_then(Value::as_str) == Some(fingerprint);
@@ -540,6 +557,18 @@ fn scan(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
     Ok((files, children))
 }
 
+/// File extensions that a dataset id leaves out (SPEC §8.3).
+pub const DATASET_EXTENSIONS: [&str; 4] = [".gulfo-analysis.yaml", ".gulfo-analysis.json", ".gulfoc", ".gulfo"];
+
+/// A dataset's id (SPEC §8.3): the string `id` in its attrs, or else its href without the
+/// extension.
+pub fn dataset_id(attrs: &Value, href: &str) -> String {
+    if let Some(id) = attrs.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return id.to_string();
+    }
+    DATASET_EXTENSIONS.iter().find_map(|e| href.strip_suffix(e)).unwrap_or(href).to_string()
+}
+
 fn text(attrs: &Value, key: &str) -> Value {
     attrs.get(key).filter(|v| v.is_string()).cloned().unwrap_or(Value::Null)
 }
@@ -605,6 +634,7 @@ pub fn build_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Va
             }
             let coll = man.get("collection");
             let mut rec = json!({"href": rel, "kind": if coll.is_some() { "collection" } else { "file" }});
+            rec["id"] = json!(dataset_id(&fattrs, rel));
             for k in ["title", "description"] {
                 if let t @ Value::String(_) = text(&fattrs, k) {
                     rec[k] = t;
@@ -653,6 +683,16 @@ pub fn build_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Va
         }
     }
     datasets.retain(|d| !d.get("href").and_then(Value::as_str).is_some_and(|h| members.contains(h)));
+    // ids are unique within a library: a later duplicate is skipped (SPEC §8.3)
+    let mut ids: HashSet<String> = HashSet::new();
+    datasets.retain(|d| {
+        let id = d["id"].as_str().unwrap_or_default().to_string();
+        if ids.insert(id.clone()) {
+            return true;
+        }
+        skipped.push(json!({"href": d["href"], "error": format!("dataset id {id:?} is already used by another dataset")}));
+        false
+    });
     let mut kids = Vec::new();
     for c in &children {
         let sub: Value = serde_json::from_slice(&std::fs::read(root.join(c).join(LIBRARY_NAME))?)?;

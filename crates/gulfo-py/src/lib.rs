@@ -1387,10 +1387,17 @@ fn set_uuid_seed(seed: Option<u64>) {
 
 /// Write a collection index for member files; returns its manifest as JSON.
 #[pyfunction]
-#[pyo3(signature = (path, members, grids=None))]
-fn write_collection_index(py: Python<'_>, path: PathBuf, members: Vec<PathBuf>, grids: Option<PyRef<'_, PyGrids>>) -> PyResult<String> {
+#[pyo3(signature = (path, members, grids=None, attrs=None))]
+fn write_collection_index(
+    py: Python<'_>,
+    path: PathBuf,
+    members: Vec<PathBuf>,
+    grids: Option<PyRef<'_, PyGrids>>,
+    attrs: Option<String>,
+) -> PyResult<String> {
     let g = resolver(grids);
-    Ok(py.detach(|| gulfo::write_collection_index(&path, &members, g)).py()?.to_string())
+    let attrs = attrs.map(|a| serde_json::from_str(&a)).transpose().map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(py.detach(|| gulfo::write_collection_index(&path, &members, g, attrs)).py()?.to_string())
 }
 
 // --- streams -------------------------------------------------------------------------------

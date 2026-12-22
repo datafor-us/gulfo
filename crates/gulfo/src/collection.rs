@@ -468,8 +468,10 @@ fn relpath(path: &Path, base: &Path) -> String {
 /// file without arrays of its own. Its manifest lists the members (paths relative to the
 /// index, footer pointers, entry counts) and, per array, the signature, axes and overview
 /// levels; BLOBs hold the axis values and the union catalog (with `__member` and `__entry`
-/// columns). The grid is referenced by fingerprint. Returns the manifest.
-pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids>) -> Result<Value> {
+/// columns). The grid is referenced by fingerprint. `attrs` become the index's manifest
+/// attrs; with `None`, the attrs that all members share (SPEC §8.2, [`shared_attrs`]).
+/// Returns the manifest.
+pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids>, attrs: Option<Value>) -> Result<Value> {
     let coll = Collection::from_members(members, grids)?;
     let path = path.as_ref();
     let abs = abspath(path)?;
@@ -478,8 +480,10 @@ pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids
     let gdef = json!({"fingerprint": coll.grid.fingerprint()});
     w.write_record(b"GRID", &dumps(&gdef))?;
     let mut mem = Vec::new();
+    let mut member_attrs = Vec::new();
     for (mi, m) in coll.members.iter().enumerate() {
         let f = coll.member_file(mi)?;
+        member_attrs.push(f.attrs().clone());
         let h = f.header()?;
         let entries: Map<String, Value> = f.arrays.iter().map(|a| (a.name.clone(), json!(a.n_entries))).collect();
         let rel = relpath(&abspath(&m.path)?, base);
@@ -515,11 +519,40 @@ pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids
     }
     let mut manifest = json!({
         "format": "gulfo", "version": [VERSION.0, VERSION.1], "grid": gdef, "arrays": {},
-        INDEX_KEY: {"members": mem, "arrays": arrays}, "attrs": {},
+        INDEX_KEY: {"members": mem, "arrays": arrays},
+        "attrs": attrs.unwrap_or_else(|| shared_attrs(&member_attrs)),
     });
     crate::file::Identity::new().stamp(&mut manifest, crate::file::SOFTWARE);
     w.commit(&manifest)?;
     Ok(manifest)
+}
+
+/// The attrs that every value in `attrs` shares (SPEC §8.2): keys whose values are equal in
+/// all of them, recursing into values that are objects in all of them. Keys left with an
+/// empty object are dropped. Non-object inputs share nothing.
+pub fn shared_attrs(attrs: &[Value]) -> Value {
+    fn common(objs: &[&Map<String, Value>]) -> Map<String, Value> {
+        let mut out = Map::new();
+        let Some((first, rest)) = objs.split_first() else { return out };
+        for (k, v) in first.iter() {
+            let vals: Option<Vec<&Value>> = rest.iter().map(|o| o.get(k)).collect();
+            let Some(vals) = vals else { continue };
+            if vals.iter().all(|x| *x == v) && !v.is_object() {
+                out.insert(k.clone(), v.clone());
+            } else if let Some(o) = v.as_object() {
+                let subs: Option<Vec<&Map<String, Value>>> = std::iter::once(Some(o)).chain(vals.iter().map(|x| x.as_object())).collect();
+                if let Some(subs) = subs {
+                    let c = common(&subs);
+                    if !c.is_empty() {
+                        out.insert(k.clone(), Value::Object(c));
+                    }
+                }
+            }
+        }
+        out
+    }
+    let objs: Option<Vec<&Map<String, Value>>> = attrs.iter().map(Value::as_object).collect();
+    Value::Object(objs.map(|o| common(&o)).unwrap_or_default())
 }
 
 impl CollectionArray {
