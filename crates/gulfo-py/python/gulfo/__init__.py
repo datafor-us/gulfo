@@ -1163,6 +1163,15 @@ class Analysis:
     def __init__(self, native, path=None):
         self._native = native
         self.path = path
+        info = json.loads(native.info())
+        #: ``id``, ``description`` and ``attrs``, with templates expanded (ANALYSIS.md §8.2).
+        self.id = info["id"]
+        self.description = info["description"]
+        self.attrs = info["attrs"]
+        #: Parameter values, with defaults (dataset parameters as ids).
+        self.params = info["params"]
+        #: Each input's ``name``, and the ``dataset`` id or ``href`` it was read from.
+        self.inputs = info["inputs"]
         self.outputs = {n: AnalysisOutput(self, n) for n in native.output_names()}
 
     @property
@@ -1554,9 +1563,21 @@ class Library:
         return self._resolver
 
     def open(self, rec_or_href, mode="r", **kw) -> File:
-        """Open a dataset, grid or crosswalk file of this library, finding grids through it."""
+        """Open a dataset, grid or crosswalk file of this library, finding grids through it.
+        An analysis record opens as an ``Analysis`` (see ``open_analysis``)."""
+        if isinstance(rec_or_href, dict) and rec_or_href.get("kind") == "analysis":
+            return self.open_analysis(rec_or_href, **kw)
         kw.setdefault("grids", self._grids())
         return open(self.href(rec_or_href), mode, **kw)
+
+    def open_analysis(self, rec_or_id, params=None, grids=None) -> Analysis:
+        """Build the analysis with this id (or record), found here or in a child library:
+        a ``for_each`` instance with its matches, and ``params`` for the rest (ANALYSIS.md §8)."""
+        id = rec_or_id["id"] if isinstance(rec_or_id, dict) else rec_or_id
+        native = _gulfo.open_library_analysis(self._native, id, None if params is None else json.dumps(params),
+                                              _resolver(grids if grids is not None else self._grids()))
+        found = self.find(id)
+        return Analysis(native, None if found is None else found[0].href(found[1]))
 
     def open_collection(self, rec_or_href, **kw) -> Collection:
         kw.setdefault("grids", self._grids())

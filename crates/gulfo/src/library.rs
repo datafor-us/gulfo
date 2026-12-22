@@ -45,6 +45,11 @@ impl Library {
         Ok(Library { location: loc, data, kids: Mutex::new(HashMap::new()) })
     }
 
+    /// A library from its record, as if read from `location`.
+    pub fn from_value(location: PathBuf, data: Value) -> Library {
+        Library { location, data, kids: Mutex::new(HashMap::new()) }
+    }
+
     fn list(&self, key: &str) -> &[Value] {
         self.data.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
     }
@@ -165,6 +170,9 @@ impl Library {
 
     /// Records (datasets, grids, crosswalks) whose file is gone or has another committed
     /// footer than recorded: appended to or compacted since the library was written.
+    ///
+    /// An analysis record is stale when its file's size or modification time has changed,
+    /// or an input's `uuid` or `generation` has, or an input analysis is stale.
     pub fn stale(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for rec in self.datasets().iter().chain(self.grids()).chain(self.crosswalks()) {
@@ -172,6 +180,12 @@ impl Library {
                 out.push(rec.clone());
                 continue;
             };
+            if rec.get("kind").and_then(Value::as_str) == Some("analysis") {
+                if self.analysis_stale(rec, 0) {
+                    out.push(rec.clone());
+                }
+                continue;
+            }
             let footer = self.href(h).and_then(open_source).and_then(|s| find_footer(&*s));
             let same = footer.is_ok_and(|r| rec.get("footer") == Some(&json!({"offset": r.offset, "length": r.length})));
             if !same {
@@ -179,6 +193,35 @@ impl Library {
             }
         }
         out
+    }
+}
+
+impl Library {
+    fn analysis_stale(&self, rec: &Value, depth: usize) -> bool {
+        let Some(h) = rec.get("href").and_then(Value::as_str) else { return true };
+        let Ok(meta) = self.href(h).and_then(|p| Ok(std::fs::metadata(p)?)) else { return true };
+        let updated = meta.modified().map(utc_seconds).ok();
+        if rec.get("size") != Some(&json!(meta.len())) || rec.get("updated").and_then(Value::as_str) != updated.as_deref() {
+            return true;
+        }
+        for i in rec.get("inputs").and_then(Value::as_array).into_iter().flatten() {
+            let Some(ih) = i.get("href").and_then(Value::as_str) else { return true };
+            if i.get("pipeline").is_some() {
+                // an analysis: stale with its record, or when it has none
+                let r = self.dataset(ih);
+                if depth > 32 || r.is_none_or(|r| r.get("pipeline") != i.get("pipeline") || self.analysis_stale(r, depth + 1)) {
+                    return true;
+                }
+                continue;
+            }
+            let same = self.href(ih).and_then(open_source).and_then(|s| read_manifest(&*s)).is_ok_and(|(m, _)| {
+                m.get("uuid") == i.get("uuid") && m.get("generation") == i.get("generation")
+            });
+            if !same {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -523,7 +566,7 @@ fn normpath(p: &str) -> String {
     if out.is_empty() { ".".into() } else { out.join("/") }
 }
 
-/// (files, children): Gulfo files and collection indexes under `root`, as relative paths
+/// (files, children): Gulfo files, collection indexes and analysis files under `root`, as relative paths
 /// with `/`, depth first in name order; subdirectories with their own library are children,
 /// not scanned.
 fn scan(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
@@ -541,7 +584,8 @@ fn scan(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
         }
         for (n, t) in &names {
             let is_dir = t.is_dir() || (t.is_symlink() && dir.join(n).is_dir());
-            if !is_dir && (n.ends_with(".gulfo") || n.ends_with(".gulfoc")) && dir.join(n).is_file() {
+            let analysis = n.ends_with(".gulfo-analysis.yaml") || n.ends_with(".gulfo-analysis.json");
+            if !is_dir && (n.ends_with(".gulfo") || n.ends_with(".gulfoc") || analysis) && dir.join(n).is_file() {
                 files.push(sub(n));
             }
         }
@@ -587,7 +631,8 @@ pub fn build_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Va
         Some(g) => g.1 = rec,
         None => grids.push((fp.to_string(), rec)),
     };
-    for rel in &files {
+    let (analyses, files): (Vec<&String>, Vec<&String>) = files.iter().partition(|f| f.contains(".gulfo-analysis."));
+    for rel in files {
         let p = root.join(rel);
         let mut one = || -> Result<()> {
             let src = open_source(&p)?;
@@ -730,10 +775,235 @@ pub fn build_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Va
     lib["datasets"] = Value::Array(datasets);
     lib["crosswalks"] = Value::Array(crosswalks);
     lib["children"] = Value::Array(kids);
+    #[cfg(feature = "analysis")]
+    analysis_records(root, &mut lib, &analyses, opts, &mut skipped)?;
+    #[cfg(not(feature = "analysis"))]
+    skipped.extend(analyses.iter().map(|h| json!({"href": h, "error": "analyses are not supported by this build"})));
     if !skipped.is_empty() {
         lib["skipped"] = Value::Array(skipped);
     }
     Ok(lib)
+}
+
+/// One analysis record to write: an analysis file, or one `for_each` instance of it.
+#[cfg(feature = "analysis")]
+struct AnalysisJob {
+    href: String,
+    doc: crate::analysis::doc::Document,
+    /// The matched dataset id of each `for_each` parameter.
+    for_each: Map<String, Value>,
+    info: Map<String, Value>,
+}
+
+/// Records for the analysis files `hrefs` (ANALYSIS §11.1), appended to `lib["datasets"]`.
+/// Analyses that read other analyses are built after them.
+#[cfg(feature = "analysis")]
+fn analysis_records(root: &Path, lib: &mut Value, hrefs: &[&String], opts: &LibraryOptions, skipped: &mut Vec<Value>) -> Result<()> {
+    use crate::analysis::{doc, plan};
+    use crate::file::{GridTarget, Grids};
+    let location = root.join(LIBRARY_NAME);
+    // datasets a for_each can match: files and collections here, and anything in children
+    let mut candidates: Vec<Value> = lib["datasets"].as_array().cloned().unwrap_or_default();
+    let snapshot = Arc::new(Library::from_value(location.clone(), lib.clone()));
+    for c in snapshot.children() {
+        if let Some(h) = c.get("href").and_then(Value::as_str) {
+            snapshot.child(h)?.walk(&mut |l| {
+                candidates.extend(l.datasets().iter().cloned());
+                Ok(())
+            })?;
+        }
+    }
+    let lookup = snapshot.clone();
+    let grids = Arc::new(Grids::new(vec![crate::file::GridSource::Lookup(Arc::new(move |fp: &str| {
+        Ok(lookup.grid_href(fp)?.map(GridTarget::Path))
+    }))]));
+
+    let mut jobs = Vec::new();
+    for href in hrefs {
+        let p = root.join(href);
+        let r = (|| -> Result<()> {
+            let text = std::fs::read_to_string(&p)?;
+            let d = doc::parse(&text, href.ends_with(".json"))?;
+            let meta = std::fs::metadata(&p)?;
+            let mut info = Map::new();
+            info.insert("size".into(), json!(meta.len()));
+            info.insert("updated".into(), json!(utc_seconds(meta.modified()?)));
+            // the combinations of each for_each parameter's matches
+            let mut combos = vec![Map::new()];
+            for (k, m) in &d.for_each {
+                let ids: Vec<Value> = candidates.iter().filter(|r| plan::matches(m, r)).filter_map(|r| r.get("id").cloned()).collect();
+                combos = combos
+                    .into_iter()
+                    .flat_map(|c| {
+                        ids.iter().map(move |id| {
+                            let mut c = c.clone();
+                            c.insert(k.clone(), id.clone());
+                            c
+                        })
+                    })
+                    .collect();
+            }
+            for for_each in combos {
+                jobs.push(AnalysisJob { href: href.to_string(), doc: d.clone(), for_each, info: info.clone() });
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            skipped.push(json!({"href": href, "error": e.to_string()}));
+        }
+    }
+
+    let mut ids: HashSet<String> = lib["datasets"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_str().map(String::from)).collect();
+    loop {
+        let snapshot = Arc::new(Library::from_value(location.clone(), lib.clone()));
+        let (mut done, mut failed) = (Vec::new(), Vec::new());
+        for job in jobs {
+            match analysis_record(root, &snapshot, &grids, &job, opts) {
+                Ok(rec) => done.push(rec),
+                Err(e) => failed.push((job, e.to_string())),
+            }
+        }
+        let progress = !done.is_empty();
+        for rec in done {
+            let id = rec["id"].as_str().unwrap_or_default().to_string();
+            if !ids.insert(id.clone()) {
+                skipped.push(json!({"href": rec["href"], "error": format!("dataset id {id:?} is already used by another dataset")}));
+                continue;
+            }
+            lib["datasets"].as_array_mut().unwrap().push(rec);
+        }
+        if !progress || failed.is_empty() {
+            for (job, e) in failed {
+                skipped.push(json!({"href": job.href, "error": e}));
+            }
+            return Ok(());
+        }
+        jobs = failed.into_iter().map(|(j, _)| j).collect();
+    }
+}
+
+#[cfg(feature = "analysis")]
+fn analysis_record(
+    root: &Path,
+    lib: &Arc<Library>,
+    grids: &Arc<crate::file::Grids>,
+    job: &AnalysisJob,
+    opts: &LibraryOptions,
+) -> Result<Value> {
+    use crate::analysis::{doc, plan};
+    let d = &job.doc;
+    let mut rec = json!({"href": job.href, "kind": "analysis"});
+    let base_rel = job.href.rsplit_once('/').map_or("", |(b, _)| b);
+    let free: Vec<&(String, doc::ParamDecl)> = d.params.iter().filter(|(k, _)| !job.for_each.contains_key(k)).collect();
+    let decls = |only: &[&(String, doc::ParamDecl)]| -> Value {
+        let mut m = Map::new();
+        let canon = d.canonical(&|_| None);
+        for (k, _) in only {
+            m.insert(k.clone(), canon["params"][k].clone());
+        }
+        Value::Object(m)
+    };
+    if free.iter().any(|(_, p)| p.default.is_none()) {
+        // a template: listed once with its declarations, without a schema
+        let attrs = Value::Object(d.attrs.clone());
+        rec["id"] = json!(dataset_id(&attrs, &job.href));
+        for (k, v) in [("title", &d.title), ("description", &d.description)] {
+            if let Some(v) = v {
+                rec[k] = json!(v);
+            }
+        }
+        if !job.for_each.is_empty() {
+            rec["for_each"] = Value::Object(job.for_each.clone());
+        }
+        rec["params"] = decls(&free);
+        rec["listed"] = json!(d.listed);
+        if !d.attrs.is_empty() {
+            rec["attrs"] = attrs;
+        }
+        extend(&mut rec, &job.info);
+        return Ok(rec);
+    }
+    let paths = plan::Paths::new(root.join(base_rel), grids.clone(), Some(lib.clone()));
+    let a = plan::build(d.clone(), &paths, &job.for_each)?;
+    rec["id"] = json!(a.id.clone().unwrap_or_else(|| dataset_id(&Value::Object(a.attrs.clone()), &job.href)));
+    if let Some(t) = &a.title {
+        rec["title"] = json!(t);
+    }
+    if let Some(t) = &a.description {
+        rec["description"] = json!(t);
+    }
+    rec["pipeline"] = json!(a.hash);
+    let rel = |p: &Path| -> String {
+        p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| p.to_string_lossy().into_owned())
+    };
+    let mut inputs = Vec::new();
+    for i in &a.inputs {
+        let mut r = json!({"name": i.name});
+        let path = match (&i.dataset, &i.href) {
+            (Some(id), _) => {
+                r["id"] = json!(id);
+                lib.dataset_by_id(id)?.map(|(p, _)| p)
+            }
+            (_, Some(h)) => Some(root.join(normpath(&if base_rel.is_empty() { h.clone() } else { format!("{base_rel}/{h}") }))),
+            _ => None,
+        };
+        if let Some(p) = path {
+            let h = normpath(&rel(&p));
+            if plan::is_analysis(&h) {
+                let found = lib.datasets().iter().find(|x| x["href"] == json!(h)).and_then(|x| x.get("pipeline")).cloned();
+                r["pipeline"] = found.unwrap_or(Value::Null);
+            } else {
+                let (m, _) = read_manifest(&*open_source(&p)?)?;
+                for k in ["uuid", "generation"] {
+                    if let Some(v) = m.get(k) {
+                        r[k] = v.clone();
+                    }
+                }
+            }
+            r["href"] = json!(h);
+        }
+        inputs.push(r);
+    }
+    rec["inputs"] = Value::Array(inputs);
+    if !job.for_each.is_empty() {
+        rec["for_each"] = Value::Object(job.for_each.clone());
+    }
+    rec["params"] = decls(&free);
+    rec["listed"] = json!(d.listed);
+    rec["grid"] = json!(crate::analysis::plan::Dataset::grid(&a).fingerprint());
+    let mut arrays = Map::new();
+    for o in &a.outputs {
+        arrays.insert(o.name.clone(), schema_record(&a.nodes[o.node].schema, opts.max_distinct));
+    }
+    rec["arrays"] = Value::Object(arrays);
+    if !a.attrs.is_empty() {
+        rec["attrs"] = Value::Object(a.attrs.clone());
+    }
+    extend(&mut rec, &job.info);
+    Ok(rec)
+}
+
+/// An inferred array summary, as for file records (SPEC §8.3), marked `inferred`.
+#[cfg(feature = "analysis")]
+fn schema_record(s: &crate::analysis::plan::Schema, max_distinct: usize) -> Value {
+    let mut dims = vec!["entry".to_string()];
+    dims.extend(s.axes.iter().map(|x| x.name.clone()));
+    dims.extend(s.grid.spatial_dims().iter().map(|d| d.to_string()));
+    let mut rec = json!({
+        "dtype": s.dtype.name(), "fill_value": s.fill.map(|f| f.to_json()), "dims": dims,
+        "entries": s.catalog.rows, "levels": s.levels, "inferred": true,
+        "catalog": catalog_record(Some(&s.catalog), max_distinct),
+    });
+    if !s.axes.is_empty() {
+        rec["axes"] = s.axes.iter().map(|a| axis_record(&json!({"name": a.name, "sorted": a.sorted}), &a.values, None, max_distinct)).collect();
+    }
+    if let Some(m) = &s.overview {
+        rec["overview"] = json!({"method": m});
+    }
+    if let Some(a) = truthy(Some(&s.attrs)) {
+        rec["attrs"] = a.clone();
+    }
+    rec
 }
 
 /// Scan `root` and write `root/gulfo-library.json` (SPEC §8.3); returns its path.

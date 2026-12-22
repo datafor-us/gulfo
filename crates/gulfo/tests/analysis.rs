@@ -82,7 +82,7 @@ fn setup(name: &str) -> std::path::PathBuf {
 
 fn build(dir: &Path, yaml: &str) -> gulfo::Result<plan::Analysis> {
     let d = doc::parse(yaml, false)?;
-    let r = plan::Paths { base: dir.to_path_buf(), grids: Arc::new(Grids::none()), library: None };
+    let r = plan::Paths::new(dir.to_path_buf(), Arc::new(Grids::none()), None);
     plan::build(d, &r, &Map::new())
 }
 

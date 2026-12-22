@@ -475,11 +475,13 @@ String values of `id`, `title`, `description`, `attrs`, input `dataset` and `hre
 
 - `${name}`: the value of parameter `name`;
 - `${name.id}` for a dataset parameter: its id;
-- `${name.attrs.a.b}`: the value of key `a.b` in the dataset's `attrs` (the library record's, SPEC §8.3).
+- `${name.attrs.a.b}`: the value at key `a`, then key `b`, of the dataset's `attrs` (the library record's, SPEC §8.3).
+
+`$name` alone, for a dataset parameter, is its id.
 
 A path that doesn't exist is an error. A non-string value is written as JSON. `$$` stands for `$`.
 
-In expressions, `${name.attrs.a}` is a literal: the number, string or bool found there. This lets a dataset's own metadata, such as the year a scenario starts, configure the analysis.
+In expressions, `${name.attrs.a}` is a literal: the number, string or bool found there. So is a `select` value that is one `${path}` and nothing else. This lets a dataset's own metadata, such as the year a scenario starts, configure the analysis.
 
 ### 8.3 `for_each`
 
@@ -498,7 +500,8 @@ steps:
 
 - Each key of `for_each` names a `dataset` parameter. It MAY be declared in `params`; if not, it is declared as `{type: dataset}`.
 - `match` is an object. A library dataset matches when `match` is a **subset** of its record: every key of `match` is in the record, with an equal value, or, for objects, a value that `match`'s object is a subset of. Only the record's `id`, `kind` and `attrs` are compared.
-- A library writer (§11) writes one record per match, with `id` expanded from the template. Ids MUST be unique (SPEC §8.3); two matches that give the same id are an error.
+- A library writer (§11) matches the files and collections it lists, and every dataset of its child libraries. Analyses in the same library aren't matched, so the instances don't depend on the order in which analyses are built.
+- It writes one record per match, with `id` expanded from the template. Ids MUST be unique (SPEC §8.3); two matches that give the same id are an error.
 - With several `for_each` keys, the instances are the combinations of their matches.
 - An instance whose template needs more parameters is still a template, and is listed with its remaining declarations.
 
@@ -589,7 +592,9 @@ A library writer (SPEC §8.3) finds analysis files below its prefix, as it finds
 
 - `arrays` has the same summaries as file records, from the inferred schema. `"inferred": true` marks counts that may overstate: `entries_with_data` and axis `data` are computed from the inputs' coverage (a union for aggregates, an intersection for alignment), not from values.
 - `overview` gives the method and whether fast reads are exact (§10).
-- `inputs` records each input's identity when the record was written. `size` and `updated` are the analysis file's.
+- `inputs` records each input's identity when the record was written: its `name`, its `id` if it was named by one, its `href` relative to the library, and the `uuid` and `generation` of a file or collection index, or the `pipeline` of an analysis. `size` and `updated` are the analysis file's.
+- A template (an analysis or instance that still has parameters without defaults) has no `pipeline`, `grid`, `arrays` or `inputs`; `params` lists its declarations.
+- A record is **stale** when the analysis file's `size` or `updated` has changed, an input's `uuid` or `generation` has, or an input analysis's record is stale or has another `pipeline`.
 - `id` is the expanded `id` template for instances, else the `attrs` `id`, else the href without its extension.
 - Unlisted analyses (`listed: false`) have records with `"listed": false`; clients SHOULD leave them out of browsing.
 

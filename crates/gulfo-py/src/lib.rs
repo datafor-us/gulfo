@@ -1278,7 +1278,14 @@ impl PyAnalysis {
 
     #[getter]
     fn title(&self) -> Option<String> {
-        self.inner.doc.title.clone()
+        self.inner.title.clone()
+    }
+
+    /// `id`, `description`, `attrs`, parameter values and inputs, as JSON.
+    fn info(&self) -> String {
+        let a = &self.inner;
+        let inputs: Vec<Value> = a.inputs.iter().map(|i| json!({"name": i.name, "dataset": i.dataset, "href": i.href})).collect();
+        json!({"id": a.id, "description": a.description, "attrs": a.attrs, "params": a.params, "inputs": inputs}).to_string()
     }
 
     /// The step that removed catalog column or axis `column` before output `name`, if any.
@@ -1346,18 +1353,41 @@ fn open_analysis(
     grids: Option<PyRef<'_, PyGrids>>,
     library: Option<PyRef<'_, PyLibrary>>,
 ) -> PyResult<PyAnalysis> {
-    let params = match params.map(|p| parse_json(p, "params")).transpose()? {
-        None | Some(Value::Null) => serde_json::Map::new(),
-        Some(Value::Object(m)) => m,
-        Some(_) => return Err(value_error("params must be a dict")),
-    };
-    let r = gulfo::analysis::plan::Paths { base, grids: resolver(grids), library: library.map(|l| l.inner.clone()) };
+    let params = params_map(params)?;
+    let r = gulfo::analysis::plan::Paths::new(base, resolver(grids), library.map(|l| l.inner.clone()));
     let inner = py
         .detach(|| {
             let doc = gulfo::analysis::doc::parse(text, json_doc)?;
             gulfo::analysis::plan::build(doc, &r, &params)
         })
         .py()?;
+    Ok(PyAnalysis { inner })
+}
+
+fn params_map(params: Option<&str>) -> PyResult<serde_json::Map<String, Value>> {
+    match params.map(|p| parse_json(p, "params")).transpose()? {
+        None | Some(Value::Null) => Ok(serde_json::Map::new()),
+        Some(Value::Object(m)) => Ok(m),
+        Some(_) => Err(value_error("params must be a dict")),
+    }
+}
+
+/// Build the analysis with dataset `id` in `library` (an analysis record): an instance's
+/// `for_each` matches, then `params`.
+#[pyfunction]
+#[pyo3(signature = (library, id, params=None, grids=None))]
+fn open_library_analysis(
+    py: Python<'_>,
+    library: PyRef<'_, PyLibrary>,
+    id: &str,
+    params: Option<&str>,
+    grids: Option<PyRef<'_, PyGrids>>,
+) -> PyResult<PyAnalysis> {
+    let params = params_map(params)?;
+    let lib = library.inner.clone();
+    let base = lib.location.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let r = gulfo::analysis::plan::Paths::new(base, resolver(grids), Some(lib));
+    let inner = py.detach(|| r.analysis_by_id(id, &params)).py()?;
     Ok(PyAnalysis { inner })
 }
 
@@ -1789,6 +1819,7 @@ fn _gulfo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("AnalysisError", py.get_type::<AnalysisError>())?;
     m.add_class::<PyAnalysis>()?;
     m.add_function(wrap_pyfunction!(open_analysis, m)?)?;
+    m.add_function(wrap_pyfunction!(open_library_analysis, m)?)?;
     m.add_class::<PyFile>()?;
     m.add_class::<PyCollection>()?;
     m.add_class::<PyGrids>()?;

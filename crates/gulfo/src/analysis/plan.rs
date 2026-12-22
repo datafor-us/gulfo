@@ -144,6 +144,28 @@ impl Dataset for Collection {
     }
 }
 
+impl Dataset for Analysis {
+    fn grid(&self) -> Arc<Grid> {
+        self.nodes[self.outputs[0].node].schema.grid.clone()
+    }
+
+    fn array_names(&self) -> Vec<String> {
+        self.outputs.iter().map(|o| o.name.clone()).collect()
+    }
+
+    fn schema(&self, array: &str) -> Result<Schema> {
+        Analysis::schema(self, array).cloned()
+    }
+
+    fn read(&self, array: &str, idx: &[Vec<usize>], level: usize) -> Result<NdArray> {
+        self.read_positions(array, idx, level)
+    }
+
+    fn attrs(&self) -> Value {
+        Value::Object(self.attrs.clone())
+    }
+}
+
 /// Finds the datasets an analysis names.
 pub trait Resolver {
     /// A dataset by library id.
@@ -152,42 +174,99 @@ pub trait Resolver {
     fn href(&self, href: &str) -> Result<Arc<dyn Dataset>>;
     /// A grid by fingerprint.
     fn grid(&self, fingerprint: &str) -> Result<Arc<Grid>>;
+    /// The library record of the dataset with `id`, for dataset parameters (ANALYSIS §8).
+    fn record(&self, id: &str) -> Result<Value>;
     /// The crosswalk named (a library record's href, or a path relative to the analysis
     /// file), else the one listed between grids `a` and `b` in either direction; None when
     /// none is.
     fn crosswalk(&self, a: &Arc<Grid>, b: &Arc<Grid>, name: Option<&str>) -> Result<Option<Crosswalk>>;
 }
 
-/// Opens files (`.gulfo`) and collections (`.gulfoc`) on the filesystem, relative to `base`,
-/// and library ids in `library`.
+/// Opens files (`.gulfo`), collections (`.gulfoc`) and analyses (`.gulfo-analysis.yaml` or
+/// `.json`) on the filesystem, relative to `base`, and library ids in `library`.
 pub struct Paths {
     pub base: PathBuf,
     pub grids: Arc<Grids>,
     pub library: Option<Arc<Library>>,
+    /// Analysis files being built, outermost first, to reject cycles.
+    pub opening: Vec<PathBuf>,
+}
+
+/// Whether `p` names an analysis file.
+pub fn is_analysis(p: &str) -> bool {
+    p.ends_with(".gulfo-analysis.yaml") || p.ends_with(".gulfo-analysis.json")
 }
 
 impl Paths {
-    fn open(&self, p: &Path) -> Result<Arc<dyn Dataset>> {
-        if p.extension().is_some_and(|e| e == "gulfoc") {
+    pub fn new(base: PathBuf, grids: Arc<Grids>, library: Option<Arc<Library>>) -> Paths {
+        Paths { base, grids, library, opening: vec![] }
+    }
+
+    fn open(&self, p: &Path, params: &Map<String, Value>) -> Result<Arc<dyn Dataset>> {
+        if is_analysis(&p.to_string_lossy()) {
+            Ok(Arc::new(self.analysis(p, params)?))
+        } else if p.extension().is_some_and(|e| e == "gulfoc") {
             Ok(Arc::new(Collection::open(p, self.grids.clone())?))
         } else {
             Ok(Arc::new(File::open(p, &self.grids)?))
         }
     }
+
+    /// Build the analysis in file `path`, with its hrefs relative to the file.
+    pub fn analysis(&self, path: &Path, params: &Map<String, Value>) -> Result<Analysis> {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if self.opening.contains(&key) {
+            return Err(err(format!("{}: the analysis is its own input (a cycle)", path.display())));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
+        let doc = doc::parse(&text, path.to_string_lossy().ends_with(".json")).map_err(|e| err(format!("{}: {e}", path.display())))?;
+        let mut opening = self.opening.clone();
+        opening.push(key);
+        let inner = Paths {
+            base: path.parent().map_or_else(|| self.base.clone(), Path::to_path_buf),
+            grids: self.grids.clone(),
+            library: self.library.clone(),
+            opening,
+        };
+        build(doc, &inner, params).map_err(|e| err(format!("{}: {e}", path.display())))
+    }
+
+    /// Build the library analysis with `id`: an instance's `for_each` matches, then `params`.
+    pub fn analysis_by_id(&self, id: &str, params: &Map<String, Value>) -> Result<Analysis> {
+        let lib = self.library.as_ref().ok_or_else(|| err(format!("analysis {id:?}: no library to look it up in")))?;
+        let (p, rec) = lib.dataset_by_id(id)?.ok_or_else(|| err(format!("no dataset {id:?} in the library")))?;
+        if rec.get("kind").and_then(Value::as_str) != Some("analysis") {
+            return Err(err(format!("dataset {id:?} is not an analysis")));
+        }
+        let mut all = instance_params(&rec);
+        all.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.analysis(&p, &all)
+    }
+}
+
+/// The parameter values a library record of an analysis instance fixes (its `for_each`).
+pub fn instance_params(rec: &Value) -> Map<String, Value> {
+    rec.get("for_each").and_then(Value::as_object).cloned().unwrap_or_default()
 }
 
 impl Resolver for Paths {
     fn dataset(&self, id: &str) -> Result<Arc<dyn Dataset>> {
         let lib = self.library.as_ref().ok_or_else(|| err(format!("dataset {id:?}: no library to look it up in")))?;
-        let (p, _) = lib.dataset_by_id(id)?.ok_or_else(|| err(format!("no dataset {id:?} in the library")))?;
-        self.open(&p)
+        let (p, rec) = lib.dataset_by_id(id)?.ok_or_else(|| err(format!("no dataset {id:?} in the library")))?;
+        self.open(&p, &instance_params(&rec))
+    }
+
+    fn record(&self, id: &str) -> Result<Value> {
+        let lib = self.library.as_ref().ok_or_else(|| err(format!("dataset {id:?}: no library to look it up in")))?;
+        let (_, rec) = lib.dataset_by_id(id)?.ok_or_else(|| err(format!("no dataset {id:?} in the library")))?;
+        Ok(rec)
     }
 
     fn href(&self, href: &str) -> Result<Arc<dyn Dataset>> {
         if href.contains("://") {
             return Err(err(format!("href {href:?}: URLs are not supported here")));
         }
-        self.open(&self.base.join(href))
+        self.open(&self.base.join(href), &Map::new())
     }
 
     fn grid(&self, fingerprint: &str) -> Result<Arc<Grid>> {
@@ -285,12 +364,29 @@ pub struct Output {
     pub decimals: Option<i64>,
 }
 
+/// An input as resolved: its name, and the dataset id or href (relative to the analysis
+/// file) it was read from, with templates expanded.
+#[derive(Clone, Debug)]
+pub struct InputRef {
+    pub name: String,
+    pub dataset: Option<String>,
+    pub href: Option<String>,
+}
+
 /// A built analysis: nodes in dependency order, and outputs.
 pub struct Analysis {
     pub doc: Document,
     pub nodes: Vec<Node>,
     pub outputs: Vec<Output>,
     pub hash: String,
+    /// Parameter values, with defaults (dataset parameters as ids).
+    pub params: Map<String, Value>,
+    pub inputs: Vec<InputRef>,
+    /// `id`, `title`, `description` and `attrs`, with templates expanded (ANALYSIS §8.2).
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub attrs: Map<String, Value>,
 }
 
 impl Analysis {
@@ -337,16 +433,20 @@ impl Analysis {
 
 struct Builder<'a> {
     resolver: &'a dyn Resolver,
+    /// Parameter values; a dataset parameter is its library record.
     params: Map<String, Value>,
     nodes: Vec<Node>,
     names: HashMap<String, usize>,
     current: Option<usize>,
+    /// Each input's node before its `select`, and how it was found.
+    raw: HashMap<String, usize>,
+    inputs: Vec<InputRef>,
 }
 
 /// Build an analysis from a document. `params` gives parameter values; declared defaults
 /// fill in the rest.
 pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>) -> Result<Analysis> {
-    let mut values = Map::new();
+    let (mut given, mut values) = (Map::new(), Map::new());
     for (k, _) in params {
         if !doc.params.iter().any(|(n, _)| n == k) {
             return Err(err(format!("unknown parameter {k:?}")));
@@ -356,16 +456,47 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
         match params.get(k).or(decl.default.as_ref()) {
             Some(v) => {
                 doc::check_literal(decl, v).map_err(|m| err(format!("parameter {k:?}: {m}")))?;
-                values.insert(k.clone(), v.clone());
+                given.insert(k.clone(), v.clone());
+                let v = if decl.ty == doc::ParamType::Dataset {
+                    let rec = resolver.record(v.as_str().unwrap_or_default()).map_err(|e| err(format!("parameter {k:?}: {e}")))?;
+                    if let Some(m) = &decl.match_
+                        && !matches(m, &rec)
+                    {
+                        return Err(err(format!("parameter {k:?}: dataset {v} doesn't match {m}")));
+                    }
+                    rec
+                } else {
+                    v.clone()
+                };
+                values.insert(k.clone(), v);
             }
             None => return Err(err(format!("parameter {k:?} has no value and no default"))),
         }
     }
-    let mut b = Builder { resolver, params: values, nodes: vec![], names: HashMap::new(), current: None };
+    let expand = |s: &str| doc::expand(s, &|p| lookup(&values, p));
+    let id = doc.id.as_deref().map(expand).transpose().map_err(|e| context(&doc, "/id", e))?;
+    let title = doc.title.as_deref().map(expand).transpose().map_err(|e| context(&doc, "/title", e))?;
+    let description = doc.description.as_deref().map(expand).transpose().map_err(|e| context(&doc, "/description", e))?;
+    let attrs = match expand_value(&Value::Object(doc.attrs.clone()), &expand).map_err(|e| context(&doc, "/attrs", e))? {
+        Value::Object(m) => m,
+        _ => unreachable!(),
+    };
+    let mut b = Builder {
+        resolver,
+        params: values.clone(),
+        nodes: vec![],
+        names: HashMap::new(),
+        current: None,
+        raw: HashMap::new(),
+        inputs: vec![],
+    };
     for (name, spec) in &doc.inputs {
         let at = format!("/inputs/{name}");
         let n = b.input(name, spec).map_err(|e| context(&doc, &at, e))?;
         b.names.insert(name.clone(), n);
+    }
+    for (k, decl) in &doc.params {
+        b.check_param(k, decl, &doc.inputs).map_err(|e| context(&doc, &format!("/params/{k}"), e))?;
     }
     if doc.inputs.len() == 1 {
         b.current = Some(b.names[&doc.inputs[0].0]);
@@ -415,6 +546,11 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
         outputs.push(r.map_err(|e| context(&doc, &at, e))?);
     }
     let canon = doc.canonical(&|k| {
+        // an input chosen by a parameter has no array that is known without parameters
+        let spec = &doc.inputs.iter().find(|(n, _)| n == k)?.1;
+        if spec.dataset.as_deref().or(spec.href.as_deref()).is_some_and(|s| s.contains('$')) {
+            return None;
+        }
         let n = b.names.get(k)?;
         match &b.nodes[*n].op {
             NodeOp::Input { array, .. } => Some(array.clone()),
@@ -426,8 +562,48 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
         }
     });
     let hash = doc::hash(&canon)?;
-    let nodes = b.nodes;
-    Ok(Analysis { doc, nodes, outputs, hash })
+    let (nodes, inputs) = (b.nodes, b.inputs);
+    Ok(Analysis { doc, nodes, outputs, hash, params: given, inputs, id, title, description, attrs })
+}
+
+/// The value at a template path (ANALYSIS §8.2): a parameter, or a key of a dataset
+/// parameter's record (`data.id`, `data.attrs.a.b`). A dataset parameter alone is its id.
+pub(super) fn lookup(params: &Map<String, Value>, path: &[String]) -> Result<Value> {
+    let root = params.get(&path[0]).ok_or_else(|| err(format!("undefined parameter ${}", path[0])))?;
+    match (path.len(), root.is_object()) {
+        (1, true) => return Ok(root.get("id").cloned().unwrap_or(Value::Null)),
+        (1, false) => return Ok(root.clone()),
+        (_, false) => return Err(err(format!("${{{}}}: ${} is not a dataset parameter", path.join("."), path[0]))),
+        _ => {}
+    }
+    let mut v = root;
+    for k in &path[1..] {
+        v = v.get(k).ok_or_else(|| err(format!("${{{}}}: there is no {k:?} there", path.join("."))))?;
+    }
+    Ok(v.clone())
+}
+
+/// Expand templates in every string of a JSON value.
+fn expand_value(v: &Value, f: &dyn Fn(&str) -> Result<String>) -> Result<Value> {
+    Ok(match v {
+        Value::String(s) => Value::String(f(s)?),
+        Value::Array(a) => Value::Array(a.iter().map(|x| expand_value(x, f)).collect::<Result<_>>()?),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| Ok((k.clone(), expand_value(x, f)?))).collect::<Result<_>>()?),
+        x => x.clone(),
+    })
+}
+
+/// Whether `m` is a subset of library record `rec`, comparing its `id`, `kind` and `attrs`
+/// (ANALYSIS §8.3).
+pub fn matches(m: &Value, rec: &Value) -> bool {
+    fn subset(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Object(a), Value::Object(b)) => a.iter().all(|(k, x)| b.get(k).is_some_and(|y| subset(x, y))),
+            _ => a == b,
+        }
+    }
+    let Value::Object(m) = m else { return false };
+    m.iter().all(|(k, x)| matches!(k.as_str(), "id" | "kind" | "attrs") && rec.get(k).is_some_and(|y| subset(x, y)))
 }
 
 /// Prefix an error with where in the document it comes from.
@@ -527,15 +703,12 @@ impl Scope for Columns<'_> {
 }
 
 pub(super) fn param(params: &Map<String, Value>, path: &[String]) -> Result<Lit> {
-    let v = params.get(&path[0]).ok_or_else(|| err(format!("undefined parameter ${}", path[0])))?;
-    if path.len() > 1 {
-        return Err(err(format!("${{{}}}: dataset parameters are not supported here", path.join("."))));
-    }
-    Ok(match v {
-        Value::Bool(b) => Lit::Bool(*b),
+    Ok(match lookup(params, path)? {
+        Value::Bool(b) => Lit::Bool(b),
         Value::Number(n) => n.as_i64().map_or_else(|| Lit::Float(n.as_f64().unwrap_or(f64::NAN)), Lit::Int),
-        Value::String(s) => Lit::Str(s.clone()),
-        _ => return Err(err(format!("parameter ${} is not a literal", path[0]))),
+        Value::String(s) => Lit::Str(s),
+        Value::Null => Lit::Null,
+        _ => return Err(err(format!("${{{}}} is not a literal", path.join(".")))),
     })
 }
 
@@ -613,13 +786,26 @@ impl Builder<'_> {
         self.nodes.len() - 1
     }
 
+    /// A string that may name a parameter (`$name`) or hold templates (`${path}`).
+    fn text(&self, s: &str) -> Result<String> {
+        if let Some(n) = s.strip_prefix('$').filter(|n| !n.starts_with(['$', '{'])) {
+            return match lookup(&self.params, &[n.to_string()])? {
+                Value::String(v) => Ok(v),
+                v => Err(err(format!("${n} is {v}, not a name"))),
+            };
+        }
+        doc::expand(s, &|p| lookup(&self.params, p))
+    }
+
     fn input(&mut self, name: &str, spec: &InputSpec) -> Result<usize> {
-        let ds = match (&spec.dataset, &spec.href) {
-            (Some(d), _) if d.starts_with('$') => return Err(err(format!("dataset parameter {d}: not supported yet"))),
+        let dataset = spec.dataset.as_deref().map(|d| self.text(d)).transpose()?;
+        let href = spec.href.as_deref().map(|h| self.text(h)).transpose()?;
+        let ds = match (&dataset, &href) {
             (Some(d), _) => self.resolver.dataset(d)?,
             (_, Some(h)) => self.resolver.href(h)?,
             _ => unreachable!(),
         };
+        self.inputs.push(InputRef { name: name.to_string(), dataset, href });
         let array = match &spec.array {
             Some(a) => a.clone(),
             None => {
@@ -633,10 +819,87 @@ impl Builder<'_> {
         let schema = ds.schema(&array)?;
         let label = format!("input {name:?}");
         let n = self.add(NodeOp::Input { ds, array }, schema, &label);
+        self.raw.insert(name.to_string(), n);
         match &spec.select {
             Some(s) => self.select(n, s, &label),
             None => Ok(n),
         }
+    }
+
+    /// A column or axis name, or `$name` for a dimension parameter.
+    fn name_param(&self, s: &str) -> Result<String> {
+        if s.starts_with('$') { self.text(s) } else { Ok(s.to_string()) }
+    }
+
+    /// A select with parameters in its key names and values replaced.
+    fn params_in_select(&self, s: &SelectSpec) -> Result<SelectSpec> {
+        let val = |v: &Value| -> Result<Value> {
+            match v {
+                // `$name` and a lone `${path}` keep the value's type
+                Value::String(x) if x.starts_with('$') => match x.strip_prefix('$').filter(|n| !n.starts_with(['$', '{'])) {
+                    Some(n) => lookup(&self.params, &[n.to_string()]),
+                    None => match x.strip_prefix("${").and_then(|r| r.strip_suffix('}')).filter(|r| !r.contains(['{', '}'])) {
+                        Some(path) => lookup(&self.params, &path.split('.').map(String::from).collect::<Vec<_>>()),
+                        None => Ok(Value::String(self.text(x)?)),
+                    },
+                },
+                v => Ok(v.clone()),
+            }
+        };
+        let mut out = s.clone();
+        for (k, v) in &mut out.keys {
+            *k = self.name_param(k)?;
+            *v = match v {
+                SelVal::Scalar(x) => SelVal::Scalar(val(x)?),
+                SelVal::List(xs) => SelVal::List(xs.iter().map(val).collect::<Result<_>>()?),
+                SelVal::Range(a, b) => SelVal::Range(a.as_ref().map(val).transpose()?, b.as_ref().map(val).transpose()?),
+            };
+        }
+        Ok(out)
+    }
+
+    /// Check a `value` or `dimension` parameter against its input (ANALYSIS §8.1).
+    fn check_param(&self, k: &str, decl: &doc::ParamDecl, inputs: &[(String, InputSpec)]) -> Result<()> {
+        let Some(of) = &decl.of else { return Ok(()) };
+        let (inp, dim) = match decl.ty {
+            doc::ParamType::Value => of.split_once('.').ok_or_else(|| err(format!("\"of\" is <input>.<column or axis>, not {of:?}")))?,
+            _ => (of.as_str(), ""),
+        };
+        // the input may be named by a dataset parameter, and the column by a dimension one
+        let inp = match self.raw.get(inp) {
+            Some(_) => inp.to_string(),
+            None => inputs
+                .iter()
+                .find(|(_, s)| s.dataset.as_deref().is_some_and(|d| d == format!("${inp}") || d == format!("${{{inp}.id}}")))
+                .map(|(n, _)| n.clone())
+                .ok_or_else(|| err(format!("\"of\": no input {inp:?}")))?,
+        };
+        let sch = &self.nodes[self.raw[&inp]].schema;
+        let dim = match self.params.get(dim) {
+            Some(Value::String(d)) if decl.ty == doc::ParamType::Value => d.clone(),
+            _ => dim.to_string(),
+        };
+        let v = &self.params[k];
+        if decl.ty == doc::ParamType::Dimension {
+            let d = v.as_str().unwrap_or_default();
+            if sch.catalog.column(d).is_none() && sch.axis(d).is_none() {
+                return Err(err(format!("{d:?} is neither a catalog column nor an axis of input {inp:?}")));
+            }
+            return Ok(());
+        }
+        let test = format!("{} = {}", quote(&dim), json_lit(v)?);
+        let found = if sch.catalog.column(&dim).is_some() {
+            matching(&test, catalog_cols(&sch.catalog)?, sch.catalog.rows, &self.params)?
+        } else if let Some(i) = sch.axis(&dim) {
+            let a = &sch.axes[i];
+            matching(&test, vec![(dim.clone(), Col::from_column(&a.values)?)], a.len(), &self.params)?
+        } else {
+            return Err(err(format!("{dim:?} is neither a catalog column nor an axis of input {inp:?}")));
+        };
+        if found.is_empty() {
+            return Err(err(format!("{v} is not a value of {dim:?} in input {inp:?}")));
+        }
+        Ok(())
     }
 
     fn operand(&self, of: &Option<String>) -> Result<usize> {
@@ -660,6 +923,17 @@ impl Builder<'_> {
             }
             Op::Reduce(r) => {
                 let src = self.operand(&r.of)?;
+                let mut r = r.clone();
+                let names = |v: &mut Option<Vec<String>>| -> Result<()> {
+                    for x in v.iter_mut().flatten() {
+                        *x = self.name_param(x)?;
+                    }
+                    Ok(())
+                };
+                names(&mut r.over)?;
+                names(&mut r.by)?;
+                r.axis = r.axis.as_deref().map(|a| self.name_param(a)).transpose()?;
+                let r = &r;
                 let (how, agg, weights, schema) = super::reduce::build(&self.nodes[src].schema, r, &self.params)?;
                 let min_count = r.min_count.unwrap_or(0);
                 Ok(self.add(NodeOp::Reduce { src, how, agg, weights, min_count }, schema, label))
@@ -672,6 +946,7 @@ impl Builder<'_> {
     }
 
     fn project(&mut self, src: usize, p: &ProjectSpec, label: &str) -> Result<usize> {
+        let p = &ProjectSpec { to: self.text(p.to.trim())?, crosswalk: p.crosswalk.as_deref().map(|c| self.text(c)).transpose()?, ..p.clone() };
         let sch = &self.nodes[src].schema;
         let to = p.to.trim();
         let grid = if to == "domain" {
@@ -692,6 +967,7 @@ impl Builder<'_> {
     }
 
     fn select(&mut self, src: usize, s: &SelectSpec, label: &str) -> Result<usize> {
+        let s = &self.params_in_select(s)?;
         let sch = self.nodes[src].schema.clone();
         let mut entries: Vec<usize> = (0..sch.catalog.rows).collect();
         let mut drop_cols = Vec::new();
