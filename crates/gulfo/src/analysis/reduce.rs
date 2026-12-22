@@ -73,11 +73,7 @@ pub enum Reduction {
 
 /// The reduction a `reduce` step does on a source with schema `sch`, its aggregate and
 /// weights (per source entry or axis position), and the result's schema.
-pub(super) fn build(
-    sch: &Schema,
-    r: &ReduceSpec,
-    params: &Map<String, Value>,
-) -> Result<(Reduction, Agg, Option<Vec<f64>>, Schema)> {
+pub(super) fn build(sch: &Schema, r: &ReduceSpec, params: &Map<String, Value>) -> Result<(Reduction, Agg, Option<Vec<f64>>, Schema)> {
     let agg = Agg::parse(&r.aggregate)?;
     if r.weight.is_some() && !agg.takes_weights() {
         return Err(err(format!("{} ignores weights: remove \"weight\"", r.aggregate)));
@@ -127,7 +123,14 @@ pub(super) fn build(
             let a = arg_axis.unwrap();
             match &a.values.ty {
                 ColType::Prim(d) if *d != DType::Bool => *d,
-                t => return Err(err(format!("{} gives values of axis {:?}, whose type {} an array can't hold", r.aggregate, a.name, t.name()))),
+                t => {
+                    return Err(err(format!(
+                        "{} gives values of axis {:?}, whose type {} an array can't hold",
+                        r.aggregate,
+                        a.name,
+                        t.name()
+                    )));
+                }
             }
         }
     };
@@ -146,7 +149,9 @@ fn entry_groups(cat: &Table, r: &ReduceSpec) -> Result<(Vec<Vec<usize>>, Table)>
     }
     let n = cat.rows;
     let col_keys = |c: &Column| -> Result<Vec<Key>> {
-        Col::from_column(c).map(|x| keys(&x)).map_err(|_| err(format!("can't group by catalog column {:?} of type {}", c.name, c.ty.name())))
+        Col::from_column(c)
+            .map(|x| keys(&x))
+            .map_err(|_| err(format!("can't group by catalog column {:?} of type {}", c.name, c.ty.name())))
     };
     let key_cols: Vec<&Column> = match &r.over {
         Some(over) => cat.columns.iter().filter(|c| !over.contains(&c.name)).collect(),
@@ -227,10 +232,7 @@ fn entry_weights(cat: &Table, w: &Weight) -> Result<Vec<f64>> {
                 },
                 Some(m) => {
                     let k = key_text(&c, e).ok_or_else(|| err(format!("weight: {name:?} is null in entry {e}")))?;
-                    m.iter()
-                        .find(|(x, _)| *x == k)
-                        .map(|(_, w)| *w)
-                        .ok_or_else(|| err(format!("weight: no weight for {name} = {k}")))?
+                    m.iter().find(|(x, _)| *x == k).map(|(_, w)| *w).ok_or_else(|| err(format!("weight: no weight for {name} = {k}")))?
                 }
             };
             check_weight(w, || format!("entry {e}"))

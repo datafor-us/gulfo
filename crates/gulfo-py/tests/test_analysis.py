@@ -78,7 +78,7 @@ outputs:
             g = _full(f, "ground", level)
             gf = np.where(g == -32768, np.nan, g.astype(np.float64))
             want = depth * 100 - gf[:, None]
-            got = h.read(level=level).data
+            got = h.read(level=level, prefer="speed").data  # the formula on the stored overviews
             assert got.shape == want.shape
             np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
             np.testing.assert_allclose(got[~np.isnan(got)], want[~np.isnan(want)], rtol=1e-12)

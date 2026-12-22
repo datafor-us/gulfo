@@ -553,14 +553,22 @@ For many analyses the two are equal, and a reader can tell from the analysis alo
 
 `nearest` is kept by any per-cell function because every level-k `nearest` value is the value of one fixed level-0 cell (SPEC §1.6), whatever the values are. Inputs on different grids, inputs without overviews, and inputs whose levels differ give the empty set from that point.
 
-If the output's `overview` method is in its inferred set, fast reads are exact. If no method was declared, a reader uses the inferred method, preferring `nearest`, then `mode`, `min`, `max`.
+The table gives the most a reader may infer. A reader MAY infer a subset (an empty set is always correct): a smaller set only costs speed, never correctness. Gulfo's reader keeps `min`, `max` and `mode` through a `cast` only when it widens the dtype and keeps the fill value, and keeps only `nearest` through `calculate` and `mask`. It infers nothing for `project`, or for expressions that use `cell` (§6.1).
+
+If the output's `overview` method is in its inferred set, fast reads are exact. If no method was declared, a reader uses the inferred method, preferring `nearest`, then `mode`, `min`, `max`; if none was inferred, the stored method of the first input, else `nearest`.
+
+`mean` and `sum` levels are rounded to the output's `decimals` (§7); without `decimals` they are not rounded.
+
+**Levels.** An output has the overview levels at which its inputs can all be evaluated: the levels its inputs have in common. An output with none (after a `project`, or with no inputs that have overviews) has the default depth of its grid, and is evaluated only at level 0.
+
+**Masks.** An exact level-k value is missing where the level-k mask (SPEC §1.6) is false, as for stored arrays. For `nearest`, it is also missing where the level-0 cell it takes its value from is masked, since that cell's value is missing at level 0.
 
 *Rationale for `mean` and `sum`.* Linear analyses such as `a·x + b` commute with means mathematically but not in floating point: `mean(a·x + b)` and `a·mean(x) + b` round differently, and differ wherever operands are missing in different cells. A reader MAY report such outputs as **exact up to rounding** where the operands' validity matches, but MUST NOT call them exact.
 
 **Read modes.** A reader offers:
 
-- `prefer: speed`: fast reads, marked approximate unless the inference proves them exact;
-- `prefer: exact`: fast reads where the inference proves them exact; otherwise the materialized result (§11.2) if it is fresh; otherwise evaluation at the highest level `j < k` from which exact values can be computed (usually 0), followed by building levels `j+1..k` with the output's method, one block at a time. A reader MAY refuse a read whose cost exceeds a limit, and SHOULD then suggest materializing.
+- `prefer: speed`: fast reads, marked approximate unless the inference proves them exact. Above the levels the inputs can be evaluated at, levels are built up from the deepest one;
+- `prefer: exact` (the default): fast reads where the inference proves them exact; otherwise the materialized result (§11.2) if it is fresh; otherwise evaluation at the highest level `j < k` from which exact values can be computed (usually 0), followed by building levels `j+1..k` with the output's method, one block at a time. A reader MAY refuse a read whose cost exceeds a limit, and SHOULD then suggest materializing.
 
 ---
 
@@ -585,13 +593,13 @@ A library writer (SPEC §8.3) finds analysis files below its prefix, as it finds
                             "entries": 4, "levels": 6, "inferred": true,
                             "overview": {"method": "nearest", "exact_from_inputs": true},
                             "catalog": {...}, "axes": [...]}},
- "materialized": {"href": ".gulfo-cache/9f2c….gulfo", "uuid": "…", "generation": 1,
-                  "pipeline": "sha256:9f2c…", "inputs": [{"uuid": "…", "generation": 12}]},
+ "materialized": {"href": ".gulfo-cache/9f2c….gulfo", "uuid": "…", "generation": 1},
  "size": 812, "updated": "2026-12-21T10:00:00Z"}
 ```
 
 - `arrays` has the same summaries as file records, from the inferred schema. `"inferred": true` marks counts that may overstate: `entries_with_data` and axis `data` are computed from the inputs' coverage (a union for aggregates, an intersection for alignment), not from values.
 - `overview` gives the method and whether fast reads are exact (§10).
+- `materialized` is present when the library writer found a fresh materialized result (§11.2) in the cache: its `href` relative to the library and its file's `uuid` and `generation`.
 - `inputs` records each input's identity when the record was written: its `name`, its `id` if it was named by one, its `href` relative to the library, and the `uuid` and `generation` of a file or collection index, or the `pipeline` of an analysis. `size` and `updated` are the analysis file's.
 - A template (an analysis or instance that still has parameters without defaults) has no `pipeline`, `grid`, `arrays` or `inputs`; `params` lists its declarations.
 - A record is **stale** when the analysis file's `size` or `updated` has changed, an input's `uuid` or `generation` has, or an input analysis's record is stale or has another `pipeline`.
@@ -600,11 +608,18 @@ A library writer (SPEC §8.3) finds analysis files below its prefix, as it finds
 
 ### 11.2 Materialization
 
-Materializing evaluates the whole analysis and writes it to a Gulfo file, with overviews built by the normal writer, so they are exact. The file's manifest `attrs` record the pipeline hash, the parameter values, and each input's `uuid` and `generation` under `analysis`. A library record lists the file under `materialized`.
+Materializing evaluates the whole analysis and writes it to a Gulfo file, with overviews built by the normal writer, so they are exact. Every output must be on one grid. The file's manifest `attrs` are the analysis's `attrs` plus its identity under `analysis`:
+
+```jsonc
+"analysis": {"pipeline": "sha256:9f2c…", "params": {"threshold": 0.5},
+             "inputs": [{"name": "cover", "identity": {"uuid": "0193c4e2-…", "generation": 12}}]}
+```
+
+An input's `identity` is the `uuid` and `generation` of its file or collection index, a list of those for a collection without an index, or the identity of an input analysis. A library record lists the file under `materialized`.
 
 A materialized result is **fresh** while the pipeline hash, the parameter values, and every input's `uuid` and `generation` are unchanged, recursively for inputs that are analyses. Readers use it only when fresh. Materializing is explicit; readers never do it as a side effect of a read.
 
-Caches go in `.gulfo-cache/` beside the library file, named by the pipeline hash and, for templates, the hash of the canonical parameter values.
+Caches go in `.gulfo-cache/` beside the library file. A result is named `<hash>.gulfo`, with `<hash>` the hex digits of the pipeline hash, or `<hash>-<p>.gulfo` when parameters were given, with `<p>` the first 16 hex digits of the SHA-256 of the canonical parameter values. Library writers skip `.gulfo-cache/` when finding files.
 
 ---
 

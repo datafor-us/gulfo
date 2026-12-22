@@ -214,9 +214,11 @@ impl Library {
                 }
                 continue;
             }
-            let same = self.href(ih).and_then(open_source).and_then(|s| read_manifest(&*s)).is_ok_and(|(m, _)| {
-                m.get("uuid") == i.get("uuid") && m.get("generation") == i.get("generation")
-            });
+            let same = self
+                .href(ih)
+                .and_then(open_source)
+                .and_then(|s| read_manifest(&*s))
+                .is_ok_and(|(m, _)| m.get("uuid") == i.get("uuid") && m.get("generation") == i.get("generation"));
             if !same {
                 return true;
             }
@@ -590,7 +592,7 @@ fn scan(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
             }
         }
         for (n, t) in &names {
-            if t.is_dir() {
+            if t.is_dir() && n != CACHE_DIR {
                 walk(root, &sub(n), files, children)?;
             }
         }
@@ -600,6 +602,10 @@ fn scan(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
     walk(root, "", &mut files, &mut children)?;
     Ok((files, children))
 }
+
+/// The directory beside a library file that holds materialized analysis results (ANALYSIS
+/// §11.2); scans skip it.
+pub const CACHE_DIR: &str = ".gulfo-cache";
 
 /// File extensions that a dataset id leaves out (SPEC §8.3).
 pub const DATASET_EXTENSIONS: [&str; 4] = [".gulfo-analysis.yaml", ".gulfo-analysis.json", ".gulfoc", ".gulfo"];
@@ -853,7 +859,8 @@ fn analysis_records(root: &Path, lib: &mut Value, hrefs: &[&String], opts: &Libr
         }
     }
 
-    let mut ids: HashSet<String> = lib["datasets"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_str().map(String::from)).collect();
+    let mut ids: HashSet<String> =
+        lib["datasets"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_str().map(String::from)).collect();
     loop {
         let snapshot = Arc::new(Library::from_value(location.clone(), lib.clone()));
         let (mut done, mut failed) = (Vec::new(), Vec::new());
@@ -973,9 +980,18 @@ fn analysis_record(
     rec["grid"] = json!(crate::analysis::plan::Dataset::grid(&a).fingerprint());
     let mut arrays = Map::new();
     for o in &a.outputs {
-        arrays.insert(o.name.clone(), schema_record(&a.nodes[o.node].schema, opts.max_distinct));
+        let mut r = schema_record(&a.nodes[o.node].schema, opts.max_distinct);
+        r["overview"]["exact_from_inputs"] = json!(o.exact);
+        arrays.insert(o.name.clone(), r);
     }
     rec["arrays"] = Value::Object(arrays);
+    let cache = format!("{CACHE_DIR}/{}", a.cache_name()?);
+    if a.use_materialized(&root.join(&cache))
+        && let Some(f) = a.materialized()
+    {
+        let id = f.identity();
+        rec["materialized"] = json!({"href": cache, "uuid": id.uuid, "generation": id.generation});
+    }
     if !a.attrs.is_empty() {
         rec["attrs"] = Value::Object(a.attrs.clone());
     }
@@ -995,7 +1011,8 @@ fn schema_record(s: &crate::analysis::plan::Schema, max_distinct: usize) -> Valu
         "catalog": catalog_record(Some(&s.catalog), max_distinct),
     });
     if !s.axes.is_empty() {
-        rec["axes"] = s.axes.iter().map(|a| axis_record(&json!({"name": a.name, "sorted": a.sorted}), &a.values, None, max_distinct)).collect();
+        rec["axes"] =
+            s.axes.iter().map(|a| axis_record(&json!({"name": a.name, "sorted": a.sorted}), &a.values, None, max_distinct)).collect();
     }
     if let Some(m) = &s.overview {
         rec["overview"] = json!({"method": m});

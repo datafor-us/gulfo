@@ -935,7 +935,7 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
       "signature": {"dtype": "int32", "fill_value": -2147483648,
                     "catalog": [["run_id", "int64"], ["scenario_id", "int64"]],
                     "axes": [["calendar_year", "int16", true]]},
-      "levels": 7,
+      "levels": 7, "overview": "mean",
       "axes": [{"name": "calendar_year", "sorted": true, "values": {"offset": 64, "length": 600}}],
       "catalog": {"offset": 680, "length": 2400}   // table (§2.5): the union catalog + __member, __entry
     }
@@ -946,6 +946,7 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
 - `signature` is what members must share (§8.1): the array's dtype, its `fill_value` as in the manifest (§2.4), the catalog's column names and table types (§2.5), and each axis as `[name, dtype, sorted]`. Two fill values match when they are the same value of the dtype (`NaN` matches `NaN`, and a decimal-string `int64` fill matches the number it spells), or both are `null`.
 - `catalog` is the union catalog in collection entry order. It has two extra columns: `__member` (index into `members`) and `__entry` (the entry index within that member).
 - `axes` holds the collection's axis values (the longest member's, for sorted axes).
+- `levels` is the overview depth every member has, and `overview` the members' overview method when they all have the same one, else `null`.
 - `footer` records each member's committed footer pointer and crc (from its header) when the index was written, and `uuid` and `generation` its manifest's (§2.4).
 - `grid` references the members' grid by fingerprint (§3.7). A reader finds it as for any reference, or uses a member that embeds it.
 - `collection` MAY have `requires` (§2.6).

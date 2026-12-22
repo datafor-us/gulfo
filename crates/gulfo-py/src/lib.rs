@@ -1314,6 +1314,7 @@ impl PyAnalysis {
             "fill_value": s.fill.map(|f| f.to_json()),
             "levels": s.levels,
             "overview": s.overview,
+            "exact_from_inputs": self.inner.output(name).map(|o| o.exact).unwrap_or(false),
             "n_entries": s.shape(0)[0],
             "shapes": (0..=s.levels).map(|l| s.shape(l)).collect::<Vec<_>>(),
             "axes": s.axes.iter().map(|x| json!({"name": x.name, "sorted": x.sorted, "attrs": x.attrs})).collect::<Vec<_>>(),
@@ -1333,10 +1334,52 @@ impl PyAnalysis {
         table_to_py(py, &self.schema(name)?.catalog)
     }
 
-    fn read<'py>(&self, py: Python<'py>, name: &str, idx: Vec<PyReadonlyArray1<'py, i64>>, level: usize) -> PyResult<Bound<'py, PyAny>> {
+    /// Read positions of an output at `level`; `prefer` is "exact" or "speed" (ANALYSIS.md §10).
+    #[pyo3(signature = (name, idx, level, prefer="exact"))]
+    fn read<'py>(
+        &self,
+        py: Python<'py>,
+        name: &str,
+        idx: Vec<PyReadonlyArray1<'py, i64>>,
+        level: usize,
+        prefer: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let idx = positions(idx)?;
-        let out = py.detach(|| self.inner.read_positions(name, &idx, level)).py()?;
+        let prefer = gulfo::analysis::levels::Prefer::parse(prefer).py()?;
+        let out = py.detach(|| self.inner.read_with(name, &idx, level, prefer)).py()?;
         nd_to_numpy(py, out)
+    }
+
+    /// Whether a read at `level` with `prefer` gives exact values.
+    fn is_exact(&self, name: &str, level: usize, prefer: &str) -> PyResult<bool> {
+        let prefer = gulfo::analysis::levels::Prefer::parse(prefer).py()?;
+        self.inner.is_exact(name, level, prefer).py()
+    }
+
+    /// Write every output to a Gulfo file at `path` (by default the library's cache) and use
+    /// it for exact reads; returns the path.
+    #[pyo3(signature = (path=None))]
+    fn materialize(&self, py: Python<'_>, path: Option<std::path::PathBuf>) -> PyResult<String> {
+        let path = match path.or_else(|| self.inner.cache.clone()) {
+            Some(p) => p,
+            None => return Err(PyValueError::new_err("the analysis isn't from a library: give a path")),
+        };
+        py.detach(|| self.inner.materialize(&path)).py()?;
+        if !self.inner.use_materialized(&path) {
+            return Err(PyValueError::new_err(format!("{} isn't a fresh result after materializing", path.display())));
+        }
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    /// Whether a fresh materialized result serves exact reads.
+    #[getter]
+    fn materialized(&self) -> bool {
+        self.inner.materialized().is_some()
+    }
+
+    /// Use the result materialized at `path` if it is fresh; returns whether it was.
+    fn use_materialized(&self, path: std::path::PathBuf) -> bool {
+        self.inner.use_materialized(&path)
     }
 }
 

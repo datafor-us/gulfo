@@ -15,6 +15,7 @@ use crate::error::Result;
 use crate::file::{File, Grids};
 use crate::grid::Grid;
 use crate::library::Library;
+use crate::overview::Method;
 use crate::table::{Column, Table};
 
 use super::doc::{self, Align, Calc, CastSpec, Document, InputSpec, Op, ProjectSpec, SelVal, SelectSpec};
@@ -69,6 +70,10 @@ pub trait Dataset: Send + Sync {
     /// The cross product of per-dimension positions, as stored (fill where missing).
     fn read(&self, array: &str, idx: &[Vec<usize>], level: usize) -> Result<NdArray>;
     fn attrs(&self) -> Value;
+    /// What a materialized result records to tell whether its inputs changed (ANALYSIS
+    /// §11.2): a file's or collection index's `uuid` and `generation`, an analysis's pipeline,
+    /// parameters and inputs.
+    fn identity(&self) -> Value;
 }
 
 fn no_array(name: &str) -> crate::Error {
@@ -106,6 +111,10 @@ impl Dataset for File {
     fn attrs(&self) -> Value {
         File::attrs(self).clone()
     }
+
+    fn identity(&self) -> Value {
+        serde_json::json!({"uuid": self.identity().uuid, "generation": self.identity().generation})
+    }
 }
 
 impl Dataset for Collection {
@@ -131,7 +140,7 @@ impl Dataset for Collection {
             levels: a.levels,
             chunks,
             attrs: Value::Object(Map::new()),
-            overview: None,
+            overview: a.overview.clone(),
         })
     }
 
@@ -141,6 +150,10 @@ impl Dataset for Collection {
 
     fn attrs(&self) -> Value {
         Value::Object(Map::new())
+    }
+
+    fn identity(&self) -> Value {
+        Collection::identity(self).clone()
     }
 }
 
@@ -163,6 +176,10 @@ impl Dataset for Analysis {
 
     fn attrs(&self) -> Value {
         Value::Object(self.attrs.clone())
+    }
+
+    fn identity(&self) -> Value {
+        Analysis::identity(self)
     }
 }
 
@@ -240,7 +257,12 @@ impl Paths {
         }
         let mut all = instance_params(&rec);
         all.extend(params.iter().map(|(k, v)| (k.clone(), v.clone())));
-        self.analysis(&p, &all)
+        let mut a = self.analysis(&p, &all)?;
+        // a fresh result in the library's cache serves exact reads (ANALYSIS §11.2)
+        let cache = lib.href(&format!("{}/{}", crate::library::CACHE_DIR, a.cache_name()?))?;
+        a.use_materialized(&cache);
+        a.cache = Some(cache);
+        Ok(a)
     }
 }
 
@@ -253,6 +275,9 @@ impl Resolver for Paths {
     fn dataset(&self, id: &str) -> Result<Arc<dyn Dataset>> {
         let lib = self.library.as_ref().ok_or_else(|| err(format!("dataset {id:?}: no library to look it up in")))?;
         let (p, rec) = lib.dataset_by_id(id)?.ok_or_else(|| err(format!("no dataset {id:?} in the library")))?;
+        if rec.get("kind").and_then(Value::as_str) == Some("analysis") {
+            return Ok(Arc::new(self.analysis_by_id(id, &Map::new())?));
+        }
         self.open(&p, &instance_params(&rec))
     }
 
@@ -354,6 +379,10 @@ pub enum NodeOp {
 pub struct Node {
     pub op: NodeOp,
     pub schema: Schema,
+    /// Overview methods for which evaluating at an overview level is exact (ANALYSIS §10).
+    pub exact: Vec<Method>,
+    /// The overview levels it can be evaluated at (its inputs').
+    pub fast: usize,
     /// Where it comes from, for messages: an input name or a step.
     pub label: String,
 }
@@ -362,6 +391,11 @@ pub struct Output {
     pub name: String,
     pub node: usize,
     pub decimals: Option<i64>,
+    /// The overview method: declared, else inferred (ANALYSIS §10).
+    pub method: Method,
+    /// Whether evaluating at levels up to `fast` gives the method's overviews.
+    pub exact: bool,
+    pub fast: usize,
 }
 
 /// An input as resolved: its name, and the dataset id or href (relative to the analysis
@@ -382,14 +416,47 @@ pub struct Analysis {
     /// Parameter values, with defaults (dataset parameters as ids).
     pub params: Map<String, Value>,
     pub inputs: Vec<InputRef>,
+    /// Each input's node before its `select`.
+    pub(super) raw: HashMap<String, usize>,
     /// `id`, `title`, `description` and `attrs`, with templates expanded (ANALYSIS §8.2).
     pub id: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
     pub attrs: Map<String, Value>,
+    /// Where the library keeps the analysis's materialized result (ANALYSIS §11.2), for an
+    /// analysis opened from a library.
+    pub cache: Option<PathBuf>,
+    /// A fresh materialized result that exact reads use (ANALYSIS §11.2).
+    pub(super) materialized: std::sync::Mutex<Option<Arc<File>>>,
 }
 
 impl Analysis {
+    /// What identifies the result: the pipeline hash, the parameter values, and each input's
+    /// identity (ANALYSIS §11.2).
+    pub fn identity(&self) -> Value {
+        let inputs: Vec<Value> = self
+            .doc
+            .inputs
+            .iter()
+            .filter_map(|(name, _)| {
+                let mut n = *self.raw.get(name)?;
+                while let NodeOp::Select { src, .. } = &self.nodes[n].op {
+                    n = *src;
+                }
+                match &self.nodes[n].op {
+                    NodeOp::Input { ds, .. } => Some(serde_json::json!({"name": name, "identity": ds.identity()})),
+                    _ => None,
+                }
+            })
+            .collect();
+        serde_json::json!({"pipeline": self.hash, "params": self.params, "inputs": inputs})
+    }
+
+    /// The materialized result exact reads use, if one is attached.
+    pub fn materialized(&self) -> Option<Arc<File>> {
+        self.materialized.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn output(&self, name: &str) -> Result<&Output> {
         self.outputs.iter().find(|o| o.name == name).ok_or_else(|| err(format!("no output {name:?}")))
     }
@@ -408,7 +475,9 @@ impl Analysis {
         fn sources(op: &NodeOp) -> Vec<usize> {
             match op {
                 NodeOp::Input { .. } => vec![],
-                NodeOp::Select { src, .. } | NodeOp::Cast { src, .. } | NodeOp::Reduce { src, .. } | NodeOp::Project { src, .. } => vec![*src],
+                NodeOp::Select { src, .. } | NodeOp::Cast { src, .. } | NodeOp::Reduce { src, .. } | NodeOp::Project { src, .. } => {
+                    vec![*src]
+                }
                 NodeOp::Calc { operands, .. } => operands.iter().map(|o| o.node).collect(),
             }
         }
@@ -526,14 +595,27 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
                 )?;
             }
             let passthrough = matches!(b.nodes[n].op, NodeOp::Input { .. } | NodeOp::Select { .. });
+            let (exact, fast) = (b.nodes[n].exact.clone(), b.nodes[n].fast);
+            let method = match &o.overview {
+                Some(m) => Method::parse(m)?,
+                None => [Method::Nearest, Method::Mode, Method::Min, Method::Max]
+                    .into_iter()
+                    .find(|m| exact.contains(m))
+                    .or_else(|| {
+                        b.nodes.iter().find_map(|x| match x.op {
+                            NodeOp::Input { .. } => x.schema.overview.as_deref().and_then(|m| Method::parse(m).ok()),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or(Method::Nearest),
+            };
             let s = &mut b.nodes[n].schema;
+            s.overview = Some(method.name().to_string());
+            s.levels = if fast > 0 { fast } else { s.grid.default_levels() };
             match &o.attrs {
                 Some(a) => s.attrs = Value::Object(a.clone()),
                 None if !passthrough => s.attrs = Value::Object(Map::new()),
                 None => {}
-            }
-            if let Some(ov) = &o.overview {
-                s.overview = Some(ov.clone());
             }
             if let Some(c) = &o.chunks {
                 if c.len() != s.ndim() || c.contains(&0) {
@@ -541,7 +623,7 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
                 }
                 s.chunks = c.iter().map(|&x| x as usize).collect();
             }
-            Ok(Output { name: name.clone(), node: n, decimals: o.decimals })
+            Ok(Output { name: name.clone(), node: n, decimals: o.decimals, method, exact: exact.contains(&method), fast })
         })();
         outputs.push(r.map_err(|e| context(&doc, &at, e))?);
     }
@@ -562,8 +644,22 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
         }
     });
     let hash = doc::hash(&canon)?;
-    let (nodes, inputs) = (b.nodes, b.inputs);
-    Ok(Analysis { doc, nodes, outputs, hash, params: given, inputs, id, title, description, attrs })
+    let (nodes, inputs, raw) = (b.nodes, b.inputs, b.raw);
+    Ok(Analysis {
+        doc,
+        nodes,
+        outputs,
+        hash,
+        params: given,
+        inputs,
+        raw,
+        id,
+        title,
+        description,
+        attrs,
+        cache: None,
+        materialized: std::sync::Mutex::new(None),
+    })
 }
 
 /// The value at a template path (ANALYSIS §8.2): a parameter, or a key of a dataset
@@ -683,9 +779,7 @@ impl Scope for Columns<'_> {
     }
 
     fn function(&mut self, name: &str, args: &[Expr]) -> Result<Option<Leaf>> {
-        let Some(k) = self.functions.iter().position(|(f, a, _)| {
-            f == name && matches!(args, [Expr::Name(n, _)] if n == a)
-        }) else {
+        let Some(k) = self.functions.iter().position(|(f, a, _)| f == name && matches!(args, [Expr::Name(n, _)] if n == a)) else {
             return Ok(None);
         };
         let (_, _, c) = &self.functions[k];
@@ -782,7 +876,9 @@ enum Ref {
 
 impl Builder<'_> {
     fn add(&mut self, op: NodeOp, schema: Schema, label: &str) -> usize {
-        self.nodes.push(Node { op, schema, label: label.to_string() });
+        let exact = super::levels::infer(&self.nodes, &op, &schema);
+        let fast = schema.levels;
+        self.nodes.push(Node { op, schema, exact, fast, label: label.to_string() });
         self.nodes.len() - 1
     }
 
@@ -946,7 +1042,8 @@ impl Builder<'_> {
     }
 
     fn project(&mut self, src: usize, p: &ProjectSpec, label: &str) -> Result<usize> {
-        let p = &ProjectSpec { to: self.text(p.to.trim())?, crosswalk: p.crosswalk.as_deref().map(|c| self.text(c)).transpose()?, ..p.clone() };
+        let p =
+            &ProjectSpec { to: self.text(p.to.trim())?, crosswalk: p.crosswalk.as_deref().map(|c| self.text(c)).transpose()?, ..p.clone() };
         let sch = &self.nodes[src].schema;
         let to = p.to.trim();
         let grid = if to == "domain" {
@@ -959,7 +1056,9 @@ impl Builder<'_> {
             Some(self.resolver.dataset(to)?.grid())
         };
         let xw = match &grid {
-            Some(g) if p.crosswalk.is_some() || !same_grid(&sch.grid, g) => self.resolver.crosswalk(&sch.grid, g, p.crosswalk.as_deref())?,
+            Some(g) if p.crosswalk.is_some() || !same_grid(&sch.grid, g) => {
+                self.resolver.crosswalk(&sch.grid, g, p.crosswalk.as_deref())?
+            }
             _ => None,
         };
         let (proj, schema) = super::project::build(sch, p, grid, xw)?;
@@ -1319,7 +1418,11 @@ fn same_grid(a: &Grid, b: &Grid) -> bool {
         (Grid::Subset(x), Grid::Subset(y)) => same_grid(&x.grid, &y.grid) && x.indexes == y.indexes,
         (Grid::Subset(_), _) | (_, Grid::Subset(_)) => false,
         (Grid::Regular(x), Grid::Regular(y)) if x.fingerprint.is_none() && y.fingerprint.is_none() => {
-            x.crs == y.crs && x.transform == y.transform && x.shape == y.shape && x.mask(0).ok().flatten().is_none() && y.mask(0).ok().flatten().is_none()
+            x.crs == y.crs
+                && x.transform == y.transform
+                && x.shape == y.shape
+                && x.mask(0).ok().flatten().is_none()
+                && y.mask(0).ok().flatten().is_none()
         }
         _ => a.fingerprint().is_some() && a.fingerprint() == b.fingerprint() && a.spatial_shape(0) == b.spatial_shape(0),
     }

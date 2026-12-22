@@ -23,7 +23,10 @@ const BATCH: usize = 1 << 22;
 pub enum Target {
     /// Every source cell to the one target cell, with its area.
     Domain,
-    Crosswalk { xw: Arc<Crosswalk>, reverse: bool },
+    Crosswalk {
+        xw: Arc<Crosswalk>,
+        reverse: bool,
+    },
 }
 
 /// A built projection: its pairs are computed on first use (a zones crosswalk reads its
@@ -91,7 +94,9 @@ fn domain_grid(g: &Grid) -> Result<Grid> {
 /// Every source cell paired with the one target cell, with its area.
 fn domain_pairs(g: &Grid) -> Result<ByTarget> {
     let n: usize = g.spatial_shape(0).iter().product();
-    let src: Vec<u32> = (0..n).map(|i| u32::try_from(i).map_err(|_| err("grids of more than 2^32 cells can't be projected here"))).collect::<Result<_>>()?;
+    let src: Vec<u32> = (0..n)
+        .map(|i| u32::try_from(i).map_err(|_| err("grids of more than 2^32 cells can't be projected here")))
+        .collect::<Result<_>>()?;
     let area = match g {
         Grid::Regular(r) => PairWeights::Const(r.pixel_area()),
         Grid::Irregular(ig) => PairWeights::Each(ig.area(0)?),

@@ -4,6 +4,8 @@ pub mod doc;
 pub mod eval;
 pub mod exec;
 pub mod expr;
+pub mod levels;
+pub mod materialize;
 pub mod plan;
 pub mod project;
 pub mod reduce;

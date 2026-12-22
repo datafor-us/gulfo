@@ -3,13 +3,13 @@
 
 use std::collections::HashMap;
 
-use crate::data::{Data, NdArray, Scalar, scatter, with_data2};
+use crate::data::{DType, Data, NdArray, scatter, with_data2};
 use crate::error::Result;
 use crate::grid::Grid;
 
 use super::err;
 use super::eval;
-use super::plan::{Analysis, AxisSel, CellSel, LeafSrc, NodeOp, OperandMap};
+use super::plan::{Analysis, AxisSel, CellSel, LeafSrc, NodeOp, OperandMap, Output};
 use super::value::{Arr, Col, V};
 
 /// Positions along each dim of a node: entries, axes, spatial dims.
@@ -97,7 +97,7 @@ fn transpose(v: V, perm: &[usize]) -> V {
 }
 
 /// Mark elements invalid where `keep` (one flag per spatial position) is false.
-fn mask_spatial(mut v: V, keep: &[bool]) -> V {
+pub(super) fn mask_spatial(mut v: V, keep: &[bool]) -> V {
     let ns = keep.len();
     if keep.iter().all(|&k| k) {
         return v;
@@ -164,7 +164,7 @@ fn cell_flags(grid: &Grid, sel: &CellSel, spatial: &[Vec<usize>], level: usize) 
 }
 
 /// Output elements a block holds at most, unless one chunk is larger.
-const BLOCK: usize = 1 << 20;
+pub(super) const BLOCK: usize = 1 << 20;
 
 /// The block shape: the chunk shape (within the array's shape), grown along entries and axes
 /// (the first `n_lead` dims) to at most `BLOCK` elements.
@@ -180,7 +180,7 @@ fn block_shape(chunks: &[usize], shape: &[usize], n_lead: usize) -> Vec<usize> {
 
 /// Positions grouped by the block of `size` they fall in, in order of first appearance:
 /// each group's positions and their places in the request.
-fn group_positions(pos: &[usize], size: usize) -> Vec<(Vec<usize>, Vec<usize>)> {
+pub(super) fn group_positions(pos: &[usize], size: usize) -> Vec<(Vec<usize>, Vec<usize>)> {
     let mut index: HashMap<usize, usize> = HashMap::new();
     let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
     for (k, &p) in pos.iter().enumerate() {
@@ -198,8 +198,8 @@ impl Analysis {
     /// Evaluate node `n` over a region of its dims at `level`.
     pub fn eval_node(&self, n: usize, r: &Region, level: usize) -> Result<V> {
         let node = &self.nodes[n];
-        if level > node.schema.levels {
-            return Err(err(format!("level {level} is beyond the {} overview levels", node.schema.levels)));
+        if level > node.fast {
+            return Err(err(format!("{}: level {level} is beyond the {} overview levels of the inputs", node.label, node.fast)));
         }
         match &node.op {
             NodeOp::Input { ds, array } => {
@@ -317,65 +317,19 @@ impl Analysis {
         Ok(v)
     }
 
-    /// Read the cross product of per-dim positions of an output, with missing values as its
-    /// fill value.
-    pub fn read_positions(&self, name: &str, idx: &[Vec<usize>], level: usize) -> Result<NdArray> {
-        let o = self.output(name)?;
+    /// Output `o` evaluated at `level` over the cross product of per-dim positions, block by
+    /// block (§9.1).
+    pub(super) fn eval_positions(&self, o: &Output, idx: &[Vec<usize>], level: usize) -> Result<NdArray> {
         let s = &self.nodes[o.node].schema;
-        let shape = s.shape(level);
-        if idx.len() != shape.len() {
-            return Err(err(format!("{} position lists for {} dims", idx.len(), shape.len())));
-        }
-        for (d, (p, &n)) in idx.iter().zip(&shape).enumerate() {
-            if let Some(bad) = p.iter().find(|&&i| i >= n) {
-                return Err(err(format!("position {bad} is out of range for dim {d} (length {n})")));
-            }
-        }
-        let fill = s.fill.or(if s.dtype.is_float() { Some(Scalar::Float(f64::NAN)) } else { None });
-        let eval = |r: &Region| -> Result<NdArray> {
-            let v = self.eval_node(o.node, r, level)?;
-            NdArray::new(r.shape(), v.col.to_data(s.dtype, fill)?)
-        };
-        // blocks (§9.1): the requested positions grouped by output block along each dim
-        let blk = block_shape(&s.chunks, &shape, 1 + s.axes.len());
+        let blk = block_shape(&s.chunks, &s.shape(level), 1 + s.axes.len());
         let groups: Vec<Vec<(Vec<usize>, Vec<usize>)>> = idx.iter().zip(&blk).map(|(p, &b)| group_positions(p, b)).collect();
-        let n_blocks: usize = groups.iter().map(Vec::len).product();
-        let out_shape: Vec<usize> = idx.iter().map(Vec::len).collect();
-        if n_blocks <= 1 {
-            return eval(&Region::from_idx(idx, s.axes.len()));
-        }
-        let n_out: usize = out_shape.iter().product();
-        let mut out = NdArray::new(out_shape.clone(), Data::zeroed(s.dtype, n_out))?;
-        let block = |k: usize| -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
-            let (mut pos, mut at) = (Vec::new(), Vec::new());
-            let mut rest = k;
-            let mut picks = vec![0; groups.len()];
-            for d in (0..groups.len()).rev() {
-                picks[d] = rest % groups[d].len();
-                rest /= groups[d].len();
-            }
-            for (d, &g) in picks.iter().enumerate() {
-                pos.push(groups[d][g].0.clone());
-                at.push(groups[d][g].1.clone());
-            }
-            (pos, at)
-        };
-        crate::pool::ordered(
-            crate::pool::lanes(crate::pool::default_workers(), None, 0),
-            |k: usize| -> Result<(NdArray, Vec<Vec<usize>>)> {
-                let (pos, at) = block(k);
-                Ok((eval(&Region::from_idx(&pos, s.axes.len()))?, at))
-            },
-            |(b, at): (NdArray, Vec<Vec<usize>>)| {
-                let spos: Vec<Vec<usize>> = b.shape.iter().map(|&n| (0..n).collect()).collect();
-                with_data2!(&b.data, &mut out.data, x, y => {
-                    scatter(x, &b.shape, &spos, y, &out_shape, &at);
-                    Ok(())
-                }, Err(err("block dtype differs")))
-            },
-            |push| (0..n_blocks).try_for_each(push),
-        )?;
-        Ok(out)
+        gather(s.dtype, &groups, |pos: &[Vec<usize>]| self.level_values(o, &Region::from_idx(pos, s.axes.len()), level))
+    }
+
+    /// Read the cross product of per-dim positions of an output, exactly (ANALYSIS §10),
+    /// with missing values as its fill value.
+    pub fn read_positions(&self, name: &str, idx: &[Vec<usize>], level: usize) -> Result<NdArray> {
+        self.read_with(name, idx, level, super::levels::Prefer::Exact)
     }
 
     /// Read a whole level of an output.
@@ -384,6 +338,56 @@ impl Analysis {
         let idx: Vec<Vec<usize>> = s.shape(level).iter().map(|&n| (0..n).collect()).collect();
         self.read_positions(name, &idx, level)
     }
+}
+
+/// The cross product of positions in `groups` (per dim: each group's positions and their
+/// places in the result), computed one group combination at a time by `f` on the workers.
+pub(super) fn gather(
+    dtype: DType,
+    groups: &[Vec<(Vec<usize>, Vec<usize>)>],
+    f: impl Fn(&[Vec<usize>]) -> Result<NdArray> + Sync,
+) -> Result<NdArray> {
+    let out_shape: Vec<usize> = groups.iter().map(|g| g.iter().map(|x| x.0.len()).sum()).collect();
+    let n_blocks: usize = groups.iter().map(Vec::len).product();
+    if n_blocks == 1 {
+        let pos: Vec<Vec<usize>> = groups.iter().map(|g| g[0].0.clone()).collect();
+        return f(&pos);
+    }
+    let n_out: usize = out_shape.iter().product();
+    let mut out = NdArray::new(out_shape.clone(), Data::zeroed(dtype, n_out))?;
+    if n_blocks == 0 {
+        return Ok(out);
+    }
+    let block = |k: usize| -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+        let (mut pos, mut at) = (Vec::new(), Vec::new());
+        let mut rest = k;
+        let mut picks = vec![0; groups.len()];
+        for d in (0..groups.len()).rev() {
+            picks[d] = rest % groups[d].len();
+            rest /= groups[d].len();
+        }
+        for (d, &g) in picks.iter().enumerate() {
+            pos.push(groups[d][g].0.clone());
+            at.push(groups[d][g].1.clone());
+        }
+        (pos, at)
+    };
+    crate::pool::ordered(
+        crate::pool::lanes(crate::pool::default_workers(), None, 0),
+        |k: usize| -> Result<(NdArray, Vec<Vec<usize>>)> {
+            let (pos, at) = block(k);
+            Ok((f(&pos)?, at))
+        },
+        |(b, at): (NdArray, Vec<Vec<usize>>)| {
+            let spos: Vec<Vec<usize>> = b.shape.iter().map(|&n| (0..n).collect()).collect();
+            with_data2!(&b.data, &mut out.data, x, y => {
+                scatter(x, &b.shape, &spos, y, &out_shape, &at);
+                Ok(())
+            }, Err(err("block dtype differs")))
+        },
+        |push| (0..n_blocks).try_for_each(push),
+    )?;
+    Ok(out)
 }
 
 #[cfg(test)]

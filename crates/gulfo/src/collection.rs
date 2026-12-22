@@ -42,6 +42,8 @@ pub struct CollectionArray {
     pub fill_value: Scalar,
     /// Overview levels every member has.
     pub levels: usize,
+    /// The members' overview method, when they all have the same one.
+    pub overview: Option<String>,
     /// Member index of each entry, and the entry index within that member.
     pub member: Vec<usize>,
     pub local: Vec<usize>,
@@ -75,6 +77,7 @@ pub struct Collection {
     from_index: bool,
     grids: Arc<Grids>,
     opts: ReadOptions,
+    identity: Value,
 }
 
 /// Whether `short`'s values equal the first values of `long`.
@@ -185,6 +188,7 @@ impl Collection {
                 dtype,
                 fill_value: Scalar::from_json(&fill_json)?,
                 levels: d.get("levels").and_then(Value::as_u64).unwrap_or(0) as usize,
+                overview: d.get("overview").and_then(Value::as_str).map(String::from),
                 member,
                 local,
                 signature: sig.clone(),
@@ -204,7 +208,8 @@ impl Collection {
             Err(e) => return Err(e),
         };
         grids.add(&grid);
-        Ok(Collection { grid, arrays, members, from_index: true, grids, opts })
+        let identity = json!({"uuid": man.get("uuid"), "generation": man.get("generation")});
+        Ok(Collection { grid, arrays, members, from_index: true, grids, opts, identity })
     }
 
     /// Open a collection from member files, checking the SPEC §8 rules.
@@ -261,6 +266,7 @@ impl Collection {
                             dtype: a.dtype,
                             fill_value: a.fill_value,
                             levels: a.levels,
+                            overview: a.overview_method.clone(),
                             member: vec![],
                             local: vec![],
                             signature: sig,
@@ -269,6 +275,9 @@ impl Collection {
                     }
                 };
                 ca.levels = ca.levels.min(a.levels);
+                if ca.overview != a.overview_method {
+                    ca.overview = None;
+                }
                 for (j, x) in a.axes.iter().enumerate() {
                     let cur = &ca.axes[j];
                     let (short, long) = if x.len() > cur.len() { (cur, x) } else { (x, cur) };
@@ -294,6 +303,10 @@ impl Collection {
             let tables: Vec<Table> = parts.remove(&ca.name).unwrap_or_default().into_iter().map(|(_, t)| t).collect();
             ca.catalog = Table::concat(&tables)?;
         }
+        let identity = match files.as_slice() {
+            [f] => json!({"uuid": f.identity().uuid, "generation": f.identity().generation}),
+            fs => Value::Array(fs.iter().map(|f| json!({"uuid": f.identity().uuid, "generation": f.identity().generation})).collect()),
+        };
         let members = paths
             .iter()
             .zip(files)
@@ -307,7 +320,13 @@ impl Collection {
             .collect();
         let grid = grid.unwrap();
         grids.add(&grid);
-        Ok(Collection { grid, arrays, members, from_index: false, grids, opts })
+        Ok(Collection { grid, arrays, members, from_index: false, grids, opts, identity })
+    }
+
+    /// The index's `uuid` and `generation`; for a collection opened from members, each
+    /// member's (one object for a single file).
+    pub fn identity(&self) -> &Value {
+        &self.identity
     }
 
     pub fn array(&self, name: &str) -> Option<&CollectionArray> {
@@ -515,7 +534,10 @@ pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids
             axes.push(json!({"name": a.name, "sorted": a.sorted, "values": r.to_json()}));
         }
         let catalog = w.write_record(b"BLOB", &table::encode_for(&w, &cat, None)?)?;
-        arrays.insert(ca.name.clone(), json!({"signature": ca.signature, "levels": ca.levels, "axes": axes, "catalog": catalog.to_json()}));
+        arrays.insert(
+            ca.name.clone(),
+            json!({"signature": ca.signature, "levels": ca.levels, "overview": ca.overview, "axes": axes, "catalog": catalog.to_json()}),
+        );
     }
     let mut manifest = json!({
         "format": "gulfo", "version": [VERSION.0, VERSION.1], "grid": gdef, "arrays": {},

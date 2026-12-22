@@ -515,7 +515,7 @@ class _Reads:
         """Entry indexes matching a selection: ints/slices, a polars expression, or column=value(s)."""
         return _select(self.catalog, self.n_entries, entries, filters, self.name)
 
-    def read(self, entries=None, *, cells=None, bbox=None, window=None, level=0, out=None, **sel) -> Selection:
+    def read(self, entries=None, *, cells=None, bbox=None, window=None, level=0, out=None, _extra=(), **sel) -> Selection:
         """Read a selection. Keyword ``sel`` names an axis (value(s), an inclusive (lo, hi) range
         on sorted axes, or a slice of positions) or a catalog column (value(s)). Spatial
         selection: ``cells`` (ids, irregular), ``bbox`` (both), ``window`` (row0, row1, col0,
@@ -536,10 +536,10 @@ class _Reads:
             # into out's own memory when it is a C-contiguous array (no copy of the result)
             if not (isinstance(out, np.ndarray) and hasattr(self._native, "read_into")
                     and self._native.read_into(self.name, idx, level, out)):
-                out[...] = self._native.read(self.name, idx, level)
+                out[...] = self._native.read(self.name, idx, level, *_extra)
             data = out
         else:
-            data = self._native.read(self.name, idx, level)
+            data = self._native.read(self.name, idx, level, *_extra)
         cat = self.catalog
         return Selection(data, cat[e_idx] if len(cat) else cat, {a.name: a.values[i] for a, i in zip(axes, a_idx)}, level,
                          cells=cell_ids, window=win, fill_value=self.fill_value, entries=e_idx)
@@ -1124,7 +1124,10 @@ class AnalysisOutput(_Reads):
         self.levels = self.meta["levels"]
         self.n_entries = self.meta["n_entries"]
         self.chunks = tuple(self.meta["chunks"])
+        #: The overview method: declared, else inferred (ANALYSIS.md §10).
         self.overview = self.meta["overview"]
+        #: Whether reads at the inputs' overview levels are exact without materializing.
+        self.exact_from_inputs = self.meta["exact_from_inputs"]
         self.attrs = self.meta["attrs"]
         self.catalog = _table.to_polars(native.catalog(name))
         self.grid = _grid_of(native.grid(name))
@@ -1149,9 +1152,18 @@ class AnalysisOutput(_Reads):
         self._check_names(filters)
         return super().select(entries, **filters)
 
-    def read(self, entries=None, **kw) -> Selection:
+    def read(self, entries=None, *, prefer="exact", **kw) -> Selection:
+        """As ``Array.read``. At overview levels, ``prefer="exact"`` gives the values a
+        materialized result's overviews would hold, computing them from level 0 when the
+        analysis doesn't keep the overview method and no fresh materialized result exists;
+        ``prefer="speed"`` evaluates the analysis on the inputs' overview values, which
+        ``is_exact`` tells whether is exact (ANALYSIS.md §10)."""
         self._check_names(k for k in kw if k not in ("cells", "bbox", "window", "level", "out"))
-        return super().read(entries, **kw)
+        return super().read(entries, _extra=(prefer,), **kw)
+
+    def is_exact(self, level=0, prefer="exact") -> bool:
+        """Whether a read at ``level`` with ``prefer`` gives exact values."""
+        return self._native.is_exact(self.name, level, prefer)
 
     def __repr__(self):
         return f"AnalysisOutput({self.name!r}, {self.dtype}, shape={self.shape()}, dims={self.dims})"
@@ -1189,6 +1201,22 @@ class Analysis:
 
     def __contains__(self, name):
         return name in self.outputs
+
+    def materialize(self, path=None) -> str:
+        """Evaluate every output and write them to a Gulfo file at ``path`` (by default the
+        library's ``.gulfo-cache/``), whose overviews are built with each output's method;
+        exact reads then use it while it is fresh (ANALYSIS.md §11.2). Returns the path."""
+        return self._native.materialize(None if path is None else os.fspath(path))
+
+    @property
+    def materialized(self) -> bool:
+        """Whether a fresh materialized result serves exact reads."""
+        return self._native.materialized
+
+    def use_materialized(self, path) -> bool:
+        """Use the result materialized at ``path`` for exact reads if it is fresh; returns
+        whether it is."""
+        return self._native.use_materialized(os.fspath(path))
 
     def __repr__(self):
         return f"Analysis({list(self.outputs)!r})"
