@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 create_exception!(_gulfo, FormatError, PyException, "The file breaks the Gulfo format.");
 create_exception!(_gulfo, GridNotFound, PyLookupError, "No grid source has the grid a file references.");
 create_exception!(_gulfo, CollectionError, FormatError, "A collection member disagrees with the collection or its index.");
+create_exception!(_gulfo, AnalysisError, PyValueError, "An analysis is invalid, or can't be evaluated.");
 
 /// A Gulfo error as the matching Python exception.
 fn err(e: gulfo::Error) -> PyErr {
@@ -48,6 +49,7 @@ fn err(e: gulfo::Error) -> PyErr {
         gulfo::Error::GridNotFound(m) => GridNotFound::new_err(m),
         gulfo::Error::Collection(m) => CollectionError::new_err(m),
         gulfo::Error::Value(m) => PyValueError::new_err(m),
+        gulfo::Error::Analysis(m) => AnalysisError::new_err(m),
         // a Python file object's read failed: re-raise its exception
         gulfo::Error::Io(e) if e.get_ref().is_some_and(|x| x.is::<PyErr>()) => *e.into_inner().unwrap().downcast::<PyErr>().unwrap(),
         gulfo::Error::Io(e) => e.into(), // FileNotFoundError and the like
@@ -1252,6 +1254,108 @@ fn _set_pipeline_hints(on: bool) {
     gulfo::compact::set_pipeline_hints(on);
 }
 
+// --- analyses -------------------------------------------------------------------------------
+
+/// A built analysis (ANALYSIS.md): its outputs read like arrays, computed on read.
+#[pyclass(module = "gulfo._gulfo", name = "Analysis", frozen)]
+struct PyAnalysis {
+    inner: gulfo::analysis::plan::Analysis,
+}
+
+impl PyAnalysis {
+    fn schema(&self, name: &str) -> PyResult<&gulfo::analysis::plan::Schema> {
+        self.inner.schema(name).map_err(|_| PyKeyError::new_err(format!("no output {name:?}")))
+    }
+}
+
+#[pymethods]
+impl PyAnalysis {
+    /// The analysis hash: sha256 of its canonical form (ANALYSIS.md §10).
+    #[getter]
+    fn hash(&self) -> String {
+        self.inner.hash.clone()
+    }
+
+    #[getter]
+    fn title(&self) -> Option<String> {
+        self.inner.doc.title.clone()
+    }
+
+    fn output_names(&self) -> Vec<String> {
+        self.inner.outputs.iter().map(|o| o.name.clone()).collect()
+    }
+
+    /// The grid of an output.
+    fn grid(&self, name: &str) -> PyResult<PyGrid> {
+        Ok(PyGrid { inner: self.schema(name)?.grid.clone() })
+    }
+
+    fn array_meta(&self, name: &str) -> PyResult<String> {
+        let s = self.schema(name)?;
+        let mut dims = vec!["entry".to_string()];
+        dims.extend(s.axes.iter().map(|x| x.name.clone()));
+        dims.extend(s.grid.spatial_dims().iter().map(|d| d.to_string()));
+        Ok(json!({
+            "dtype": s.dtype.name(),
+            "dims": dims,
+            "chunks": s.chunks,
+            "fill_value": s.fill.map(|f| f.to_json()),
+            "levels": s.levels,
+            "overview": s.overview,
+            "n_entries": s.shape(0)[0],
+            "shapes": (0..=s.levels).map(|l| s.shape(l)).collect::<Vec<_>>(),
+            "axes": s.axes.iter().map(|x| json!({"name": x.name, "sorted": x.sorted, "attrs": x.attrs})).collect::<Vec<_>>(),
+            "attrs": s.attrs,
+        })
+        .to_string())
+    }
+
+    fn axis<'py>(&self, py: Python<'py>, name: &str, axis: &str) -> PyResult<Bound<'py, PyDict>> {
+        let s = self.schema(name)?;
+        let x =
+            s.axes.iter().find(|x| x.name == axis).ok_or_else(|| PyKeyError::new_err(format!("output {name:?} has no axis {axis:?}")))?;
+        column_to_py(py, &x.values)
+    }
+
+    fn catalog<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyList>> {
+        table_to_py(py, &self.schema(name)?.catalog)
+    }
+
+    fn read<'py>(&self, py: Python<'py>, name: &str, idx: Vec<PyReadonlyArray1<'py, i64>>, level: usize) -> PyResult<Bound<'py, PyAny>> {
+        let idx = positions(idx)?;
+        let out = py.detach(|| self.inner.read_positions(name, &idx, level)).py()?;
+        nd_to_numpy(py, out)
+    }
+}
+
+/// Build an analysis from its document text (YAML, or JSON if `json`). Paths in it are
+/// relative to `base`; dataset ids are looked up in `library`.
+#[pyfunction]
+#[pyo3(signature = (text, json_doc, base, params=None, grids=None, library=None))]
+fn open_analysis(
+    py: Python<'_>,
+    text: &str,
+    json_doc: bool,
+    base: PathBuf,
+    params: Option<&str>,
+    grids: Option<PyRef<'_, PyGrids>>,
+    library: Option<PyRef<'_, PyLibrary>>,
+) -> PyResult<PyAnalysis> {
+    let params = match params.map(|p| parse_json(p, "params")).transpose()? {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err(value_error("params must be a dict")),
+    };
+    let r = gulfo::analysis::plan::Paths { base, grids: resolver(grids), library: library.map(|l| l.inner.clone()) };
+    let inner = py
+        .detach(|| {
+            let doc = gulfo::analysis::doc::parse(text, json_doc)?;
+            gulfo::analysis::plan::build(doc, &r, &params)
+        })
+        .py()?;
+    Ok(PyAnalysis { inner })
+}
+
 // --- collections ----------------------------------------------------------------------------
 
 /// A collection of files sharing a grid (SPEC §8), read through its index or its members.
@@ -1677,6 +1781,9 @@ fn _gulfo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FormatError", py.get_type::<FormatError>())?;
     m.add("GridNotFound", py.get_type::<GridNotFound>())?;
     m.add("CollectionError", py.get_type::<CollectionError>())?;
+    m.add("AnalysisError", py.get_type::<AnalysisError>())?;
+    m.add_class::<PyAnalysis>()?;
+    m.add_function(wrap_pyfunction!(open_analysis, m)?)?;
     m.add_class::<PyFile>()?;
     m.add_class::<PyCollection>()?;
     m.add_class::<PyGrids>()?;

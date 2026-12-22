@@ -1,5 +1,7 @@
 //! Gulfo: a lossless, filesystem-first format for gridded geospatial arrays.
 
+#[cfg(feature = "analysis")]
+pub mod analysis;
 pub mod array;
 pub mod codecs;
 pub mod collection;

@@ -217,6 +217,9 @@ macro_rules! with_data2 {
     }};
 }
 
+#[cfg(feature = "analysis")]
+pub(crate) use with_data2;
+
 /// Numbers that can be read from and written as little-endian bytes.
 pub trait Element: Copy + Default + Send + Sync + 'static {
     const SIZE: usize;

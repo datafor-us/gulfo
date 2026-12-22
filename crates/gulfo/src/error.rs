@@ -15,6 +15,8 @@ pub enum Error {
     /// An invalid argument: a level, entry or position out of range, a wrong dtype...
     #[error("{0}")]
     Value(String),
+    #[error("{0}")]
+    Analysis(String),
     /// An error from a caller's function, such as a grid lookup, passed through unchanged.
     #[error(transparent)]
     External(Box<dyn std::error::Error + Send + Sync>),

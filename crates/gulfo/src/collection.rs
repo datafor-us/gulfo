@@ -556,6 +556,11 @@ pub fn shared_attrs(attrs: &[Value]) -> Value {
 }
 
 impl CollectionArray {
+    /// The fill value, or None when the members have none.
+    pub fn fill(&self) -> Option<Scalar> {
+        (!self.signature["fill_value"].is_null()).then_some(self.fill_value)
+    }
+
     pub fn n_entries(&self) -> usize {
         self.member.len()
     }

@@ -16,6 +16,7 @@ geometries and crosswalk writing need shapely (the ``geo`` extra, which also bri
 
 from __future__ import annotations
 
+import builtins
 import glob
 import json
 import math
@@ -27,9 +28,12 @@ import numpy as np
 import polars as pl
 
 from . import _gulfo, _table
-from ._gulfo import CollectionError, FormatError, GridNotFound, __version__
+from ._gulfo import AnalysisError, CollectionError, FormatError, GridNotFound, __version__
 
 __all__ = [
+    "Analysis",
+    "AnalysisError",
+    "AnalysisOutput",
     "Array",
     "Axis",
     "Collection",
@@ -52,6 +56,7 @@ __all__ = [
     "create",
     "detect_quantum",
     "open",
+    "open_analysis",
     "open_collection",
     "open_crosswalk",
     "open_file",
@@ -1099,6 +1104,103 @@ def write_collection_index(path, members, *, grids=None, attrs=None) -> dict:
     paths = [os.fspath(p) for p in members]
     a = None if attrs is None else json.dumps(attrs)
     return json.loads(_gulfo.write_collection_index(os.fspath(path), paths, _resolver(grids), a))
+
+
+# --------------------------------------------------------------------------------------
+# analyses
+# --------------------------------------------------------------------------------------
+
+
+class AnalysisOutput(_Reads):
+    """An output of an analysis, read like an array: values are computed on read."""
+
+    def __init__(self, analysis: Analysis, name: str):
+        self.analysis = analysis
+        self.name = name
+        native = analysis._native
+        self.meta = json.loads(native.array_meta(name))
+        self.dtype = np.dtype(self.meta["dtype"])
+        self.fill_value = _fill(self.meta["fill_value"])
+        self.levels = self.meta["levels"]
+        self.n_entries = self.meta["n_entries"]
+        self.chunks = tuple(self.meta["chunks"])
+        self.overview = self.meta["overview"]
+        self.attrs = self.meta["attrs"]
+        self.catalog = _table.to_polars(native.catalog(name))
+        self.grid = _grid_of(native.grid(name))
+        self._ax = [_AxisView(a["name"], _table.values_from_native(native.axis(name, a["name"])), a["sorted"])
+                    for a in self.meta["axes"]]
+
+    @property
+    def _native(self):
+        return self.analysis._native
+
+    def _axes(self):
+        return self._ax
+
+    def __repr__(self):
+        return f"AnalysisOutput({self.name!r}, {self.dtype}, shape={self.shape()}, dims={self.dims})"
+
+
+class Analysis:
+    """A built analysis (ANALYSIS.md): ``a["output"].read(...)`` computes the selection."""
+
+    def __init__(self, native, path=None):
+        self._native = native
+        self.path = path
+        self.outputs = {n: AnalysisOutput(self, n) for n in native.output_names()}
+
+    @property
+    def hash(self) -> str:
+        """The pipeline hash: ``sha256:`` and the SHA-256 of the canonical form. It doesn't
+        depend on parameter values."""
+        return self._native.hash
+
+    @property
+    def title(self) -> str | None:
+        return self._native.title
+
+    def __getitem__(self, name):
+        return self.outputs[name]
+
+    def __contains__(self, name):
+        return name in self.outputs
+
+    def __repr__(self):
+        return f"Analysis({list(self.outputs)!r})"
+
+
+def open_analysis(source=None, *, text=None, params=None, grids=None, library=None, base=None) -> Analysis:
+    """Build an analysis from a YAML or JSON document: a path (``source``), a dict, or the
+    document ``text`` (YAML or JSON). Inputs' ``href`` paths are relative to the document's
+    directory (``base`` for a dict or text, by default the working directory); ``dataset``
+    ids are looked up in ``library`` (a ``Library`` or its location). ``params`` (a dict)
+    set the analysis parameters. Grids are found through ``grids``, by default the library.
+    Invalid analyses raise ``AnalysisError``."""
+    if isinstance(library, (str, os.PathLike)):
+        library = open_library(library)
+    path = None
+    if text is not None:
+        if source is not None:
+            raise TypeError("give source or text, not both")
+        is_json = text.lstrip().startswith("{")
+    elif isinstance(source, dict):
+        text, is_json = json.dumps(source), True
+    elif source is not None:
+        path = os.fspath(source)
+        with builtins.open(path, encoding="utf-8") as f:
+            text = f.read()
+        is_json = path.endswith(".json")
+        if base is None:
+            base = os.path.dirname(os.path.abspath(path))
+    else:
+        raise TypeError("open_analysis needs a source or text")
+    if grids is None and library is not None:
+        grids = library
+    native = _gulfo.open_analysis(text, is_json, os.fspath(base or os.getcwd()),
+                                  None if params is None else json.dumps(params), _resolver(grids),
+                                  None if library is None else library._native)
+    return Analysis(native, path)
 
 
 # --------------------------------------------------------------------------------------

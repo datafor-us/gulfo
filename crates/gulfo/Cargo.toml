@@ -13,6 +13,7 @@ readme = "../../README.md"
 [dependencies]
 crc32fast = "1.5"
 pco = "1.1"
+saphyr-parser = { version = "0.4.1", optional = true }
 serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 thiserror = "2.0"
@@ -22,9 +23,11 @@ uuid = { version = "1.26.1", features = ["v4"] }
 zstd = "0.13"
 
 [features]
-default = ["http"]
+default = ["http", "analysis"]
 # read files, collection indexes and libraries at http(s) URLs
 http = ["dep:ureq"]
+# the analysis engine, with YAML analysis documents
+analysis = ["dep:saphyr-parser"]
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
