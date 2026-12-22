@@ -1,0 +1,30 @@
+{
+ "outputs": {
+  "r": {
+   "dtype": "float64",
+   "dims": [
+    "entry",
+    "y",
+    "x"
+   ],
+   "fill_value": "NaN",
+   "overview": "max",
+   "levels": 2,
+   "catalog": {
+    "scenario": {
+     "type": "string",
+     "values": [
+      "a",
+      "b"
+     ]
+    }
+   },
+   "axes": {},
+   "data": [
+    "expected/analysis_reduce.r.L0.npy",
+    "expected/analysis_reduce.r.L1.npy",
+    "expected/analysis_reduce.r.L2.npy"
+   ]
+  }
+ }
+}

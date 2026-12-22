@@ -1,0 +1,5 @@
+gulfo_analysis: 1
+inputs:
+  d: {href: analysis_in.gulfo, array: depth}
+steps:
+  - calculate: "d + 'x'"

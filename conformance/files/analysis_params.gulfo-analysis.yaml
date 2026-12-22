@@ -1,0 +1,11 @@
+gulfo_analysis: 1
+params:
+  s: {type: value, of: d.scenario}
+  t: {type: float, default: 1.0}
+inputs:
+  d: {href: analysis_in.gulfo, array: depth}
+steps:
+  - select: {scenario: $s, year: {min: 2030}}
+  - mask: "value > $t"
+outputs:
+  v: {dtype: float32, overview: nearest}

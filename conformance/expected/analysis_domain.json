@@ -1,0 +1,39 @@
+{
+ "outputs": {
+  "n": {
+   "dtype": "int64",
+   "dims": [
+    "entry",
+    "y",
+    "x"
+   ],
+   "fill_value": "-9223372036854775808",
+   "overview": "nearest",
+   "levels": 0,
+   "catalog": {
+    "scenario": {
+     "type": "string",
+     "values": [
+      "a",
+      "a",
+      "b",
+      "b"
+     ]
+    },
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2,
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {},
+   "data": [
+    "expected/analysis_domain.n.L0.npy"
+   ]
+  }
+ }
+}

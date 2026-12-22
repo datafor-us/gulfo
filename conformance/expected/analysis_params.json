@@ -1,0 +1,39 @@
+{
+ "outputs": {
+  "v": {
+   "dtype": "float32",
+   "dims": [
+    "entry",
+    "year",
+    "y",
+    "x"
+   ],
+   "fill_value": "NaN",
+   "overview": "nearest",
+   "levels": 2,
+   "catalog": {
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {
+    "year": {
+     "type": "int64",
+     "values": [
+      2030,
+      2040
+     ]
+    }
+   },
+   "data": [
+    "expected/analysis_params.v.L0.npy",
+    "expected/analysis_params.v.L1.npy",
+    "expected/analysis_params.v.L2.npy"
+   ]
+  }
+ }
+}

@@ -725,6 +725,220 @@ def journals(out: Out, rng):
              journal_valid=False, sha256_after=before, data="expected/journal.v.L0.npy")
 
 
+# --- analyses (ANALYSIS.md) -----------------------------------------------------------------------
+#
+# Expected values come from NumPy, written out here from the rules of ANALYSIS.md, not from the
+# engine. The reference reader implements the format only, so --check skips these cases.
+
+AH, AW, ALEVELS = 21, 27, 2  # odd sizes: partial overview cells at the edges
+AYEARS = [2020, 2030, 2040]
+ACATALOG = {"scenario": ["a", "a", "b", "b"], "run": [1, 2, 1, 2]}
+
+
+def _level_masks(mask):
+    """Each level's mask: a level-k cell is valid if any of its children is (SPEC §1.6)."""
+    out = [mask]
+    for _ in range(ALEVELS):
+        m = out[-1]
+        h, w = -(-m.shape[0] // 2), -(-m.shape[1] // 2)
+        p = np.zeros((2 * h, 2 * w), bool)
+        p[: m.shape[0], : m.shape[1]] = m
+        out.append(p.reshape(h, 2, w, 2).any(axis=(1, 3)))
+    return out
+
+
+def _children(v, valid):
+    """The 2 x 2 children of each next-level cell, in row-major order, as (..., h, w, 4) arrays
+    of values and validity (cells past the edge are invalid)."""
+    *lead, hh, ww = v.shape
+    h, w = -(-hh // 2), -(-ww // 2)
+    pv = np.zeros((*lead, 2 * h, 2 * w), v.dtype)
+    pm = np.zeros((*lead, 2 * h, 2 * w), bool)
+    pv[..., :hh, :ww], pm[..., :hh, :ww] = v, valid
+    def split(a):
+        a = a.reshape(*lead, h, 2, w, 2)
+        return np.stack([a[..., :, 0, :, 0], a[..., :, 0, :, 1], a[..., :, 1, :, 0], a[..., :, 1, :, 1]], axis=-1)
+    return split(pv), split(pm)
+
+
+def _levels(v0, valid0, method, fill, masks):
+    """The exact levels of a level-0 result, built level by level as a writer builds overviews
+    (SPEC §1.6), with missing values as fill."""
+    out = [np.where(valid0 & masks[0], v0, fill).astype(v0.dtype)]
+    v, valid = v0, valid0 & masks[0]
+    for k in range(1, ALEVELS + 1):
+        if method == "nearest":
+            step = 1 << k
+            v, valid = v0[..., ::step, ::step], (valid0 & masks[0])[..., ::step, ::step]
+        else:
+            cv, cm = _children(v, valid)
+            any_valid = cm.any(axis=-1)
+            if method == "max":
+                big = np.where(cm, cv, -np.inf if v.dtype.kind == "f" else np.iinfo(v.dtype).min)
+                v = big.max(axis=-1).astype(v.dtype)
+            elif method == "mean":
+                total = np.zeros(cv.shape[:-1], np.float64)
+                for i in range(4):  # in child order
+                    total = total + np.where(cm[..., i], cv[..., i].astype(np.float64), 0.0)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    v = (total / cm.sum(axis=-1)).astype(v.dtype)
+            else:
+                raise ValueError(method)
+            valid = any_valid
+        valid = valid & masks[k]
+        out.append(np.where(valid, v, fill).astype(v0.dtype))
+    return out
+
+
+def _yaml(out: Out, name, text) -> str:
+    with open(out.file(name), "w", encoding="utf-8") as fh:
+        fh.write(text.lstrip())
+    return f"files/{name}"
+
+
+def analyses(out: Out, rng):
+    mask = np.ones((AH, AW), bool)
+    mask[:6, :8] = False
+    mask[14:, 20:] = False
+    mask[9, 3:15] = False
+    masks = _level_masks(mask)
+    depth = (rng.random((4, 3, AH, AW)) * 3).astype(np.float32)
+    depth[rng.random(depth.shape) < 0.1] = np.nan
+    cls = rng.integers(0, 6, (4, AH, AW)).astype(np.int16)
+    cls[rng.random(cls.shape) < 0.1] = -1
+    g = gulfo.RegularGrid("EPSG:32615", [10.0, 0.0, 500.0, 0.0, -10.0, 900.0], (AH, AW), mask=mask, levels=ALEVELS)
+    with gulfo.create(out.file("analysis_in.gulfo"), g) as f:
+        f.create_array("depth", "float32", axes={"year": AYEARS}, chunks=(1, 3, 16, 16), fill_value=float("nan"),
+                       overview="mean").append(ACATALOG, depth)
+        f.create_array("cls", "int16", chunks=(2, 16, 16), fill_value=-1, overview="nearest").append(ACATALOG, cls)
+    d = depth.astype(np.float64)
+    d_ok = ~np.isnan(d) & mask
+    c = cls.astype(np.int64)
+    c_ok = (cls != -1) & mask
+
+    def col(vals):
+        return {"type": "string" if isinstance(vals[0], str) else "int64", "values": vals}
+
+    def output(stem, v0, valid0, method, fill, catalog, axes, dims):
+        data = [out.npy(f"{stem}.L{k}.npy", a) for k, a in enumerate(_levels(v0, valid0, method, fill, masks))]
+        return {"dtype": str(v0.dtype), "dims": dims, "fill_value": jv(float(fill)) if v0.dtype.kind == "f" else int(fill),
+                "overview": method, "levels": len(data) - 1,
+                "catalog": {k: col(v) for k, v in catalog.items()},
+                "axes": {k: {"type": "int64", "values": v} for k, v in axes.items()}, "data": data}
+
+    def case(name, text, about, outputs, params=None):
+        path = _yaml(out, f"{name}.gulfo-analysis.yaml", text)
+        exp = out.json(f"{name}.json", {"outputs": outputs})
+        kw = {"params": params} if params else {}
+        out.case(name=name, kind="analysis", path=path, about=about, expect=exp, **kw)
+
+    full = ["entry", "year", "y", "x"]
+    # calculate: alignment on the shared catalog, three-valued where, coalesce, the inferred
+    # nearest method, and exact mean and max levels built from level 0
+    c4 = c[:, None]
+    cond_ok = c_ok[:, None] & np.ones_like(d_ok)
+    cond = cond_ok & (c4 >= 3)
+    h = np.where(cond, d * 2 - 1, 0.0)
+    h_ok = np.where(cond, d_ok, True)
+    k = np.where(c_ok, c, 9) * 10 + 1
+    case("analysis_calculate", """
+gulfo_analysis: 1
+inputs:
+  d: {href: analysis_in.gulfo, array: depth}
+  c: {href: analysis_in.gulfo, array: cls}
+steps:
+  - calculate: "where(c >= 3, d * 2 - 1, 0)"
+    as: h
+  - calculate: "coalesce(c, 9) * 10 + 1"
+    as: k
+outputs:
+  h: {from: h, overview: mean}
+  m: {from: h, overview: max}
+  k: {from: k, dtype: int16, fill: -1}
+""", "calculate over two aligned inputs: missing values, where, coalesce, casts, exact overview levels", {
+        "h": output("analysis_calculate.h", h, h_ok, "mean", np.nan, ACATALOG, {"year": AYEARS}, full),
+        "m": output("analysis_calculate.m", h, h_ok, "max", np.nan, ACATALOG, {"year": AYEARS}, full),
+        "k": output("analysis_calculate.k", k.astype(np.int16), np.ones_like(c_ok), "nearest", -1, ACATALOG, {},
+                    ["entry", "y", "x"]),
+    })
+
+    # reduce: a mean over runs by scenario (in entry order, skipping missing values), then the
+    # max along the year axis
+    groups = []
+    for sc in ("a", "b"):
+        idx = [i for i, s in enumerate(ACATALOG["scenario"]) if s == sc]
+        total = np.zeros(d.shape[1:])
+        n = np.zeros(d.shape[1:])
+        for i in idx:
+            total = total + np.where(d_ok[i], d[i], 0.0)
+            n = n + d_ok[i]
+        with np.errstate(invalid="ignore", divide="ignore"):
+            groups.append(np.where(n > 0, total / n, np.nan))
+    mean = np.stack(groups)
+    r = np.where(np.isnan(mean), -np.inf, mean).max(axis=1)
+    r_ok = ~np.isnan(mean).all(axis=1)
+    r = np.where(r_ok, r, np.nan)
+    case("analysis_reduce", """
+gulfo_analysis: 1
+inputs:
+  d: {href: analysis_in.gulfo, array: depth}
+steps:
+  - reduce: {by: [scenario], aggregate: mean}
+  - reduce: {axis: year, aggregate: max}
+outputs:
+  r: {overview: max}
+""", "reduce over entries by a catalog column, then along an axis", {
+        "r": output("analysis_reduce.r", r, r_ok, "max", np.nan, {"scenario": ["a", "b"]}, {}, ["entry", "y", "x"]),
+    })
+
+    # select with parameters, then mask: a value parameter as a selector, a float parameter in
+    # an expression, and a nearest overview built from level 0
+    sel = d[2:, 1:]
+    sel_ok = d_ok[2:, 1:] & (sel > 1.5)
+    case("analysis_params", """
+gulfo_analysis: 1
+params:
+  s: {type: value, of: d.scenario}
+  t: {type: float, default: 1.0}
+inputs:
+  d: {href: analysis_in.gulfo, array: depth}
+steps:
+  - select: {scenario: $s, year: {min: 2030}}
+  - mask: "value > $t"
+outputs:
+  v: {dtype: float32, overview: nearest}
+""", "parameters in a selector and an expression; select and mask", {
+        "v": output("analysis_params.v", sel.astype(np.float32), sel_ok, "nearest", np.nan, {"run": [1, 2]},
+                    {"year": AYEARS[1:]}, full),
+    }, params={"s": "b", "t": 1.5})
+
+    # project to the domain (a 1x1 regular grid): a count of cells, as an int64 sum
+    n = np.where(c_ok & (c >= 3), 1, 0).sum(axis=(1, 2)).astype(np.int64)[:, None, None]
+    case("analysis_domain", """
+gulfo_analysis: 1
+inputs:
+  c: {href: analysis_in.gulfo, array: cls}
+steps:
+  - calculate: "where(c >= 3, 1, 0)"
+  - project: {to: domain, method: sum}
+outputs:
+  n: {}
+""", "project to the domain: an integer sum over every cell", {
+        "n": {"dtype": "int64", "dims": ["entry", "y", "x"], "fill_value": str(np.iinfo(np.int64).min), "overview": "nearest", "levels": 0,
+              "catalog": {k: col(v) for k, v in ACATALOG.items()}, "axes": {},
+              "data": [out.npy("analysis_domain.n.L0.npy", n)]},
+    })
+
+    for name, steps, about in [
+        ("analysis_undefined", '  - calculate: "d + nope"', "an undefined name"),
+        ("analysis_types", "  - calculate: \"d + 'x'\"", "arithmetic on a string"),
+        ("analysis_no_match", "  - select: {scenario: zzz}", "a scalar selector that matches no entry"),
+    ]:
+        path = _yaml(out, f"{name}.gulfo-analysis.yaml",
+                     f"gulfo_analysis: 1\ninputs:\n  d: {{href: analysis_in.gulfo, array: depth}}\nsteps:\n{steps}\n")
+        out.case(name=name, kind="analysis_error", path=path, about=f"rejected when built: {about}")
+
+
 def build(root):
     global gulfo, pl
     import polars as pl
@@ -747,6 +961,7 @@ def build(root):
     collections(out, rng)
     journals(out, rng)
     streams(out, rng)
+    analyses(out, rng)
     out.finish()
 
 
@@ -841,6 +1056,8 @@ def check(root) -> list[str]:
                             fails.append(f"{name}: data")
                     if not os.path.exists(C.journal_path(q)) or before != (sha256(q), sha256(C.journal_path(q))):
                         fails.append(f"{name}: the reader changed the file or the journal")
+                elif kind in ("analysis", "analysis_error"):
+                    pass  # the reference reader implements the format, not analyses
                 else:
                     fails.append(f"{name}: unknown case kind {kind!r}")
             except Exception as e:  # noqa: BLE001

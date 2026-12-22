@@ -139,3 +139,25 @@ def test_journal(case, tmp_path):
     with gulfo.open(q, "a") as f:  # a writer replays or deletes it
         assert not jp.exists()
         _same(f["v"].read().data, np.load(ROOT / case["data"]))
+
+
+@pytest.mark.parametrize("case", _case("analysis"))
+def test_analysis(case):
+    want = json.loads((ROOT / case["expect"]).read_text(encoding="utf-8"))["outputs"]
+    a = gulfo.open_analysis(ROOT / case["path"], params=case.get("params"), grids=_grids(case))
+    assert sorted(a.outputs) == sorted(want)
+    for name, w in want.items():
+        o = a[name]
+        assert str(o.dtype) == w["dtype"] and list(o.dims) == w["dims"]
+        assert o.meta["fill_value"] == w["fill_value"]
+        assert o.overview == w["overview"] and o.levels == w["levels"]
+        assert _table_json(a._native.catalog(name)) == w["catalog"]
+        assert {x: _column_json(a._native.axis(name, x)) for x in o.axis_names} == w["axes"]
+        for lv, rel in enumerate(w["data"]):
+            _same(o.read(level=lv).data, np.load(ROOT / rel))
+
+
+@pytest.mark.parametrize("case", _case("analysis_error"))
+def test_analysis_error(case):
+    with pytest.raises(gulfo.AnalysisError):
+        gulfo.open_analysis(ROOT / case["path"], params=case.get("params"), grids=_grids(case))

@@ -1,0 +1,8 @@
+gulfo_analysis: 1
+inputs:
+  c: {href: analysis_in.gulfo, array: cls}
+steps:
+  - calculate: "where(c >= 3, 1, 0)"
+  - project: {to: domain, method: sum}
+outputs:
+  n: {}

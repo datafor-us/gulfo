@@ -479,6 +479,64 @@ fn check_journal(case: &Value, fails: &mut Vec<String>) {
     std::fs::remove_dir_all(&tmp).unwrap();
 }
 
+// --- analyses (ANALYSIS.md) -------------------------------------------------------------------
+
+#[cfg(feature = "analysis")]
+fn open_analysis(case: &Value) -> gulfo::Result<gulfo::analysis::plan::Analysis> {
+    let path = root().join(case["path"].as_str().unwrap());
+    let params = case.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+    let paths = gulfo::analysis::plan::Paths::new(path.parent().unwrap().to_path_buf(), Arc::new(Grids::new(grids_of(case))), None);
+    paths.analysis(&path, &params)
+}
+
+#[cfg(feature = "analysis")]
+fn check_analysis(case: &Value, fails: &mut Vec<String>) {
+    let name = case["name"].as_str().unwrap();
+    let mut want: Value = serde_json::from_str(&std::fs::read_to_string(root().join(case["expect"].as_str().unwrap())).unwrap()).unwrap();
+    let a = match open_analysis(case) {
+        Ok(a) => a,
+        Err(e) => return fails.push(format!("{name}: build: {e}")),
+    };
+    let mut outputs = Map::new();
+    for o in &a.outputs {
+        let s = a.schema(&o.name).unwrap();
+        let mut dims = vec![json!("entry")];
+        dims.extend(s.axes.iter().map(|x| json!(x.name)));
+        dims.extend(s.grid.spatial_dims().iter().map(|d| json!(d)));
+        let axes: Map<String, Value> = s.axes.iter().map(|x| (x.name.clone(), column_json(&x.values))).collect();
+        outputs.insert(
+            o.name.clone(),
+            json!({
+                "dtype": s.dtype.name(), "dims": dims, "fill_value": s.fill.map(|f| f.to_json()),
+                "overview": s.overview, "levels": s.levels, "catalog": table_json(&s.catalog), "axes": axes,
+            }),
+        );
+        let Some(wo) = want["outputs"].get_mut(&o.name).and_then(Value::as_object_mut) else { continue };
+        let data = wo.remove("data").unwrap();
+        for (lv, rel) in data.as_array().unwrap().iter().enumerate() {
+            match a.read(&o.name, lv) {
+                Ok(d) => {
+                    if let Err(e) = same(&d, &root().join(rel.as_str().unwrap())) {
+                        fails.push(format!("{name}: {} level {lv} data: {e}", o.name));
+                    }
+                }
+                Err(e) => fails.push(format!("{name}: {} level {lv} read: {e}", o.name)),
+            }
+        }
+    }
+    let got = json!({"outputs": outputs});
+    if let Some(d) = json_diff(&got, &want, name) {
+        fails.push(format!("analysis metadata differs: {d}"));
+    }
+}
+
+#[cfg(feature = "analysis")]
+fn check_analysis_error(case: &Value, fails: &mut Vec<String>) {
+    if open_analysis(case).is_ok() {
+        fails.push(format!("{}: built without an error", case["name"]));
+    }
+}
+
 #[test]
 fn conformance() {
     let doc: Value = serde_json::from_str(&std::fs::read_to_string(root().join("cases.json")).unwrap()).unwrap();
@@ -492,6 +550,12 @@ fn conformance() {
             "collection_stale" => check_collection_stale(case, &mut fails),
             "error" => check_error(case, &mut fails),
             "journal" => check_journal(case, &mut fails),
+            #[cfg(feature = "analysis")]
+            "analysis" => check_analysis(case, &mut fails),
+            #[cfg(feature = "analysis")]
+            "analysis_error" => check_analysis_error(case, &mut fails),
+            #[cfg(not(feature = "analysis"))]
+            "analysis" | "analysis_error" => n -= 1,
             k => fails.push(format!("{}: unknown case kind {k:?}", case["name"])),
         }
     }

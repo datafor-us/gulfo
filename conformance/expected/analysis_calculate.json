@@ -1,0 +1,135 @@
+{
+ "outputs": {
+  "h": {
+   "dtype": "float64",
+   "dims": [
+    "entry",
+    "year",
+    "y",
+    "x"
+   ],
+   "fill_value": "NaN",
+   "overview": "mean",
+   "levels": 2,
+   "catalog": {
+    "scenario": {
+     "type": "string",
+     "values": [
+      "a",
+      "a",
+      "b",
+      "b"
+     ]
+    },
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2,
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {
+    "year": {
+     "type": "int64",
+     "values": [
+      2020,
+      2030,
+      2040
+     ]
+    }
+   },
+   "data": [
+    "expected/analysis_calculate.h.L0.npy",
+    "expected/analysis_calculate.h.L1.npy",
+    "expected/analysis_calculate.h.L2.npy"
+   ]
+  },
+  "m": {
+   "dtype": "float64",
+   "dims": [
+    "entry",
+    "year",
+    "y",
+    "x"
+   ],
+   "fill_value": "NaN",
+   "overview": "max",
+   "levels": 2,
+   "catalog": {
+    "scenario": {
+     "type": "string",
+     "values": [
+      "a",
+      "a",
+      "b",
+      "b"
+     ]
+    },
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2,
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {
+    "year": {
+     "type": "int64",
+     "values": [
+      2020,
+      2030,
+      2040
+     ]
+    }
+   },
+   "data": [
+    "expected/analysis_calculate.m.L0.npy",
+    "expected/analysis_calculate.m.L1.npy",
+    "expected/analysis_calculate.m.L2.npy"
+   ]
+  },
+  "k": {
+   "dtype": "int16",
+   "dims": [
+    "entry",
+    "y",
+    "x"
+   ],
+   "fill_value": -1,
+   "overview": "nearest",
+   "levels": 2,
+   "catalog": {
+    "scenario": {
+     "type": "string",
+     "values": [
+      "a",
+      "a",
+      "b",
+      "b"
+     ]
+    },
+    "run": {
+     "type": "int64",
+     "values": [
+      1,
+      2,
+      1,
+      2
+     ]
+    }
+   },
+   "axes": {},
+   "data": [
+    "expected/analysis_calculate.k.L0.npy",
+    "expected/analysis_calculate.k.L1.npy",
+    "expected/analysis_calculate.k.L2.npy"
+   ]
+  }
+ }
+}

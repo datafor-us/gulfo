@@ -579,7 +579,14 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
         }
         b.current = Some(n);
     }
-    let mut outputs = Vec::new();
+    // the fallback overview method: the first input's stored method (ANALYSIS §10), read
+    // before outputs set the methods of the nodes they read
+    let input_method = b.nodes.iter().find_map(|x| match x.op {
+        NodeOp::Input { .. } => x.schema.overview.as_deref().and_then(|m| Method::parse(m).ok()),
+        _ => None,
+    });
+    let built: Vec<Schema> = b.nodes.iter().map(|x| x.schema.clone()).collect();
+    let mut outputs: Vec<Output> = Vec::new();
     for (name, o) in &doc.outputs {
         let at = format!("/outputs/{name}");
         let r: Result<Output> = (|| {
@@ -587,26 +594,27 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
                 Some(f) => *b.names.get(f).ok_or_else(|| err(format!("no input or step named {f:?}")))?,
                 None => b.current.ok_or_else(|| err("there is no current value: give \"from\""))?,
             };
+            // an output sets its method, levels, attrs and chunks on the node it reads, so
+            // outputs reading one node read it through a selection of everything
+            let mut passthrough = matches!(b.nodes[n].op, NodeOp::Input { .. } | NodeOp::Select { .. });
+            if outputs.iter().any(|x| x.node == n) {
+                n = b.identity_select(n, built[n].clone(), &format!("output {name:?}"));
+            }
             if let Some(dt) = &o.dtype {
                 n = b.cast(
                     n,
                     &CastSpec { of: None, dtype: dt.clone(), fill: o.fill.clone(), saturate: o.saturate },
                     &format!("output {name:?}"),
                 )?;
+                passthrough = false;
             }
-            let passthrough = matches!(b.nodes[n].op, NodeOp::Input { .. } | NodeOp::Select { .. });
             let (exact, fast) = (b.nodes[n].exact.clone(), b.nodes[n].fast);
             let method = match &o.overview {
                 Some(m) => Method::parse(m)?,
                 None => [Method::Nearest, Method::Mode, Method::Min, Method::Max]
                     .into_iter()
                     .find(|m| exact.contains(m))
-                    .or_else(|| {
-                        b.nodes.iter().find_map(|x| match x.op {
-                            NodeOp::Input { .. } => x.schema.overview.as_deref().and_then(|m| Method::parse(m).ok()),
-                            _ => None,
-                        })
-                    })
+                    .or(input_method)
                     .unwrap_or(Method::Nearest),
             };
             let s = &mut b.nodes[n].schema;
@@ -880,6 +888,13 @@ impl Builder<'_> {
         let fast = schema.levels;
         self.nodes.push(Node { op, schema, exact, fast, label: label.to_string() });
         self.nodes.len() - 1
+    }
+
+    /// A node that reads all of node `src`.
+    fn identity_select(&mut self, src: usize, schema: Schema, label: &str) -> usize {
+        let entries = (0..schema.catalog.rows).collect();
+        let axes = schema.axes.iter().map(|a| AxisSel::Keep((0..a.len()).collect())).collect();
+        self.add(NodeOp::Select { src, entries, axes, cells: None }, schema, label)
     }
 
     /// A string that may name a parameter (`$name`) or hold templates (`${path}`).

@@ -266,7 +266,7 @@
    "journal": "files/journal_truncated.gulfo.gulfo-journal",
    "about": "an in-place compaction that crashed after truncating the file, before copying the journal's tail back. A reader reads the file through the journal and changes neither; a writer replays it (work on a copy), after which the journal is gone and the file has the given SHA-256 (§4.3)",
    "journal_valid": true,
-   "sha256_after": "3d4af4d94102c0c284c385c95cc0daf7bea779286c0eca16e3dd808f62cb2f76",
+   "sha256_after": "9567143b85f9c7e8f854df8dc5d32cbffb53ebce58bf9bbec6c51098d7897dc3",
    "data": "expected/journal.v.L0.npy"
   },
   {
@@ -276,7 +276,7 @@
    "journal": "files/journal_corrupt.gulfo.gulfo-journal",
    "about": "a journal whose CRC doesn't check, so the compaction never modified the file. A reader ignores it and reads the file as it is; a writer deletes it (§4.3)",
    "journal_valid": false,
-   "sha256_after": "12b42931eebfa60d55ecd93a1534e1d39c68f0e33d784e5cfd5219a69b8b7212",
+   "sha256_after": "da48fca41d9ca9f5fae1744071cd8111659faff418612821b6354285f859408b",
    "data": "expected/journal.v.L0.npy"
   },
   {
@@ -306,6 +306,56 @@
    "path": "files/stream_uncommitted.gulfo",
    "stage": "open",
    "about": "stream.gulfo cut off before its first FOOT: a zero footer pointer and no commit point, so there is nothing to read (§2.1)"
+  },
+  {
+   "name": "analysis_calculate",
+   "kind": "analysis",
+   "path": "files/analysis_calculate.gulfo-analysis.yaml",
+   "about": "calculate over two aligned inputs: missing values, where, coalesce, casts, exact overview levels",
+   "expect": "expected/analysis_calculate.json"
+  },
+  {
+   "name": "analysis_reduce",
+   "kind": "analysis",
+   "path": "files/analysis_reduce.gulfo-analysis.yaml",
+   "about": "reduce over entries by a catalog column, then along an axis",
+   "expect": "expected/analysis_reduce.json"
+  },
+  {
+   "name": "analysis_params",
+   "kind": "analysis",
+   "path": "files/analysis_params.gulfo-analysis.yaml",
+   "about": "parameters in a selector and an expression; select and mask",
+   "expect": "expected/analysis_params.json",
+   "params": {
+    "s": "b",
+    "t": 1.5
+   }
+  },
+  {
+   "name": "analysis_domain",
+   "kind": "analysis",
+   "path": "files/analysis_domain.gulfo-analysis.yaml",
+   "about": "project to the domain: an integer sum over every cell",
+   "expect": "expected/analysis_domain.json"
+  },
+  {
+   "name": "analysis_undefined",
+   "kind": "analysis_error",
+   "path": "files/analysis_undefined.gulfo-analysis.yaml",
+   "about": "rejected when built: an undefined name"
+  },
+  {
+   "name": "analysis_types",
+   "kind": "analysis_error",
+   "path": "files/analysis_types.gulfo-analysis.yaml",
+   "about": "rejected when built: arithmetic on a string"
+  },
+  {
+   "name": "analysis_no_match",
+   "kind": "analysis_error",
+   "path": "files/analysis_no_match.gulfo-analysis.yaml",
+   "about": "rejected when built: a scalar selector that matches no entry"
   }
  ]
 }
