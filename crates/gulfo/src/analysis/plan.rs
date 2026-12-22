@@ -20,6 +20,7 @@ use super::doc::{self, Align, Calc, CastSpec, Document, InputSpec, Op, SelVal, S
 use super::err;
 use super::eval::{self, Leaf, Program, Scope};
 use super::expr::{self, Expr, Lit, Name, SelCond, Selector};
+use super::reduce::{Agg, Reduction};
 use super::value::{Arr, Col, Ty};
 
 // ---------------------------------------------------------------------------------------
@@ -224,6 +225,7 @@ pub enum NodeOp {
     Select { src: usize, entries: Vec<usize>, axes: Vec<AxisSel>, cells: Option<CellSel> },
     Calc { operands: Vec<OperandMap>, leaves: Vec<LeafSrc>, prog: Program },
     Cast { src: usize, saturate: bool },
+    Reduce { src: usize, how: Reduction, agg: Agg, weights: Option<Vec<f64>>, min_count: u64 },
 }
 
 pub struct Node {
@@ -412,9 +414,11 @@ fn key_expr(col: &str, v: &SelVal) -> Result<Option<String>> {
 }
 
 /// A scope of named columns, for predicates over a catalog or an axis.
-struct Columns<'a> {
-    cols: Vec<(String, Col)>,
-    params: &'a Map<String, Value>,
+pub(super) struct Columns<'a> {
+    pub cols: Vec<(String, Col)>,
+    pub params: &'a Map<String, Value>,
+    /// Extra columns that functions of this scope (`duration(axis)`) give.
+    pub functions: Vec<(String, String, Col)>,
 }
 
 impl Scope for Columns<'_> {
@@ -429,9 +433,28 @@ impl Scope for Columns<'_> {
     fn param(&self, path: &[String]) -> Result<Lit> {
         param(self.params, path)
     }
+
+    fn function(&mut self, name: &str, args: &[Expr]) -> Result<Option<Leaf>> {
+        let Some(k) = self.functions.iter().position(|(f, a, _)| {
+            f == name && matches!(args, [Expr::Name(n, _)] if n == a)
+        }) else {
+            return Ok(None);
+        };
+        let (_, _, c) = &self.functions[k];
+        let ty = c.arr.ty();
+        let key = format!("{name}({})", self.functions[k].1);
+        let index = match self.cols.iter().position(|(n, _)| *n == key) {
+            Some(i) => i,
+            None => {
+                self.cols.push((key, c.clone()));
+                self.cols.len() - 1
+            }
+        };
+        Ok(Some(Leaf { index, ty }))
+    }
 }
 
-fn param(params: &Map<String, Value>, path: &[String]) -> Result<Lit> {
+pub(super) fn param(params: &Map<String, Value>, path: &[String]) -> Result<Lit> {
     let v = params.get(&path[0]).ok_or_else(|| err(format!("undefined parameter ${}", path[0])))?;
     if path.len() > 1 {
         return Err(err(format!("${{{}}}: dataset parameters are not supported here", path.join("."))));
@@ -444,19 +467,23 @@ fn param(params: &Map<String, Value>, path: &[String]) -> Result<Lit> {
     })
 }
 
+/// An expression over named columns of `n` rows, evaluated row by row.
+pub(super) fn eval_cols(src: &str, mut scope: Columns<'_>, n: usize) -> Result<Col> {
+    let p = eval::bind(&[], src, &mut scope)?;
+    let leaves: Vec<_> = scope.cols.into_iter().map(|(_, c)| super::value::V { shape: vec![c.len()], col: c }).collect();
+    Ok(eval::materialize(eval::eval(&p, &leaves, 1)?, &[n]))
+}
+
 /// Rows where a predicate over named columns is true.
 fn matching(src: &str, cols: Vec<(String, Col)>, n: usize, params: &Map<String, Value>) -> Result<Vec<usize>> {
-    let mut scope = Columns { cols, params };
-    let p = eval::bind(&[], src, &mut scope)?;
-    if p.body.ty != Ty::Bool && p.body.ty != Ty::Null {
-        return Err(err(format!("{src:?} is a {} expression, not a condition", p.body.ty.name())));
+    let r = eval_cols(src, Columns { cols, params, functions: vec![] }, n)?;
+    if !matches!(r.arr, Arr::Bool(_) | Arr::Null(_)) {
+        return Err(err(format!("{src:?} is a {} expression, not a condition", r.arr.ty().name())));
     }
-    let leaves: Vec<_> = scope.cols.into_iter().map(|(_, c)| super::value::V { shape: vec![c.len()], col: c }).collect();
-    let r = eval::materialize(eval::eval(&p, &leaves, 1)?, &[n]);
     Ok((0..n).filter(|&i| r.is_valid(i) && matches!(&r.arr, Arr::Bool(v) if v[i])).collect())
 }
 
-fn catalog_cols(t: &Table) -> Result<Vec<(String, Col)>> {
+pub(super) fn catalog_cols(t: &Table) -> Result<Vec<(String, Col)>> {
     t.columns.iter().filter_map(|c| Ty::of_column(&c.ty).map(|_| Col::from_column(c).map(|x| (c.name.clone(), x)))).collect()
 }
 
@@ -559,7 +586,12 @@ impl Builder<'_> {
                 let n = self.operand(&c.of)?;
                 self.cast(n, c, label)
             }
-            Op::Reduce(_) => Err(err("reduce is not implemented yet")),
+            Op::Reduce(r) => {
+                let src = self.operand(&r.of)?;
+                let (how, agg, weights, schema) = super::reduce::build(&self.nodes[src].schema, r, &self.params)?;
+                let min_count = r.min_count.unwrap_or(0);
+                Ok(self.add(NodeOp::Reduce { src, how, agg, weights, min_count }, schema, label))
+            }
             Op::Project(_) => Err(err("project is not implemented yet")),
         }
     }
@@ -811,7 +843,7 @@ pub fn default_fill(dtype: DType) -> Option<Scalar> {
     })
 }
 
-fn take_axis(a: &Axis, p: &[usize]) -> Axis {
+pub(super) fn take_axis(a: &Axis, p: &[usize]) -> Axis {
     let mut a = a.clone();
     a.values = a.values.take(p);
     a.values_ref = None;

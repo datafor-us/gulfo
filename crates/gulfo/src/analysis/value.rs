@@ -220,6 +220,28 @@ impl Col {
         Col { arr: self.arr.take(idx), valid: self.valid.as_ref().map(|v| idx.iter().map(|&i| v[i]).collect()) }
     }
 
+    /// The values as a table column: int64, float64, bool, string, date32 or timestamp.
+    pub fn to_column(&self, name: &str) -> Column {
+        let (ty, values) = match &self.arr {
+            Arr::Null(n) => (ColType::Null, Values::Null(*n)),
+            Arr::Bool(v) => (ColType::Prim(DType::Bool), Values::Prim(Data::Bool(v.iter().map(|&b| b as u8).collect()))),
+            Arr::Int(v) => (ColType::Prim(DType::Int64), Values::Prim(Data::Int64(v.clone()))),
+            Arr::Float(v) => (ColType::Prim(DType::Float64), Values::Prim(Data::Float64(v.clone()))),
+            Arr::Str(v) => {
+                let lens = v.iter().map(|s| s.len() as i32).collect();
+                let data = v.iter().flat_map(|s| s.bytes()).collect();
+                (ColType::String, Values::Bytes { lens, data })
+            }
+            Arr::Date(v) => (ColType::Date32, Values::Prim(Data::Int32(v.clone()))),
+            Arr::Ts(v, u) => (ColType::Timestamp(u.name().to_string()), Values::Prim(Data::Int64(v.clone()))),
+        };
+        let mut c = Column::new(name, ty, values);
+        if !matches!(self.arr, Arr::Null(_)) {
+            c.validity = self.valid.clone();
+        }
+        c
+    }
+
     /// A stored array's values: missing where they equal `fill` or are NaN. uint64 values
     /// above the int64 range are an error.
     pub fn from_data(data: &Data, fill: Option<Scalar>) -> Result<Col> {

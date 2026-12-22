@@ -267,3 +267,112 @@ outputs: {{o: {{}}}}"
         assert!(e.contains(msg), "{steps}: {e}");
     }
 }
+
+fn reduce(dir: &Path, input: &str, step: &str) -> gulfo::Result<plan::Analysis> {
+    build(
+        dir,
+        &format!(
+            "gulfo_analysis: 1
+inputs:
+  x: {{href: d.gulfo, array: {input}}}
+steps:
+  - reduce: {step}
+outputs:
+  r: {{}}"
+        ),
+    )
+}
+
+#[test]
+fn reduce_entries() {
+    let dir = setup("reduce-entries");
+    let n = H * W;
+    let a = reduce(&dir, "stage", "{by: [], aggregate: mean}").unwrap();
+    let s = a.schema("r").unwrap();
+    assert_eq!((s.dtype, s.shape(0)), (DType::Float64, vec![1, 3, H, W]));
+    assert_eq!(s.catalog.names(), vec!["run"]);
+    let got = f64s(&a.read("r", 0).unwrap());
+    for y in 0..3 {
+        for i in 0..n {
+            assert_eq!(got[y * n + i], (stage(0, y, i) + stage(1, y, i)) / 2.0);
+        }
+    }
+    // over is the complement of by
+    let b = reduce(&dir, "stage", "{over: [scenario], aggregate: max}").unwrap();
+    assert_eq!(f64s(&b.read("r", 0).unwrap()), (0..3 * n).map(|k| stage(1, k / n, k % n)).collect::<Vec<_>>());
+    // weights from a map of catalog values
+    let c = reduce(&dir, "stage", "{by: [], aggregate: mean, weight: {scenario: {low: 1, high: 3}}}").unwrap();
+    let got = f64s(&c.read("r", 0).unwrap());
+    for (k, g) in got.iter().enumerate() {
+        let (y, i) = (k / n, k % n);
+        assert!((g - (stage(0, y, i) + 3.0 * stage(1, y, i)) / 4.0).abs() < 1e-12);
+    }
+    // grouping by a column keeps each group
+    let d = reduce(&dir, "cover", "{by: [scenario], aggregate: count}").unwrap();
+    let s = d.schema("r").unwrap();
+    assert_eq!((s.dtype, s.shape(0)[0]), (DType::Int64, 2));
+    let got = i64s(&d.read("r", 0).unwrap());
+    assert_eq!(got.iter().filter(|&&v| v == 0).count(), 1);
+    assert_eq!(got[3 * n + 5], 0);
+}
+
+#[test]
+fn reduce_axis() {
+    let dir = setup("reduce-axis");
+    let n = H * W;
+    let a = reduce(&dir, "stage", "{axis: year, aggregate: sum}").unwrap();
+    let s = a.schema("r").unwrap();
+    assert_eq!((s.dtype, s.shape(0)), (DType::Float64, vec![2, H, W]));
+    let got = f64s(&a.read("r", 0).unwrap());
+    for e in 0..2 {
+        for i in 0..n {
+            assert_eq!(got[e * n + i], (0..3).map(|y| stage(e, y, i)).sum::<f64>());
+        }
+    }
+    // integer sums stay integers; the missing value is skipped
+    let b = reduce(&dir, "cover", "{axis: year, aggregate: sum}").unwrap();
+    assert_eq!(b.schema("r").unwrap().dtype, DType::Int64);
+    let got = i64s(&b.read("r", 0).unwrap());
+    for e in 0..2 {
+        for i in 0..n {
+            let want: i64 = (0..3).filter(|&y| (e, y, i) != (1, 0, 5)).map(|y| cover(e, y, i)).sum();
+            assert_eq!(got[e * n + i], want);
+        }
+    }
+    // min_count leaves too-sparse sums missing
+    let c = reduce(&dir, "cover", "{axis: year, aggregate: sum, min_count: 3}").unwrap();
+    let fill = c.schema("r").unwrap().fill;
+    let got = c.read("r", 0).unwrap();
+    assert_eq!(Some(got.data.scalar(n + 5)), fill);
+    // binned: the new axis is sorted when its keys increase
+    let d = reduce(&dir, "cover", "{axis: year, to: {name: late, key: year >= 2022}, aggregate: max}").unwrap();
+    let s = d.schema("r").unwrap();
+    assert_eq!((s.dtype, s.shape(0)), (DType::Int8, vec![2, 2, H, W]));
+    assert_eq!(s.axes[0].name, "late");
+    let got = i64s(&d.read("r", 0).unwrap());
+    for e in 0..2 {
+        for i in 0..n {
+            let early = if (e, i) == (1, 5) { -1 } else { cover(e, 0, i) };
+            assert_eq!(got[(e * 2) * n + i], early);
+            assert_eq!(got[(e * 2 + 1) * n + i], cover(e, 1, i).max(cover(e, 2, i)));
+        }
+    }
+    // argmax gives the axis's values
+    let f = reduce(&dir, "stage", "{axis: year, aggregate: argmax}").unwrap();
+    assert_eq!(f.schema("r").unwrap().dtype, DType::Int64);
+    assert!(i64s(&f.read("r", 0).unwrap()).iter().all(|&v| v == 2022));
+}
+
+#[test]
+fn reduce_errors() {
+    let dir = setup("reduce-errors");
+    for (step, msg) in [
+        ("{by: [], aggregate: max, weight: run}", "ignores weights"),
+        ("{by: [], aggregate: argmin}", "give \"axis\""),
+        ("{axis: depth, aggregate: sum}", "no axis"),
+        ("{by: [], aggregate: median}", "median"),
+    ] {
+        let e = reduce(&dir, "stage", step).err().unwrap_or_else(|| panic!("{step} built")).to_string();
+        assert!(e.contains(msg), "{step}: {e}");
+    }
+}

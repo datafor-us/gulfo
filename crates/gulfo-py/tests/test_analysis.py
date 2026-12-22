@@ -157,3 +157,157 @@ def test_errors(data):
                                              "outputs": {"x": {}}}), base=data)
     with pytest.raises(TypeError):
         gulfo.open_analysis()
+
+
+# Reductions (§4.5) over ``r.gulfo``: ``v`` (float64, NaN fill; four entries; a day axis with
+# bounds), ``n`` (int64 near its limits) and ``m`` (int8 with ties for mode).
+RH, RW = 4, 5
+DAYS = [0, 31, 59, 90, 120, 151]
+ENDS = DAYS[1:] + [181]
+CAT = {"scenario": ["low", "low", "high", "high"], "run": [1, 2, 1, 2], "w": [1.0, 2.0, 3.0, 4.0],
+       "site": ["a", "a", "a", "a"]}
+
+
+@pytest.fixture(scope="module")
+def rdata(tmp_path_factory):
+    d = tmp_path_factory.mktemp("reduce")
+    g = gulfo.RegularGrid("EPSG:32615", [10, 0, 500, 0, -10, 900], (RH, RW))
+    v = RNG.random((4, 6, RH, RW)) * 10 - 5
+    v[0, 2] = np.nan
+    v[:, :, 0, 0] = np.nan
+    v[1, :, 1, 1] = np.nan
+    v[1, 3, 1, 1] = 2.5
+    big = np.iinfo(np.int64).max // 2 + 1
+    n = np.full((2, RH, RW), big, np.int64)
+    m = np.array([[1, 2, 2, 1, 3, 3], [4, 4, 1, 1, 1, -1]], np.int8)[:, :, None, None] * np.ones((1, 1, RH, RW), np.int8)
+    with gulfo.create(d / "r.gulfo", g) as f:
+        f.create_array("v", "float64", axes={"day": gulfo.Axis(DAYS, bounds=(DAYS, ENDS))}, chunks=(2, 6, 4, 4),
+                       fill_value=float("nan")).append(CAT, v)
+        f.create_array("n", "int64", chunks=(1, 4, 4), fill_value=0).append({"k": [1, 2]}, n)
+        f.create_array("m", "int8", axes={"day": DAYS}, chunks=(1, 6, 4, 4), fill_value=-1).append({"k": [1, 2]}, m)
+    return d, v, m
+
+
+def _reduce(d, step, array="v"):
+    return gulfo.open_analysis(_yaml(d, f"""
+gulfo_analysis: 1
+inputs:
+  x: {{href: r.gulfo, array: {array}}}
+steps:
+  - reduce: {step}
+outputs:
+  r: {{}}
+"""))["r"]
+
+
+def _close(got, want):
+    np.testing.assert_array_equal(np.isnan(got), np.isnan(want))
+    np.testing.assert_allclose(got[~np.isnan(got)], want[~np.isnan(want)], rtol=1e-12)
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_reduce_entries(rdata):
+    d, v, _ = rdata
+    with np.errstate(all="ignore"):
+        o = _reduce(d, "{by: [scenario], aggregate: mean}")
+        # groups are ordered by first entry; constant columns within groups stay
+        assert o.catalog.columns == ["scenario", "site"]
+        assert o.catalog["scenario"].to_list() == ["low", "high"]
+        _close(o.read().data, np.stack([np.nanmean(v[:2], 0), np.nanmean(v[2:], 0)]))
+        # over reduces its columns and groups by every other one
+        assert _reduce(d, "{over: [scenario], aggregate: sum}").n_entries == 4
+        o = _reduce(d, "{over: [scenario, w], aggregate: sum}")
+        assert o.catalog.columns == ["run", "site"]
+        valid = ~np.isnan(v)
+        want = np.stack([np.nansum(v[[0, 2]], 0), np.nansum(v[[1, 3]], 0)])
+        cnt = np.stack([valid[[0, 2]].sum(0), valid[[1, 3]].sum(0)])
+        _close(o.read().data, np.where(cnt > 0, want, np.nan))
+        # weights from a column, skipping missing values
+        w = np.array(CAT["w"])[:, None, None, None]
+        o = _reduce(d, "{by: [], aggregate: mean, weight: w}")
+        assert o.n_entries == 1
+        want = np.nansum(v * w, 0) / (valid * w).sum(0)
+        _close(o.read().data[0], want)
+        # weights from a map of values; min_count counts valid values, not weight
+        o = _reduce(d, "{by: [], aggregate: sum, weight: {run: {1: 0.5, 2: 2}}, min_count: 3}")
+        w = np.array([0.5, 2, 0.5, 2])[:, None, None, None]
+        want = np.where(valid.sum(0) >= 3, np.nansum(v * w, 0), np.nan)
+        _close(o.read().data[0], want)
+        for agg, fn in [("min", np.nanmin), ("max", np.nanmax)]:
+            _close(_reduce(d, f"{{by: [], aggregate: {agg}}}").read().data[0], fn(v, 0))
+        o = _reduce(d, "{by: [], aggregate: count}")
+        assert o.dtype == np.int64
+        np.testing.assert_array_equal(o.read().data[0], valid.sum(0))
+
+
+def _first_valid(v, axis, last=False):
+    valid = ~np.isnan(v)
+    idx = np.moveaxis(valid, axis, -1)
+    n = idx.shape[-1]
+    pos = (n - 1 - np.argmax(idx[..., ::-1], -1)) if last else np.argmax(idx, -1)
+    got = np.take_along_axis(np.moveaxis(v, axis, -1), pos[..., None], -1)[..., 0]
+    return np.where(idx.any(-1), got, np.nan)
+
+
+@pytest.mark.filterwarnings("ignore::RuntimeWarning")
+def test_reduce_axis(rdata):
+    d, v, _ = rdata
+    days = np.array(DAYS)
+    dur = (np.array(ENDS) - days)[None, :, None, None].astype(float)
+    valid = ~np.isnan(v)
+    with np.errstate(all="ignore"):
+        o = _reduce(d, "{axis: day, aggregate: mean, weight: duration(day)}")
+        assert o.dims == ("entry", "y", "x")
+        _close(o.read().data, np.nansum(v * dur, 1) / (valid * dur).sum(1))
+        _close(_reduce(d, "{axis: day, aggregate: first}").read().data, _first_valid(v, 1))
+        _close(_reduce(d, "{axis: day, aggregate: last}").read().data, _first_valid(v, 1, last=True))
+        for agg, fn in [("argmin", np.nanargmin), ("argmax", np.nanargmax)]:
+            o = _reduce(d, f"{{axis: day, aggregate: {agg}}}")
+            assert o.dtype == np.int64
+            got = o.read().data
+            allnan = ~valid.any(1)
+            want = days[fn(np.where(allnan[:, None], 0, v), 1)]
+            np.testing.assert_array_equal(got[~allnan], want[~allnan])
+            assert (got[allnan] == o.fill_value).all()
+        # binned: a cartesian product of keys, sorted when keys increase; bounds span each bin
+        o = _reduce(d, "{axis: day, to: [{name: late, key: day >= 90}, {name: odd, key: day % 2}], aggregate: max}")
+        assert o.dims == ("entry", "late", "odd", "y", "x")
+        assert list(o.axis("late")) == [False, True] and list(o.axis("odd")) == [0, 1]
+        got = o.read().data
+        for li, late in enumerate([False, True]):
+            for oi in range(2):
+                sel = [p for p, day in enumerate(DAYS) if (day >= 90) == late and day % 2 == oi]
+                want = np.nanmax(v[:, sel], 1) if sel else np.full(got.shape[:1] + got.shape[3:], np.nan)
+                _close(got[:, li, oi], want)
+        # first-appearance order when keys don't increase
+        o = _reduce(d, "{axis: day, to: {name: b, key: '-(day // 60)'}, aggregate: count}")
+        assert list(o.axis("b")) == [0, -1, -2]
+        got = o.read().data
+        for bi, b in enumerate([0, -1, -2]):
+            sel = [p for p, day in enumerate(DAYS) if -(day // 60) == b]
+            np.testing.assert_array_equal(got[:, bi], valid[:, sel].sum(1))
+
+
+def test_reduce_mode_overflow_and_errors(rdata):
+    d, _, m = rdata
+    # ties go to the smaller value; the missing value is skipped
+    o = _reduce(d, "{axis: day, aggregate: mode}", "m")
+    assert o.dtype == np.int8
+    np.testing.assert_array_equal(o.read().data[:, 0, 0], [1, 1])
+    o = _reduce(d, "{axis: day, aggregate: mode, weight: 'day >= 90'}", "m")
+    np.testing.assert_array_equal(o.read().data[:, 0, 0], [3, 1])
+    with pytest.raises(gulfo.AnalysisError, match="overflows"):
+        _reduce(d, "{by: [], aggregate: sum}", "n").read()
+    np.testing.assert_array_equal(_reduce(d, "{by: [], aggregate: mean}", "n").read().data, float(np.iinfo(np.int64).max // 2 + 1))
+    for step, msg in [
+        ("{by: [], aggregate: quantile}", "quantile"),
+        ("{axis: day, aggregate: count_by_value}", "count_by_value"),
+        ("{by: [], aggregate: first, weight: w}", "weights"),
+        ("{axis: day, aggregate: sum, weight: {run: {1: 2}}}", "expression"),
+        ("{axis: day, to: {name: site, key: day}, aggregate: sum}", "already"),
+        ("{by: [nope], aggregate: sum}", "nope"),
+    ]:
+        with pytest.raises(gulfo.AnalysisError, match=msg):
+            _reduce(d, step)
+    with pytest.raises(gulfo.AnalysisError, match="bounds"):
+        _reduce(d, "{axis: day, aggregate: sum, weight: duration(day)}", "m")

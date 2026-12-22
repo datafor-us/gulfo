@@ -32,13 +32,13 @@ impl Region {
         v
     }
 
-    fn shape(&self) -> Vec<usize> {
+    pub(super) fn shape(&self) -> Vec<usize> {
         self.idx().iter().map(Vec::len).collect()
     }
 }
 
 /// Distinct values in order of first appearance, and each value's index among them.
-fn dedup(v: &[usize]) -> (Vec<usize>, Vec<usize>) {
+pub(super) fn dedup(v: &[usize]) -> (Vec<usize>, Vec<usize>) {
     let mut seen: HashMap<usize, usize> = HashMap::new();
     let mut uniq = Vec::new();
     let inv = v
@@ -237,6 +237,7 @@ impl Analysis {
                 let col = eval::cast_col(&v.col, node.schema.dtype, *saturate).map_err(|e| err(format!("{}: {e}", node.label)))?;
                 Ok(V { col, shape: v.shape })
             }
+            NodeOp::Reduce { .. } => super::reduce::eval(self, n, r, level),
         }
     }
 
