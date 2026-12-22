@@ -536,6 +536,25 @@ fn and_valid(a: &Option<Vec<bool>>, b: &Option<Vec<bool>>) -> Option<Vec<bool>> 
     }
 }
 
+/// `f` over two columns of one length, or of which one has a single element.
+fn zip2<A, B, R>(x: &[A], y: &[B], f: impl Fn(&A, &B) -> R) -> Vec<R> {
+    match (x.len(), y.len()) {
+        (1, n) if n != 1 => y.iter().map(|q| f(&x[0], q)).collect(),
+        (n, 1) if n != 1 => x.iter().map(|p| f(p, &y[0])).collect(),
+        _ => x.iter().zip(y).map(|(p, q)| f(p, q)).collect(),
+    }
+}
+
+/// The validity of `n` elements combining `a` and `b`, either of which may have one element.
+fn valid_n(a: &Col, b: &Col, n: usize) -> Option<Vec<bool>> {
+    let one = |c: &Col, other: &Col| if c.is_valid(0) { other.valid.clone() } else { Some(vec![false; n]) };
+    match (a.len(), b.len()) {
+        (1, m) if m != 1 => one(a, b),
+        (m, 1) if m != 1 => one(b, a),
+        _ => and_valid(&a.valid, &b.valid),
+    }
+}
+
 fn overflow() -> crate::Error {
     err("integer overflow")
 }
@@ -867,17 +886,19 @@ impl Ev<'_> {
                 V { col: Col::new(Arr::Bool(ok.iter().map(|&o| o == *neg).collect()), None), shape: v.shape }
             }
             Node::Arith(op, a, b) => {
-                let (a, b, shape) = self.pair(a, b)?;
-                let mut valid = and_valid(&a.valid, &b.valid).unwrap_or_else(|| vec![true; a.len()]);
+                let (a, b, shape) = self.pair_scalar(a, b)?;
+                let n: usize = shape.iter().product();
+                let mut valid = valid_n(&a, &b, n).unwrap_or_else(|| vec![true; n]);
                 let col = match (a.arr, b.arr) {
                     (Arr::Int(x), Arr::Int(y)) => {
-                        let mut out = Vec::with_capacity(x.len());
-                        for i in 0..x.len() {
+                        let (sx, sy) = (x.len() == 1, y.len() == 1);
+                        let mut out = Vec::with_capacity(n);
+                        for i in 0..n {
                             if !valid[i] {
                                 out.push(0);
                                 continue;
                             }
-                            let (p, q) = (x[i], y[i]);
+                            let (p, q) = (x[if sx { 0 } else { i }], y[if sy { 0 } else { i }]);
                             let r = match op {
                                 BinOp::Add => p.checked_add(q).ok_or_else(overflow)?,
                                 BinOp::Sub => p.checked_sub(q).ok_or_else(overflow)?,
@@ -901,56 +922,63 @@ impl Ev<'_> {
                         Col::new(Arr::Int(out), Some(valid))
                     }
                     (Arr::Float(x), Arr::Float(y)) => {
-                        let f: fn(f64, f64) -> f64 = match op {
-                            BinOp::Add => |p, q| p + q,
-                            BinOp::Sub => |p, q| p - q,
-                            BinOp::Mul => |p, q| p * q,
-                            BinOp::Div => |p, q| p / q,
-                            BinOp::FloorDiv => float_floordiv,
-                            BinOp::Mod => float_mod,
+                        let v = match op {
+                            BinOp::Add => zip2(&x, &y, |&p, &q| p + q),
+                            BinOp::Sub => zip2(&x, &y, |&p, &q| p - q),
+                            BinOp::Mul => zip2(&x, &y, |&p, &q| p * q),
+                            BinOp::Div => zip2(&x, &y, |&p, &q| p / q),
+                            BinOp::FloorDiv => zip2(&x, &y, |&p, &q| float_floordiv(p, q)),
+                            BinOp::Mod => zip2(&x, &y, |&p, &q| float_mod(p, q)),
                             _ => unreachable!(),
                         };
-                        float_col(x.iter().zip(&y).map(|(&p, &q)| f(p, q)).collect(), Some(valid))
+                        float_col(v, Some(valid))
                     }
-                    (Arr::Date(x), Arr::Date(y)) => {
-                        Col::new(Arr::Int(x.iter().zip(&y).map(|(&p, &q)| p as i64 - q as i64).collect()), Some(valid))
-                    }
+                    (Arr::Date(x), Arr::Date(y)) => Col::new(Arr::Int(zip2(&x, &y, |&p, &q| p as i64 - q as i64)), Some(valid)),
                     _ => unreachable!(),
                 };
                 V { col, shape }
             }
             Node::Cmp(op, a, b) => {
-                let (a, b, shape) = self.pair(a, b)?;
-                let valid = and_valid(&a.valid, &b.valid);
+                let (a, b, shape) = self.pair_scalar(a, b)?;
+                let n: usize = shape.iter().product();
+                let valid = valid_n(&a, &b, n);
                 use std::cmp::Ordering;
-                fn ords<T>(x: &[T], y: &[T], f: impl Fn(&T, &T) -> Option<Ordering>) -> Vec<Option<Ordering>> {
-                    x.iter().zip(y).map(|(p, q)| f(p, q)).collect()
-                }
-                let o = match (&a.arr, &b.arr) {
-                    (Arr::Bool(x), Arr::Bool(y)) => ords(x, y, |p, q| Some(p.cmp(q))),
-                    (Arr::Int(x), Arr::Int(y)) => ords(x, y, |p, q| Some(p.cmp(q))),
-                    (Arr::Float(x), Arr::Float(y)) => ords(x, y, |p, q| p.partial_cmp(q)),
-                    (Arr::Int(x), Arr::Float(y)) => x.iter().zip(y).map(|(&p, &q)| cmp_int_float(p, q)).collect(),
-                    (Arr::Float(x), Arr::Int(y)) => x.iter().zip(y).map(|(&p, &q)| cmp_int_float(q, p).map(Ordering::reverse)).collect(),
-                    (Arr::Str(x), Arr::Str(y)) => ords(x, y, |p, q| Some(p.as_bytes().cmp(q.as_bytes()))),
-                    (Arr::Date(x), Arr::Date(y)) => ords(x, y, |p, q| Some(p.cmp(q))),
-                    (Arr::Ts(x, _), Arr::Ts(y, _)) => ords(x, y, |p, q| Some(p.cmp(q))),
-                    _ => unreachable!("compare {:?} {:?}", a.arr.ty(), b.arr.ty()),
-                };
-                let r: Vec<bool> = o
-                    .iter()
-                    .map(|o| match o {
-                        None => false,
-                        Some(o) => match op {
+                /// Compare by an ordering (None, for NaN, is false for every operator).
+                fn ords<A, B>(op: BinOp, x: &[A], y: &[B], f: impl Fn(&A, &B) -> Option<Ordering>) -> Vec<bool> {
+                    let t = |o: Option<Ordering>| {
+                        o.is_some_and(|o| match op {
                             BinOp::Eq => o.is_eq(),
                             BinOp::Ne => o.is_ne(),
                             BinOp::Lt => o.is_lt(),
                             BinOp::Le => o.is_le(),
                             BinOp::Gt => o.is_gt(),
                             _ => o.is_ge(),
-                        },
-                    })
-                    .collect();
+                        })
+                    };
+                    zip2(x, y, |p, q| t(f(p, q)))
+                }
+                /// Compare with the operators directly, for types where they agree with `ords`.
+                fn direct<T: PartialOrd>(op: BinOp, x: &[T], y: &[T]) -> Vec<bool> {
+                    match op {
+                        BinOp::Eq => zip2(x, y, |p, q| p == q),
+                        BinOp::Ne => zip2(x, y, |p, q| p.partial_cmp(q).is_some_and(Ordering::is_ne)), // false for NaN, as in `ords`
+                        BinOp::Lt => zip2(x, y, |p, q| p < q),
+                        BinOp::Le => zip2(x, y, |p, q| p <= q),
+                        BinOp::Gt => zip2(x, y, |p, q| p > q),
+                        _ => zip2(x, y, |p, q| p >= q),
+                    }
+                }
+                let r = match (&a.arr, &b.arr) {
+                    (Arr::Bool(x), Arr::Bool(y)) => direct(*op, x, y),
+                    (Arr::Int(x), Arr::Int(y)) => direct(*op, x, y),
+                    (Arr::Float(x), Arr::Float(y)) => direct(*op, x, y),
+                    (Arr::Int(x), Arr::Float(y)) => ords(*op, x, y, |&p, &q| cmp_int_float(p, q)),
+                    (Arr::Float(x), Arr::Int(y)) => ords(*op, x, y, |&p, &q| cmp_int_float(q, p).map(Ordering::reverse)),
+                    (Arr::Str(x), Arr::Str(y)) => ords(*op, x, y, |p, q| Some(p.as_bytes().cmp(q.as_bytes()))),
+                    (Arr::Date(x), Arr::Date(y)) => direct(*op, x, y),
+                    (Arr::Ts(x, _), Arr::Ts(y, _)) => direct(*op, x, y),
+                    _ => unreachable!("compare {:?} {:?}", a.arr.ty(), b.arr.ty()),
+                };
                 V { col: Col::new(Arr::Bool(r), valid), shape }
             }
             Node::And(a, b) | Node::Or(a, b) => {
@@ -1020,8 +1048,15 @@ impl Ev<'_> {
                 if let Some(y) = y {
                     vs.push(self.eval(y)?);
                 }
-                let (cols, shape) = broadcast_all(vs);
+                // the condition at full length, the branches kept as one element if they are
+                let shape = vs.iter().fold(vec![1; vs[0].shape.len()], |s, v| union_shape(&s, &v.shape));
                 let n: usize = shape.iter().product();
+                let cols: Vec<Col> =
+                    vs.into_iter().enumerate().map(|(k, v)| if k > 0 && v.col.len() == 1 { v.col } else { v.broadcast(&shape) }).collect();
+                if let Some(col) = select(&cols, t.ty) {
+                    return Ok(V { col, shape });
+                }
+                let cols: Vec<Col> = cols.into_iter().map(|c| if c.len() == n { c } else { c.repeat(n) }).collect();
                 let Arr::Bool(cv) = &cols[0].arr else { unreachable!() };
                 let pick: Vec<_> = (0..n)
                     .map(|i| {
@@ -1040,6 +1075,14 @@ impl Ev<'_> {
     }
 
     /// Two operands broadcast to one shape.
+    /// Like `pair`, but a one-element side stays one element (see `zip2` and `valid_n`).
+    fn pair_scalar(&self, a: &Typed, b: &Typed) -> Result<(Col, Col, Vec<usize>)> {
+        let (a, b) = (self.eval(a)?, self.eval(b)?);
+        let shape = union_shape(&a.shape, &b.shape);
+        let keep = |v: V| if v.col.len() == 1 { v.col } else { v.broadcast(&shape) };
+        Ok((keep(a), keep(b), shape))
+    }
+
     fn pair(&self, a: &Typed, b: &Typed) -> Result<(Col, Col, Vec<usize>)> {
         let (a, b) = (self.eval(a)?, self.eval(b)?);
         let shape = union_shape(&a.shape, &b.shape);
@@ -1170,6 +1213,41 @@ fn broadcast_all(vs: Vec<V>) -> (Vec<Col>, Vec<usize>) {
     (vs.into_iter().map(|v| v.broadcast(&shape)).collect(), shape)
 }
 
+/// `where(c, x[, y])` over broadcast columns of one numeric or bool type, element by element;
+/// None for other types (strings, dates, a null branch), which `gather_picks` handles.
+fn select(cols: &[Col], ty: Ty) -> Option<Col> {
+    let Arr::Bool(c) = &cols[0].arr else { return None };
+    let n = c.len();
+    let take = |i: usize| cols[0].valid.as_ref().is_none_or(|v| v[i]) && c[i];
+    // a branch may be one element, used for every element
+    fn at<T: Copy>(v: &[T], i: usize) -> T {
+        v[if v.len() == 1 { 0 } else { i }]
+    }
+    let y = cols.get(2);
+    let ok = |c: &Col, i: usize| !matches!(c.arr, Arr::Null(_)) && c.valid.as_ref().is_none_or(|v| at(v, i));
+    let valid: Option<Vec<bool>> = match (&cols[1].valid, y.map(|y| &y.valid)) {
+        (None, Some(None)) => None,
+        _ => Some((0..n).map(|i| if take(i) { ok(&cols[1], i) } else { y.is_some_and(|y| ok(y, i)) }).collect()),
+    };
+    macro_rules! sel {
+        ($var:ident, $zero:expr) => {{
+            let Arr::$var(x) = &cols[1].arr else { return None };
+            match y.map(|y| &y.arr) {
+                Some(Arr::$var(y)) => Arr::$var((0..n).map(|i| if take(i) { at(x, i) } else { at(y, i) }).collect()),
+                None => Arr::$var((0..n).map(|i| if take(i) { at(x, i) } else { $zero }).collect()),
+                _ => return None,
+            }
+        }};
+    }
+    let arr = match ty {
+        Ty::Bool => sel!(Bool, false),
+        Ty::Int => sel!(Int, 0),
+        Ty::Float => sel!(Float, 0.0),
+        _ => return None,
+    };
+    Some(Col::new(arr, valid))
+}
+
 /// For each element, the value at `(column, index)` of `cols`, or missing for None.
 fn gather_picks(cols: &[Col], pick: &[Option<(usize, usize)>], ty: Ty) -> Col {
     let n = pick.len();
@@ -1298,6 +1376,27 @@ mod tests {
         assert_eq!(opt_i(&run("x - 1", vec![("x", big)]).unwrap()), [None, Some(0)]);
         assert_eq!(opt_f(&run("sqrt(x)", vec![("x", floats(&[4.0, -1.0]))]).unwrap()), [Some(2.0), None]);
         assert_eq!(opt_f(&run("x * $t", vec![("x", floats(&[4.0, -1.0]))]).unwrap()), [Some(2.0), Some(-0.5)]);
+    }
+
+    #[test]
+    fn one_element_operands() {
+        // a one-element column broadcasts without being expanded first
+        let x = || ints(&[Some(1), None, Some(3)]);
+        let s = |v: Option<i64>| ints(&[v]);
+        assert_eq!(opt_i(&run("x + s", vec![("x", x()), ("s", s(Some(2)))]).unwrap()), [Some(3), None, Some(5)]);
+        assert_eq!(opt_i(&run("s - x", vec![("x", x()), ("s", s(Some(2)))]).unwrap()), [Some(1), None, Some(-1)]);
+        assert_eq!(opt_i(&run("x + s", vec![("x", x()), ("s", s(None))]).unwrap()), [None, None, None]);
+        assert_eq!(opt_b(&run("x < s", vec![("x", x()), ("s", s(Some(2)))]).unwrap()), [Some(true), None, Some(false)]);
+        assert_eq!(opt_b(&run("s >= x", vec![("x", x()), ("s", s(None))]).unwrap()), [None, None, None]);
+        assert_eq!(opt_i(&run("where(x > 1, s, 0)", vec![("x", x()), ("s", s(Some(9)))]).unwrap()), [Some(0), Some(0), Some(9)]);
+        assert_eq!(opt_i(&run("where(x > 1, s, 0)", vec![("x", x()), ("s", s(None))]).unwrap()), [Some(0), Some(0), None]);
+        assert_eq!(opt_i(&run("where(x > 1, 5)", vec![("x", x())]).unwrap()), [None, None, Some(5)]);
+        // NaN compares false under every operator, != included
+        let f = || floats(&[f64::NAN, 1.0]);
+        assert_eq!(opt_b(&run("x != 1.0", vec![("x", f())]).unwrap())[1], Some(false));
+        let ne = run("x != x", vec![("x", f())]).unwrap();
+        assert_eq!(opt_b(&ne)[1], Some(false));
+        assert!(matches!(&ne.arr, Arr::Bool(v) if !v[0]));
     }
 
     #[test]

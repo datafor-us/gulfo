@@ -160,6 +160,40 @@ x = gulfo.Crosswalk.resample(fine, coarse)                        # two open fil
 
 Building irregular grids, cell geometries (`f.grid.geometries()`) and writing crosswalks need shapely; install `gulfo[geo]`, which also brings pyproj for comparing CRSs and for the WGS84 boxes in libraries.
 
+### Analyses
+
+An analysis file (ANALYSIS.md) derives arrays from Gulfo datasets through a pipeline of steps: expressions, selections, reductions over catalog columns or axes, and projections to another grid. Its outputs are read like arrays, and a read computes only the selection it asks for:
+
+```python
+a = gulfo.open_analysis(text="""
+gulfo_analysis: 1
+inputs:
+  depth: {href: depth.gulfo, array: depth}
+steps:
+  - calculate: "depth > 1"
+  - reduce: {by: [scenario], aggregate: mean}
+outputs:
+  exceedance: {overview: mean}
+""", base="runs/")
+p = a["exceedance"].read(scenario="s2", window=(0, 512, 0, 512))   # computed on read
+q = a["exceedance"].read(level=2, prefer="speed")                    # from the inputs' overviews
+a.materialize("exceedance.gulfo")                                     # exact overviews; later reads use it
+```
+
+`benchmarks/analysis_figures.py` compares the engine with the same computation in NumPy on full reads, and in Polars on a frame built beforehand with one row per valid value. The dataset is a synthetic float32 depth on a 1024×1024 masked raster (about 70% of cells inside the mask), with 16 entries (4 scenarios × 4 runs) and 5 years: 335 MB, chunks `(1, 5, 256, 256)`. The engine and NumPy columns include reading and decoding; the Polars column doesn't. On 12 cores, best of 5:
+
+| Analysis | Engine | NumPy | Polars (long) |
+|---|---:|---:|---:|
+| calculate: `where(depth > 0.3, depth * 3.2808, 0)` | 1.43 s | 0.80 s | 0.58 s |
+| reduce: mean over the runs of each scenario | 0.81 s | 0.77 s | 2.63 s |
+| probability: fraction of runs with depth > 1 | 1.06 s | 0.92 s | 2.56 s |
+| domain: cells with depth > 1, per entry and year | 0.89 s | 0.31 s | 0.15 s |
+| probability, 128×128 window | 59 ms | 57 ms | 49 ms |
+| probability, overview level 2, `prefer="speed"` | 84 ms | 58 ms | |
+| probability, overview level 2, exact | 1.21 s | | |
+
+Materializing the probability with its overviews took 2.1 s; an exact level 2 read from the result then took 8 ms. The engine evaluates in blocks, with missing values tracked per element, and writes full-size intermediates for each operation, so it is slower than NumPy on whole-array calculations and faster than a long frame on reductions. Selections read only the chunks they need.
+
 ### Remote reading
 
 `gulfo.open` and `gulfo.open_collection` accept `http(s)://` URLs and read them with HTTP range requests:

@@ -216,6 +216,47 @@ impl Col {
         }
     }
 
+    /// A one-element column repeated `n` times.
+    pub fn repeat(&self, n: usize) -> Col {
+        fn r<T: Clone>(v: &[T], n: usize) -> Vec<T> {
+            vec![v[0].clone(); n]
+        }
+        let arr = match &self.arr {
+            Arr::Null(_) => Arr::Null(n),
+            Arr::Bool(v) => Arr::Bool(r(v, n)),
+            Arr::Int(v) => Arr::Int(r(v, n)),
+            Arr::Float(v) => Arr::Float(r(v, n)),
+            Arr::Str(v) => Arr::Str(r(v, n)),
+            Arr::Date(v) => Arr::Date(r(v, n)),
+            Arr::Ts(v, u) => Arr::Ts(r(v, n), *u),
+        };
+        Col { arr, valid: self.valid.as_ref().map(|v| r(v, n)) }
+    }
+
+    /// `other`'s elements after this column's; None if their types differ.
+    pub fn append(self, other: Col) -> Option<Col> {
+        let (n, m) = (self.len(), other.len());
+        let valid = match (&self.valid, &other.valid) {
+            (None, None) if !matches!(self.arr, Arr::Null(_)) && !matches!(other.arr, Arr::Null(_)) => None,
+            _ => Some([self.validity(), other.validity()].concat()),
+        };
+        fn cat<T>(mut a: Vec<T>, b: Vec<T>) -> Vec<T> {
+            a.extend(b);
+            a
+        }
+        let arr = match (self.arr, other.arr) {
+            (Arr::Null(_), Arr::Null(_)) => Arr::Null(n + m),
+            (Arr::Bool(a), Arr::Bool(b)) => Arr::Bool(cat(a, b)),
+            (Arr::Int(a), Arr::Int(b)) => Arr::Int(cat(a, b)),
+            (Arr::Float(a), Arr::Float(b)) => Arr::Float(cat(a, b)),
+            (Arr::Str(a), Arr::Str(b)) => Arr::Str(cat(a, b)),
+            (Arr::Date(a), Arr::Date(b)) => Arr::Date(cat(a, b)),
+            (Arr::Ts(a, u), Arr::Ts(b, w)) if u == w => Arr::Ts(cat(a, b), u),
+            _ => return None,
+        };
+        Some(Col::new(arr, valid))
+    }
+
     pub fn take(&self, idx: &[usize]) -> Col {
         Col { arr: self.arr.take(idx), valid: self.valid.as_ref().map(|v| idx.iter().map(|&i| v[i]).collect()) }
     }
@@ -356,6 +397,9 @@ impl V {
     pub fn broadcast(self, to: &[usize]) -> Col {
         if self.shape == to {
             return self.col;
+        }
+        if self.col.len() == 1 {
+            return self.col.repeat(to.iter().product());
         }
         let idx = broadcast_index(&self.shape, to);
         self.col.take(&idx)

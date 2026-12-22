@@ -14,7 +14,7 @@ use super::err;
 use super::exec::Region;
 use super::plan::{Analysis, NodeOp, Schema, default_fill};
 use super::reduce::{Acc, Agg, Src, is_valid};
-use super::value::V;
+use super::value::{Col, V};
 
 /// Elements of source values a projection reads at a time (at least one entry).
 const BATCH: usize = 1 << 22;
@@ -221,8 +221,8 @@ pub(super) fn eval(a: &Analysis, n: usize, r: &Region) -> Result<V> {
     let shape = r.shape();
     let total: usize = shape.iter().product();
     let float = ss.dtype.is_float();
-    let mut acc = Acc::new(proj.agg, float, proj.int_sum, total);
-    if n_src > 0 && per_entry > 0 && n_t > 0 {
+    let finish = |acc: Acc| acc.finish(node.schema.dtype, 0, None).map_err(|e| err(format!("{}: {e}", node.label)));
+    let mut col = if n_src > 0 && per_entry > 0 && n_t > 0 {
         let batch = (BATCH / (per_entry * n_src)).max(1);
         // each target's pairs as (place in the source region, weight)
         let pl: Vec<Vec<(usize, f64)>> = tcells
@@ -240,24 +240,41 @@ pub(super) fn eval(a: &Analysis, n: usize, r: &Region) -> Result<V> {
                     .collect()
             })
             .collect();
-        for (b, entries) in r.entries.chunks(batch).enumerate() {
-            let sr = Region { entries: entries.to_vec(), axes: r.axes.clone(), spatial: spatial.clone() };
-            let v = a.eval_node(*src, &sr, 0)?;
-            let s = Src::of(&v.col);
-            let row0 = b * batch * per_entry;
-            for l in 0..entries.len() * per_entry {
-                let (bi, bo) = (l * n_src, (row0 + l) * n_t);
-                for (k, ps) in pl.iter().enumerate() {
-                    for &(i, w) in ps {
-                        if is_valid(&v.col, &s, bi + i) {
-                            acc.fold(bo + k, &s, bi + i, w, 0)?;
+        // batches of entries are independent: each folds into its own rows
+        let mut out: Option<Col> = None;
+        crate::pool::ordered(
+            crate::pool::lanes(crate::pool::default_workers(), None, 0),
+            |entries: &[usize]| -> Result<Col> {
+                let sr = Region { entries: entries.to_vec(), axes: r.axes.clone(), spatial: spatial.clone() };
+                let v = a.eval_node(*src, &sr, 0)?;
+                let s = Src::of(&v.col);
+                let rows = entries.len() * per_entry;
+                let mut acc = Acc::new(proj.agg, float, proj.int_sum, rows * n_t);
+                for l in 0..rows {
+                    let (bi, bo) = (l * n_src, l * n_t);
+                    for (k, ps) in pl.iter().enumerate() {
+                        for &(i, w) in ps {
+                            if is_valid(&v.col, &s, bi + i) {
+                                acc.fold(bo + k, &s, bi + i, w, 0)?;
+                            }
                         }
                     }
                 }
-            }
-        }
-    }
-    let mut col = acc.finish(node.schema.dtype, 0, None).map_err(|e| err(format!("{}: {e}", node.label)))?;
+                finish(acc)
+            },
+            |c: Col| {
+                out = Some(match out.take() {
+                    None => c,
+                    Some(o) => o.append(c).ok_or_else(|| err(format!("{}: batch types differ", node.label)))?,
+                });
+                Ok(())
+            },
+            |push| r.entries.chunks(batch).try_for_each(push),
+        )?;
+        out.expect("at least one batch")
+    } else {
+        finish(Acc::new(proj.agg, float, proj.int_sum, total))?
+    };
     // cells outside the target grid's mask are missing
     if let Grid::Regular(g) = &*node.schema.grid
         && let Some(m) = g.mask(0)?
@@ -266,7 +283,7 @@ pub(super) fn eval(a: &Analysis, n: usize, r: &Region) -> Result<V> {
         for (j, ok) in valid.iter_mut().enumerate() {
             *ok &= m[tcells[j % n_t]];
         }
-        col = super::value::Col::new(col.arr, Some(valid));
+        col = Col::new(col.arr, Some(valid));
     }
     Ok(V { col, shape })
 }
