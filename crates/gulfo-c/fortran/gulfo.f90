@@ -19,17 +19,26 @@ module gulfo
   public :: gulfo_flush, gulfo_close, gulfo_compact
   public :: gulfo_create_array, gulfo_append, gulfo_append_catalog, gulfo_write, gulfo_extend_axis
   public :: gulfo_info_json, gulfo_catalog_json, gulfo_grid_cells, gulfo_array_info, gulfo_array_shape, gulfo_read
+  public :: gulfo_analysis, gulfo_analysis_open, gulfo_analysis_open_id, gulfo_analysis_close, gulfo_analysis_info_json
+  public :: gulfo_analysis_catalog_json, gulfo_analysis_output_info, gulfo_analysis_shape, gulfo_analysis_read
+  public :: gulfo_analysis_is_exact, gulfo_analysis_materialize, gulfo_analysis_use_materialized
 
   integer, parameter, public :: GULFO_INT8 = 1, GULFO_INT16 = 2, GULFO_INT32 = 3, GULFO_INT64 = 4, &
                                 GULFO_UINT8 = 5, GULFO_UINT16 = 6, GULFO_UINT32 = 7, GULFO_UINT64 = 8, &
                                 GULFO_FLOAT32 = 9, GULFO_FLOAT64 = 10, GULFO_BOOL = 11
   integer, parameter, public :: GULFO_EMBED = 0, GULFO_REFERENCE = 1
   integer, parameter, public :: GULFO_MERGE_NONE = 0, GULFO_MERGE_ALL = 1, GULFO_MERGE_FULL = 2
+  integer, parameter, public :: GULFO_EXACT = 0, GULFO_SPEED = 1
 
   !> An open file.
   type :: gulfo_file
     type(c_ptr) :: ptr = c_null_ptr
   end type gulfo_file
+
+  !> A built analysis (ANALYSIS.md).
+  type :: gulfo_analysis
+    type(c_ptr) :: ptr = c_null_ptr
+  end type gulfo_analysis
 
   !> Append entries with their data: gulfo_append(f, name, catalog, data[, first][, stat]).
   interface gulfo_append
@@ -45,6 +54,13 @@ module gulfo
   interface gulfo_read
     module procedure read_i1, read_i2, read_i4, read_i8, read_r4, read_r8
   end interface gulfo_read
+
+  !> Evaluate a region (the shape of out) of an analysis output at a level:
+  !> gulfo_analysis_read(a, name, out[, start][, level][, prefer][, stat]); prefer is
+  !> GULFO_EXACT (the default) or GULFO_SPEED.
+  interface gulfo_analysis_read
+    module procedure aread_i1, aread_i2, aread_i4, aread_i8, aread_r4, aread_r8
+  end interface gulfo_analysis_read
 
   interface
     function c_version() bind(C, name="gulfo_version") result(p)
@@ -222,6 +238,93 @@ module gulfo
       type(c_ptr), value :: out
       integer(c_int) :: rc
     end function c_read
+
+    function c_analysis_open(path, library, params, grids, out) bind(C, name="gulfo_analysis_open") result(rc)
+      import :: c_ptr, c_char, c_int
+      character(kind=c_char), intent(in) :: path(*)
+      type(c_ptr), value :: library, params, grids
+      type(c_ptr), intent(out) :: out
+      integer(c_int) :: rc
+    end function c_analysis_open
+
+    function c_analysis_open_id(library, id, params, grids, out) bind(C, name="gulfo_analysis_open_id") result(rc)
+      import :: c_ptr, c_char, c_int
+      character(kind=c_char), intent(in) :: library(*), id(*)
+      type(c_ptr), value :: params, grids
+      type(c_ptr), intent(out) :: out
+      integer(c_int) :: rc
+    end function c_analysis_open_id
+
+    subroutine c_analysis_close(a) bind(C, name="gulfo_analysis_close")
+      import :: c_ptr
+      type(c_ptr), value :: a
+    end subroutine c_analysis_close
+
+    function c_analysis_info_json(a, buf, len) bind(C, name="gulfo_analysis_info_json") result(n)
+      import :: c_ptr, c_size_t, c_int64_t
+      type(c_ptr), value :: a, buf
+      integer(c_size_t), value :: len
+      integer(c_int64_t) :: n
+    end function c_analysis_info_json
+
+    function c_analysis_catalog_json(a, name, buf, len) bind(C, name="gulfo_analysis_catalog_json") result(n)
+      import :: c_ptr, c_char, c_size_t, c_int64_t
+      type(c_ptr), value :: a
+      character(kind=c_char), intent(in) :: name(*)
+      type(c_ptr), value :: buf
+      integer(c_size_t), value :: len
+      integer(c_int64_t) :: n
+    end function c_analysis_catalog_json
+
+    function c_analysis_output_info(a, name, dtype, ndim, levels, n_axes) &
+      bind(C, name="gulfo_analysis_output_info") result(rc)
+      import :: c_ptr, c_char, c_int
+      type(c_ptr), value :: a
+      character(kind=c_char), intent(in) :: name(*)
+      integer(c_int), intent(out) :: dtype, ndim, levels, n_axes
+      integer(c_int) :: rc
+    end function c_analysis_output_info
+
+    function c_analysis_shape(a, name, level, shape) bind(C, name="gulfo_analysis_shape") result(rc)
+      import :: c_ptr, c_char, c_int, c_int64_t
+      type(c_ptr), value :: a
+      character(kind=c_char), intent(in) :: name(*)
+      integer(c_int), value :: level
+      integer(c_int64_t), intent(out) :: shape(*)
+      integer(c_int) :: rc
+    end function c_analysis_shape
+
+    function c_analysis_read(a, name, level, prefer, dtype, start, count, out) &
+      bind(C, name="gulfo_analysis_read") result(rc)
+      import :: c_ptr, c_char, c_int, c_int64_t
+      type(c_ptr), value :: a
+      character(kind=c_char), intent(in) :: name(*)
+      integer(c_int), value :: level, prefer, dtype
+      integer(c_int64_t), intent(in) :: start(*), count(*)
+      type(c_ptr), value :: out
+      integer(c_int) :: rc
+    end function c_analysis_read
+
+    function c_analysis_is_exact(a, name, level, prefer) bind(C, name="gulfo_analysis_is_exact") result(rc)
+      import :: c_ptr, c_char, c_int
+      type(c_ptr), value :: a
+      character(kind=c_char), intent(in) :: name(*)
+      integer(c_int), value :: level, prefer
+      integer(c_int) :: rc
+    end function c_analysis_is_exact
+
+    function c_analysis_materialize(a, path) bind(C, name="gulfo_analysis_materialize") result(rc)
+      import :: c_ptr, c_int
+      type(c_ptr), value :: a, path
+      integer(c_int) :: rc
+    end function c_analysis_materialize
+
+    function c_analysis_use_materialized(a, path) bind(C, name="gulfo_analysis_use_materialized") result(rc)
+      import :: c_ptr, c_char, c_int
+      type(c_ptr), value :: a
+      character(kind=c_char), intent(in) :: path(*)
+      integer(c_int) :: rc
+    end function c_analysis_use_materialized
 
     function c_strlen(s) bind(C, name="strlen") result(n)
       import :: c_ptr, c_size_t
@@ -682,6 +785,205 @@ contains
     call finish(rc, stat)
   end subroutine gulfo_array_shape
 
+
+  ! --- analyses -----------------------------------------------------------------------------
+
+  !> Build the analysis in a .gulfo-analysis.yaml or .json file. library: a library's
+  !> gulfo-library.json, where dataset ids are looked up; params: a JSON object of parameter
+  !> values; grids: as for gulfo_open (by default the library).
+  subroutine gulfo_analysis_open(a, path, library, params, grids, stat)
+    type(gulfo_analysis), intent(out) :: a
+    character(*), intent(in) :: path
+    character(*), intent(in), optional :: library, params, grids
+    integer, intent(out), optional :: stat
+    character(kind=c_char), allocatable, target :: l(:), p(:), g(:)
+    type(c_ptr) :: lp, pp, gp
+    lp = c_null_ptr
+    pp = c_null_ptr
+    gp = c_null_ptr
+    if (present(library)) then
+      l = cstr(library)
+      lp = c_loc(l)
+    end if
+    if (present(params)) then
+      p = cstr(params)
+      pp = c_loc(p)
+    end if
+    if (present(grids)) then
+      g = cstr(grids)
+      gp = c_loc(g)
+    end if
+    call finish(c_analysis_open(cstr(path), lp, pp, gp, a%ptr), stat)
+  end subroutine gulfo_analysis_open
+
+  !> Build the analysis with dataset id in the library (its gulfo-library.json).
+  subroutine gulfo_analysis_open_id(a, library, id, params, grids, stat)
+    type(gulfo_analysis), intent(out) :: a
+    character(*), intent(in) :: library, id
+    character(*), intent(in), optional :: params, grids
+    integer, intent(out), optional :: stat
+    character(kind=c_char), allocatable, target :: p(:), g(:)
+    type(c_ptr) :: pp, gp
+    pp = c_null_ptr
+    gp = c_null_ptr
+    if (present(params)) then
+      p = cstr(params)
+      pp = c_loc(p)
+    end if
+    if (present(grids)) then
+      g = cstr(grids)
+      gp = c_loc(g)
+    end if
+    call finish(c_analysis_open_id(cstr(library), cstr(id), pp, gp, a%ptr), stat)
+  end subroutine gulfo_analysis_open_id
+
+  !> Free the analysis.
+  subroutine gulfo_analysis_close(a)
+    type(gulfo_analysis), intent(inout) :: a
+    call c_analysis_close(a%ptr)
+    a%ptr = c_null_ptr
+  end subroutine gulfo_analysis_close
+
+  !> The analysis as JSON (see gulfo.h).
+  function gulfo_analysis_info_json(a) result(s)
+    type(gulfo_analysis), intent(in) :: a
+    character(len=:), allocatable :: s
+    character(kind=c_char), allocatable, target :: buf(:)
+    integer(c_int64_t) :: n
+    n = c_analysis_info_json(a%ptr, c_null_ptr, 0_c_size_t)
+    if (n < 0) then
+      s = ''
+      return
+    end if
+    allocate (buf(n + 1))
+    n = c_analysis_info_json(a%ptr, c_loc(buf), int(n + 1, c_size_t))
+    s = fstr(buf, int(n))
+  end function gulfo_analysis_info_json
+
+  !> An output's catalog as JSON.
+  function gulfo_analysis_catalog_json(a, name) result(s)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    character(len=:), allocatable :: s
+    character(kind=c_char), allocatable, target :: buf(:)
+    integer(c_int64_t) :: n
+    n = c_analysis_catalog_json(a%ptr, cstr(name), c_null_ptr, 0_c_size_t)
+    if (n < 0) then
+      s = ''
+      return
+    end if
+    allocate (buf(n + 1))
+    n = c_analysis_catalog_json(a%ptr, cstr(name), c_loc(buf), int(n + 1, c_size_t))
+    s = fstr(buf, int(n))
+  end function gulfo_analysis_catalog_json
+
+  !> An output's dtype code, number of dimensions, overview levels and named axes.
+  subroutine gulfo_analysis_output_info(a, name, dtype, ndim, levels, n_axes, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    integer, intent(out), optional :: dtype, ndim, levels, n_axes
+    integer, intent(out), optional :: stat
+    integer(c_int) :: dt, nd, lv, na, rc
+    rc = c_analysis_output_info(a%ptr, cstr(name), dt, nd, lv, na)
+    if (present(dtype)) dtype = int(dt)
+    if (present(ndim)) ndim = int(nd)
+    if (present(levels)) levels = int(lv)
+    if (present(n_axes)) n_axes = int(na)
+    call finish(rc, stat)
+  end subroutine gulfo_analysis_output_info
+
+  !> An output's shape at a level (default 0), in Fortran order.
+  subroutine gulfo_analysis_shape(a, name, shape, level, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    integer(int64), allocatable, intent(out) :: shape(:)
+    integer, intent(in), optional :: level
+    integer, intent(out), optional :: stat
+    integer(c_int) :: dt, nd, lv, na, rc
+    integer(c_int64_t), allocatable :: cs(:)
+    integer :: i
+    rc = c_analysis_output_info(a%ptr, cstr(name), dt, nd, lv, na)
+    if (rc == 0) then
+      allocate (cs(nd), shape(nd))
+      lv = 0
+      if (present(level)) lv = int(level, c_int)
+      rc = c_analysis_shape(a%ptr, cstr(name), lv, cs)
+      do i = 1, int(nd)
+        shape(i) = cs(int(nd) + 1 - i)
+      end do
+    end if
+    call finish(rc, stat)
+  end subroutine gulfo_analysis_shape
+
+  !> Whether a read of an output at a level with prefer (default GULFO_EXACT) is exact.
+  function gulfo_analysis_is_exact(a, name, level, prefer, stat) result(exact)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    integer, intent(in) :: level
+    integer, intent(in), optional :: prefer
+    integer, intent(out), optional :: stat
+    logical :: exact
+    integer(c_int) :: rc, pf
+    pf = GULFO_EXACT
+    if (present(prefer)) pf = int(prefer, c_int)
+    rc = c_analysis_is_exact(a%ptr, cstr(name), int(level, c_int), pf)
+    exact = rc == 1
+    call finish(min(rc, 0_c_int), stat)
+  end function gulfo_analysis_is_exact
+
+  !> Write every output to a new Gulfo file at path (default: the library's cache), which
+  !> then serves exact reads.
+  subroutine gulfo_analysis_materialize(a, path, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in), optional :: path
+    integer, intent(out), optional :: stat
+    character(kind=c_char), allocatable, target :: p(:)
+    type(c_ptr) :: pp
+    pp = c_null_ptr
+    if (present(path)) then
+      p = cstr(path)
+      pp = c_loc(p)
+    end if
+    call finish(c_analysis_materialize(a%ptr, pp), stat)
+  end subroutine gulfo_analysis_materialize
+
+  !> Use the result materialized at path if it is fresh; returns whether it was.
+  function gulfo_analysis_use_materialized(a, path, stat) result(fresh)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: path
+    integer, intent(out), optional :: stat
+    logical :: fresh
+    integer(c_int) :: rc
+    rc = c_analysis_use_materialized(a%ptr, cstr(path))
+    fresh = rc == 1
+    call finish(min(rc, 0_c_int), stat)
+  end function gulfo_analysis_use_materialized
+
+  subroutine aread_any(a, name, dtype, out, shp, start, level, prefer, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    integer, intent(in) :: dtype
+    type(c_ptr), intent(in) :: out
+    integer, intent(in) :: shp(:)
+    integer(int64), intent(in), optional :: start(:)
+    integer, intent(in), optional :: level, prefer
+    integer, intent(out), optional :: stat
+    integer(c_int64_t), allocatable :: cs(:), st(:)
+    integer(c_int) :: lv, pf
+    integer :: n, i
+    n = size(shp)
+    allocate (cs(n), st(n))
+    do i = 1, n
+      cs(n + 1 - i) = shp(i)
+    end do
+    call c_start(start, n, st)
+    lv = 0
+    if (present(level)) lv = int(level, c_int)
+    pf = GULFO_EXACT
+    if (present(prefer)) pf = int(prefer, c_int)
+    call finish(c_analysis_read(a%ptr, cstr(name), lv, pf, int(dtype, c_int), st, cs, out), stat)
+  end subroutine aread_any
+
   ! --- typed procedures ---------------------------------------------------------------------
 
   subroutine append_i1(f, name, catalog, data, first, stat)
@@ -851,6 +1153,66 @@ contains
     integer, intent(out), optional :: stat
     call read_any(f, name, GULFO_FLOAT64, ptr_r8(out), shape(out), start, level, stat)
   end subroutine read_r8
+
+  subroutine aread_i1(a, name, out, start, level, prefer, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    integer(int8), intent(inout), target, contiguous :: out(..)
+    integer(int64), intent(in), optional :: start(:)
+    integer, intent(in), optional :: level, prefer
+    integer, intent(out), optional :: stat
+    call aread_any(a, name, GULFO_INT8, ptr_i1(out), shape(out), start, level, prefer, stat)
+  end subroutine aread_i1
+
+  subroutine aread_i2(a, name, out, start, level, prefer, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    integer(int16), intent(inout), target, contiguous :: out(..)
+    integer(int64), intent(in), optional :: start(:)
+    integer, intent(in), optional :: level, prefer
+    integer, intent(out), optional :: stat
+    call aread_any(a, name, GULFO_INT16, ptr_i2(out), shape(out), start, level, prefer, stat)
+  end subroutine aread_i2
+
+  subroutine aread_i4(a, name, out, start, level, prefer, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    integer(int32), intent(inout), target, contiguous :: out(..)
+    integer(int64), intent(in), optional :: start(:)
+    integer, intent(in), optional :: level, prefer
+    integer, intent(out), optional :: stat
+    call aread_any(a, name, GULFO_INT32, ptr_i4(out), shape(out), start, level, prefer, stat)
+  end subroutine aread_i4
+
+  subroutine aread_i8(a, name, out, start, level, prefer, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    integer(int64), intent(inout), target, contiguous :: out(..)
+    integer(int64), intent(in), optional :: start(:)
+    integer, intent(in), optional :: level, prefer
+    integer, intent(out), optional :: stat
+    call aread_any(a, name, GULFO_INT64, ptr_i8(out), shape(out), start, level, prefer, stat)
+  end subroutine aread_i8
+
+  subroutine aread_r4(a, name, out, start, level, prefer, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    real(real32), intent(inout), target, contiguous :: out(..)
+    integer(int64), intent(in), optional :: start(:)
+    integer, intent(in), optional :: level, prefer
+    integer, intent(out), optional :: stat
+    call aread_any(a, name, GULFO_FLOAT32, ptr_r4(out), shape(out), start, level, prefer, stat)
+  end subroutine aread_r4
+
+  subroutine aread_r8(a, name, out, start, level, prefer, stat)
+    type(gulfo_analysis), intent(in) :: a
+    character(*), intent(in) :: name
+    real(real64), intent(inout), target, contiguous :: out(..)
+    integer(int64), intent(in), optional :: start(:)
+    integer, intent(in), optional :: level, prefer
+    integer, intent(out), optional :: stat
+    call aread_any(a, name, GULFO_FLOAT64, ptr_r8(out), shape(out), start, level, prefer, stat)
+  end subroutine aread_r8
 
   ! The address of contiguous data, or NULL when it is empty (c_loc needs nonzero size).
 

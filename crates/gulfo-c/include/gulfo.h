@@ -15,7 +15,8 @@
  * - Functions that copy a string out take buf (may be NULL) and its capacity len (NUL
  *   included); they truncate and NUL-terminate, and return the string's full length
  *   without the NUL, so call once with len 0 to size the buffer.
- * - A gulfo_file is not thread-safe; use each from one thread at a time.
+ * - A gulfo_file is not thread-safe; use each from one thread at a time. A gulfo_analysis
+ *   may be read from several threads at once.
  */
 #ifndef GULFO_H
 #define GULFO_H
@@ -172,6 +173,67 @@ int gulfo_array_shape(gulfo_file *f, const char *name, int level, int64_t *shape
  * (start NULL: zeros; count NULL: to the end). Unwritten values read as the fill value. */
 int gulfo_read(gulfo_file *f, const char *name, int level, int dtype, const int64_t *start, const int64_t *count,
               void *out);
+
+/* --- analyses (ANALYSIS.md) ------------------------------------------------------------ */
+
+typedef struct gulfo_analysis gulfo_analysis;
+
+/* prefer of the analysis reads (ANALYSIS.md §10) */
+#define GULFO_EXACT 0 /* the values materializing would store */
+#define GULFO_SPEED 1 /* the analysis on the inputs' overview levels */
+
+/* Build the analysis in a .gulfo-analysis.yaml or .json file. Input hrefs are relative to
+ * the file's directory; dataset ids are looked up in the library at library (its
+ * gulfo-library.json, or NULL for none). params_json is a JSON object of parameter values,
+ * or NULL. grids is as for gulfo_open; NULL uses the library. */
+int gulfo_analysis_open(const char *path, const char *library, const char *params_json, const char *grids,
+                        gulfo_analysis **out);
+
+/* Build the analysis with dataset id in the library (or one of its child libraries). An
+ * analysis from a library uses its fresh materialized result in .gulfo-cache, if any. */
+int gulfo_analysis_open_id(const char *library, const char *id, const char *params_json, const char *grids,
+                           gulfo_analysis **out);
+
+/* Free a. NULL is a no-op. */
+void gulfo_analysis_close(gulfo_analysis *a);
+
+/* The analysis as JSON: {"hash", "id", "title", "description", "attrs", "params", "inputs":
+ * [{name, dataset, href}], "materialized" (whether a materialized result serves exact
+ * reads), "cache" (its default path, or null), "outputs": {name: {dtype, dtype_code, dims,
+ * levels, shapes (per level), chunks, fill_value, overview, exact_from_inputs, grid (its
+ * fingerprint), axes: [{name, sorted, values[, attrs]}], attrs}}}. */
+int64_t gulfo_analysis_info_json(gulfo_analysis *a, char *buf, size_t len);
+
+/* An output's catalog, as gulfo_catalog_json gives it. */
+int64_t gulfo_analysis_catalog_json(gulfo_analysis *a, const char *name, char *buf, size_t len);
+
+/* Cell ids of an output's irregular grid at a level, as gulfo_grid_cells gives them. */
+int64_t gulfo_analysis_grid_cells(gulfo_analysis *a, const char *name, int level, int64_t *ids, size_t len);
+
+/* An output's dtype code, number of dimensions, overview levels and named axes (each
+ * pointer may be NULL). */
+int gulfo_analysis_output_info(gulfo_analysis *a, const char *name, int *dtype, int *ndim, int *levels, int *n_axes);
+
+/* An output's shape at an overview level into shape[ndim]. */
+int gulfo_analysis_shape(gulfo_analysis *a, const char *name, int level, int64_t *shape);
+
+/* Evaluate a region of an output at a level into out, as gulfo_read does. prefer is
+ * GULFO_EXACT or GULFO_SPEED. Missing values read as the output's fill value. */
+int gulfo_analysis_read(gulfo_analysis *a, const char *name, int level, int prefer, int dtype, const int64_t *start,
+                        const int64_t *count, void *out);
+
+/* 1 if a read of an output at a level with prefer gives exact values, 0 if not, -1 on
+ * error. */
+int gulfo_analysis_is_exact(gulfo_analysis *a, const char *name, int level, int prefer);
+
+/* Evaluate every output and write them to a new Gulfo file at path (NULL: the library's
+ * cache, for an analysis from a library), which then serves exact reads. The file
+ * references the outputs' grid by fingerprint. */
+int gulfo_analysis_materialize(gulfo_analysis *a, const char *path);
+
+/* Use the result materialized at path for exact reads if it is fresh: 1 if it is, 0 if not,
+ * -1 on error. */
+int gulfo_analysis_use_materialized(gulfo_analysis *a, const char *path);
 
 #ifdef __cplusplus
 }

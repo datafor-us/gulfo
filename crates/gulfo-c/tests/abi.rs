@@ -138,3 +138,21 @@ fn fortran_irregular() {
     check_irregular(&exe, &dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn c_analysis() {
+    let dir = scratch("abi-c-analysis");
+    let exe = dir.join("analysis");
+    cc("analysis.c", &exe);
+    assert_eq!(run(Command::new(&exe).arg(&dir)).trim(), "ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fortran_analysis() {
+    let dir = scratch("abi-fortran-analysis");
+    let exe = dir.join("analysis");
+    gfortran("analysis.f90", &exe, &dir);
+    assert_eq!(run(Command::new(&exe).arg(&dir)).trim(), "ok");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -7,7 +7,8 @@
 //!   attributes, file information) are JSON.
 //! - Data buffers are C order (row-major) with the element type given by a `GULFO_*` dtype
 //!   code, which must be the array's.
-//! - A `gulfo_file` handle is not thread-safe: use it from one thread at a time.
+//! - A `gulfo_file` handle is not thread-safe: use it from one thread at a time. A
+//!   `gulfo_analysis` may be read from several threads at once.
 //!
 //! The pointer contracts are documented in the header, so the functions here skip `# Safety`.
 #![allow(clippy::missing_safety_doc)]
@@ -15,8 +16,11 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use gulfo::analysis::levels::Prefer;
+use gulfo::analysis::plan::{Analysis, Paths};
 use gulfo::codecs::{Selection, pipelines_from_json};
 use gulfo::data::{DType, Data, NdArray, Scalar};
 use gulfo::overview::Method;
@@ -836,31 +840,348 @@ pub unsafe extern "C" fn gulfo_read(
         if level < 0 || level as usize > a.levels {
             return Err(format!("array {name:?} has {} overview levels", a.levels).into());
         }
-        let shape = a.shape(level as usize);
-        let nd = shape.len();
-        let st: Vec<i64> = if start.is_null() { vec![0; nd] } else { unsafe { std::slice::from_raw_parts(start, nd) }.to_vec() };
-        let ct: Vec<i64> = if count.is_null() {
-            shape.iter().zip(&st).map(|(&n, &s)| n as i64 - s).collect()
-        } else {
-            unsafe { std::slice::from_raw_parts(count, nd) }.to_vec()
-        };
-        let mut idx = Vec::with_capacity(nd);
-        for d in 0..nd {
-            if st[d] < 0 || ct[d] < 0 || (st[d] + ct[d]) as usize > shape[d] {
-                return Err(format!("region start {st:?} count {ct:?} exceeds shape {shape:?}").into());
-            }
-            idx.push((st[d] as usize..(st[d] + ct[d]) as usize).collect::<Vec<_>>());
-        }
+        let idx = unsafe { region(&a.shape(level as usize), start, count)? };
         let r = a.read_positions(&idx, level as usize)?;
-        let b = native_bytes(&r.data);
-        if !b.is_empty() {
-            if out.is_null() {
-                return Err("out is NULL".into());
+        unsafe { copy_data(&r.data, out) }
+    })
+}
+
+// --- analyses -----------------------------------------------------------------------------
+
+/// A built analysis (`gulfo_analysis` in C).
+pub struct GulfoAnalysis {
+    analysis: Analysis,
+}
+
+pub const GULFO_EXACT: c_int = 0;
+pub const GULFO_SPEED: c_int = 1;
+
+unsafe fn analysis<'a>(a: *mut GulfoAnalysis) -> R<&'a Analysis> {
+    if a.is_null() {
+        return Err("analysis handle is NULL".into());
+    }
+    Ok(unsafe { &(*a).analysis })
+}
+
+fn params(s: Option<&str>) -> R<Map<String, Value>> {
+    match parse_json(s, "params")? {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(m)) => Ok(m),
+        Some(_) => Err("params must be a JSON object".into()),
+    }
+}
+
+/// Where an analysis finds datasets: its directory, `grids` (by default the library) and the
+/// library at `library`, if any.
+fn analysis_paths(base: PathBuf, library: Option<&str>, grid_src: Option<&str>) -> R<Paths> {
+    let lib = library.map(|l| gulfo::Library::open(Path::new(l)).map(Arc::new)).transpose()?;
+    let g = grids(grid_src.or(library))?;
+    Ok(Paths::new(base, Arc::new(g), lib))
+}
+
+fn put_analysis(out: *mut *mut GulfoAnalysis, analysis: Analysis) -> R<()> {
+    if out.is_null() {
+        return Err("output handle pointer is NULL".into());
+    }
+    unsafe { *out = Box::into_raw(Box::new(GulfoAnalysis { analysis })) };
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_open(
+    path: *const c_char,
+    library: *const c_char,
+    params_json: *const c_char,
+    grids: *const c_char,
+    out: *mut *mut GulfoAnalysis,
+) -> c_int {
+    status(|| {
+        let path = Path::new(unsafe { text(path, "path")? });
+        let library = unsafe { opt_text(library, "library")? };
+        let params = params(unsafe { opt_text(params_json, "params")? })?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let base = std::path::absolute(path)?.parent().map(Path::to_path_buf).unwrap_or_default();
+        let r = analysis_paths(base, library, unsafe { opt_text(grids, "grids")? })?;
+        let doc = gulfo::analysis::doc::parse(&text, path.extension().is_some_and(|e| e == "json"))?;
+        put_analysis(out, gulfo::analysis::plan::build(doc, &r, &params)?)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_open_id(
+    library: *const c_char,
+    id: *const c_char,
+    params_json: *const c_char,
+    grids: *const c_char,
+    out: *mut *mut GulfoAnalysis,
+) -> c_int {
+    status(|| {
+        let library = unsafe { text(library, "library")? };
+        let id = unsafe { text(id, "id")? };
+        let params = params(unsafe { opt_text(params_json, "params")? })?;
+        let r = analysis_paths(PathBuf::new(), Some(library), unsafe { opt_text(grids, "grids")? })?;
+        put_analysis(out, r.analysis_by_id(id, &params)?)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_close(a: *mut GulfoAnalysis) {
+    if !a.is_null() {
+        drop(unsafe { Box::from_raw(a) });
+    }
+}
+
+fn analysis_info(a: &Analysis) -> R<Value> {
+    let mut outputs = Map::new();
+    for o in &a.outputs {
+        let s = a.schema(&o.name)?;
+        let mut dims = vec!["entry".to_string()];
+        dims.extend(s.axes.iter().map(|x| x.name.clone()));
+        dims.extend(s.grid.spatial_dims().iter().map(|d| d.to_string()));
+        let axes: Vec<Value> = s
+            .axes
+            .iter()
+            .map(|x| {
+                let mut j = json!({"name": x.name, "sorted": x.sorted, "values": column_json(&x.values)});
+                if !x.attrs.is_empty() {
+                    j["attrs"] = Value::Object(x.attrs.clone());
+                }
+                j
+            })
+            .collect();
+        outputs.insert(
+            o.name.clone(),
+            json!({
+                "dtype": s.dtype.name(),
+                "dtype_code": dtype_code(s.dtype),
+                "dims": dims,
+                "levels": s.levels,
+                "shapes": (0..=s.levels).map(|l| s.shape(l)).collect::<Vec<_>>(),
+                "chunks": s.chunks,
+                "fill_value": s.fill.map(|f| f.to_json()),
+                "overview": s.overview,
+                "exact_from_inputs": o.exact,
+                "grid": s.grid.fingerprint(),
+                "axes": axes,
+                "attrs": s.attrs,
+            }),
+        );
+    }
+    let inputs: Vec<Value> = a.inputs.iter().map(|i| json!({"name": i.name, "dataset": i.dataset, "href": i.href})).collect();
+    Ok(json!({
+        "hash": a.hash, "id": a.id, "title": a.title, "description": a.description, "attrs": a.attrs,
+        "params": a.params, "inputs": inputs, "materialized": a.materialized().is_some(),
+        "cache": a.cache.as_ref().map(|p| p.to_string_lossy()), "outputs": outputs,
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_info_json(a: *mut GulfoAnalysis, buf: *mut c_char, len: usize) -> i64 {
+    string_out(buf, len, || Ok(analysis_info(unsafe { analysis(a)? })?.to_string()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_catalog_json(a: *mut GulfoAnalysis, name: *const c_char, buf: *mut c_char, len: usize) -> i64 {
+    string_out(buf, len, || {
+        let a = unsafe { analysis(a)? };
+        Ok(table_json(&a.schema(unsafe { text(name, "output name")? })?.catalog).to_string())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_grid_cells(
+    a: *mut GulfoAnalysis,
+    name: *const c_char,
+    level: c_int,
+    ids: *mut i64,
+    len: usize,
+) -> i64 {
+    match catch_unwind(AssertUnwindSafe(|| -> R<i64> {
+        let a = unsafe { analysis(a)? };
+        let s = a.schema(unsafe { text(name, "output name")? })?;
+        if level < 0 {
+            return Err("negative level".into());
+        }
+        let v = grid_cells(&s.grid, level as usize)?;
+        if !ids.is_null() {
+            let n = v.len().min(len);
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), ids, n) };
+        }
+        Ok(v.len() as i64)
+    })) {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => {
+            set_error(e.to_string());
+            -1
+        }
+        Err(p) => {
+            set_error(panic_message(p));
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_output_info(
+    a: *mut GulfoAnalysis,
+    name: *const c_char,
+    dtype: *mut c_int,
+    ndim: *mut c_int,
+    levels: *mut c_int,
+    n_axes: *mut c_int,
+) -> c_int {
+    status(|| {
+        let s = unsafe { analysis(a)? }.schema(unsafe { text(name, "output name")? })?;
+        unsafe {
+            for (p, v) in [
+                (dtype, dtype_code(s.dtype)),
+                (ndim, s.shape(0).len() as c_int),
+                (levels, s.levels as c_int),
+                (n_axes, s.axes.len() as c_int),
+            ] {
+                if !p.is_null() {
+                    *p = v;
+                }
             }
-            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, b.len()) };
         }
         Ok(())
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_shape(a: *mut GulfoAnalysis, name: *const c_char, level: c_int, shape: *mut i64) -> c_int {
+    status(|| {
+        let name = unsafe { text(name, "output name")? };
+        let s = unsafe { analysis(a)? }.schema(name)?;
+        if level < 0 || level as usize > s.levels {
+            return Err(format!("output {name:?} has {} overview levels", s.levels).into());
+        }
+        if shape.is_null() {
+            return Err("shape is NULL".into());
+        }
+        for (i, &n) in s.shape(level as usize).iter().enumerate() {
+            unsafe { *shape.add(i) = n as i64 };
+        }
+        Ok(())
+    })
+}
+
+/// Positions of a region of `shape`: `start` and `count` per dim (NULL: all).
+unsafe fn region(shape: &[usize], start: *const i64, count: *const i64) -> R<Vec<Vec<usize>>> {
+    let nd = shape.len();
+    let st: Vec<i64> = if start.is_null() { vec![0; nd] } else { unsafe { std::slice::from_raw_parts(start, nd) }.to_vec() };
+    let ct: Vec<i64> = if count.is_null() {
+        shape.iter().zip(&st).map(|(&n, &s)| n as i64 - s).collect()
+    } else {
+        unsafe { std::slice::from_raw_parts(count, nd) }.to_vec()
+    };
+    let mut idx = Vec::with_capacity(nd);
+    for d in 0..nd {
+        if st[d] < 0 || ct[d] < 0 || (st[d] + ct[d]) as usize > shape[d] {
+            return Err(format!("region start {st:?} count {ct:?} exceeds shape {shape:?}").into());
+        }
+        idx.push((st[d] as usize..(st[d] + ct[d]) as usize).collect::<Vec<_>>());
+    }
+    Ok(idx)
+}
+
+unsafe fn copy_data(d: &Data, out: *mut c_void) -> R<()> {
+    let b = native_bytes(d);
+    if !b.is_empty() {
+        if out.is_null() {
+            return Err("out is NULL".into());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, b.len()) };
+    }
+    Ok(())
+}
+
+fn prefer(p: c_int) -> R<Prefer> {
+    match p {
+        GULFO_EXACT => Ok(Prefer::Exact),
+        GULFO_SPEED => Ok(Prefer::Speed),
+        _ => Err(format!("prefer is {p}, not GULFO_EXACT or GULFO_SPEED").into()),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_read(
+    a: *mut GulfoAnalysis,
+    name: *const c_char,
+    level: c_int,
+    prefer_: c_int,
+    dtype: c_int,
+    start: *const i64,
+    count: *const i64,
+    out: *mut c_void,
+) -> c_int {
+    status(|| {
+        let a = unsafe { analysis(a)? };
+        let name = unsafe { text(name, "output name")? };
+        let s = a.schema(name)?;
+        check_dtype(dtype, s.dtype, name)?;
+        if level < 0 || level as usize > s.levels {
+            return Err(format!("output {name:?} has {} overview levels", s.levels).into());
+        }
+        let idx = unsafe { region(&s.shape(level as usize), start, count)? };
+        let r = a.read_with(name, &idx, level as usize, prefer(prefer_)?)?;
+        unsafe { copy_data(&r.data, out) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_is_exact(a: *mut GulfoAnalysis, name: *const c_char, level: c_int, prefer_: c_int) -> c_int {
+    match catch_unwind(AssertUnwindSafe(|| -> R<bool> {
+        let a = unsafe { analysis(a)? };
+        if level < 0 {
+            return Err("negative level".into());
+        }
+        Ok(a.is_exact(unsafe { text(name, "output name")? }, level as usize, prefer(prefer_)?)?)
+    })) {
+        Ok(Ok(b)) => b as c_int,
+        Ok(Err(e)) => {
+            set_error(e.to_string());
+            -1
+        }
+        Err(p) => {
+            set_error(panic_message(p));
+            -1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_materialize(a: *mut GulfoAnalysis, path: *const c_char) -> c_int {
+    status(|| {
+        let a = unsafe { analysis(a)? };
+        let path = match unsafe { opt_text(path, "path")? } {
+            Some(p) => PathBuf::from(p),
+            None => a.cache.clone().ok_or("the analysis isn't from a library: give a path")?,
+        };
+        a.materialize(&path)?;
+        if !a.use_materialized(&path) {
+            return Err(format!("{} isn't a fresh result after materializing", path.display()).into());
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gulfo_analysis_use_materialized(a: *mut GulfoAnalysis, path: *const c_char) -> c_int {
+    match catch_unwind(AssertUnwindSafe(|| -> R<bool> {
+        let a = unsafe { analysis(a)? };
+        Ok(a.use_materialized(Path::new(unsafe { text(path, "path")? })))
+    })) {
+        Ok(Ok(b)) => b as c_int,
+        Ok(Err(e)) => {
+            set_error(e.to_string());
+            -1
+        }
+        Err(p) => {
+            set_error(panic_message(p));
+            -1
+        }
+    }
 }
 
 #[cfg(test)]
