@@ -1138,6 +1138,21 @@ class AnalysisOutput(_Reads):
     def _axes(self):
         return self._ax
 
+    def _check_names(self, names):
+        for k in names:
+            if k not in self.catalog.columns and k not in self.axis_names:
+                step = self._native.removed_by(self.name, k)
+                if step:
+                    raise KeyError(f"{k!r} is not in the catalog or axes of {self.name!r}: {step} removed it")
+
+    def select(self, entries=None, **filters) -> np.ndarray:
+        self._check_names(filters)
+        return super().select(entries, **filters)
+
+    def read(self, entries=None, **kw) -> Selection:
+        self._check_names(k for k in kw if k not in ("cells", "bbox", "window", "level", "out"))
+        return super().read(entries, **kw)
+
     def __repr__(self):
         return f"AnalysisOutput({self.name!r}, {self.dtype}, shape={self.shape()}, dims={self.dims})"
 

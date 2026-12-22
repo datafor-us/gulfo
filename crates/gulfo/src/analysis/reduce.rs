@@ -390,7 +390,7 @@ fn axis_bins(sch: &Schema, i: usize, r: &ReduceSpec, params: &Map<String, Value>
 // ---------------------------------------------------------------------------------------
 
 /// Source values for folding: integers (and bools as 0 and 1) exactly, or floats.
-enum Src<'a> {
+pub(super) enum Src<'a> {
     Int(&'a [i64]),
     Bool(&'a [bool]),
     Float(&'a [f64]),
@@ -398,7 +398,7 @@ enum Src<'a> {
 }
 
 impl Src<'_> {
-    fn of(c: &Col) -> Src<'_> {
+    pub(super) fn of(c: &Col) -> Src<'_> {
         match &c.arr {
             Arr::Int(v) => Src::Int(v),
             Arr::Bool(v) => Src::Bool(v),
@@ -409,7 +409,7 @@ impl Src<'_> {
 }
 
 /// Per-element accumulators, in the integer or float domain of the source.
-struct Acc {
+pub(super) struct Acc {
     agg: Agg,
     float: bool,
     count: Vec<u64>,
@@ -423,7 +423,7 @@ struct Acc {
 }
 
 impl Acc {
-    fn new(agg: Agg, float: bool, int_sum: bool, n: usize) -> Acc {
+    pub(super) fn new(agg: Agg, float: bool, int_sum: bool, n: usize) -> Acc {
         let v = |b: bool| if b { n } else { 0 };
         let best = matches!(agg, Agg::Min | Agg::Max | Agg::First | Agg::Last | Agg::ArgMin | Agg::ArgMax);
         Acc {
@@ -443,7 +443,7 @@ impl Acc {
     /// Fold source element `i` (valid) into output element `o`, with weight `w`, from
     /// source axis position `p`.
     #[inline]
-    fn fold(&mut self, o: usize, src: &Src, i: usize, w: f64, p: usize) -> Result<()> {
+    pub(super) fn fold(&mut self, o: usize, src: &Src, i: usize, w: f64, p: usize) -> Result<()> {
         let (iv, fv) = match src {
             Src::Int(v) => (v[i], v[i] as f64),
             Src::Bool(v) => (v[i] as i64, v[i] as u8 as f64),
@@ -506,7 +506,7 @@ impl Acc {
     }
 
     /// The results, valid where at least `min_count` (and one) values were folded.
-    fn finish(self, dtype: DType, min_count: u64, axis: Option<&Axis>) -> Result<Col> {
+    pub(super) fn finish(self, dtype: DType, min_count: u64, axis: Option<&Axis>) -> Result<Col> {
         let n = self.count.len();
         let mut valid: Vec<bool> = self.count.iter().map(|&c| c > 0 && c >= min_count).collect();
         let arr = match self.agg {
@@ -565,7 +565,7 @@ fn int_or_bool(v: Vec<i64>, dtype: DType) -> Arr {
     if dtype == DType::Bool { Arr::Bool(v.into_iter().map(|x| x != 0).collect()) } else { Arr::Int(v) }
 }
 
-fn is_valid(c: &Col, src: &Src, i: usize) -> bool {
+pub(super) fn is_valid(c: &Col, src: &Src, i: usize) -> bool {
     c.is_valid(i) && !matches!(src, Src::Float(v) if v[i].is_nan())
 }
 

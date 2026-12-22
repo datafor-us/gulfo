@@ -5,6 +5,7 @@ pub mod eval;
 pub mod exec;
 pub mod expr;
 pub mod plan;
+pub mod project;
 pub mod reduce;
 pub mod value;
 pub mod yaml;

@@ -562,6 +562,106 @@ impl Crosswalk {
     }
 }
 
+#[cfg(feature = "analysis")]
+/// A weight per pair, or one for all.
+pub(crate) enum PairWeights {
+    Const(f64),
+    Each(Vec<f64>),
+}
+
+#[cfg(feature = "analysis")]
+impl PairWeights {
+    #[inline]
+    pub(crate) fn at(&self, p: usize) -> f64 {
+        match self {
+            PairWeights::Const(w) => *w,
+            PairWeights::Each(v) => v[p],
+        }
+    }
+
+    fn compact(v: Vec<f64>) -> PairWeights {
+        match v.first() {
+            Some(&w) if v.iter().all(|&x| x == w) => PairWeights::Const(w),
+            _ => PairWeights::Each(v),
+        }
+    }
+}
+
+#[cfg(feature = "analysis")]
+/// Pairs grouped by destination cell: those of cell `t` are `start[t]..start[t + 1]`, in the
+/// crosswalk's order, with their source cell, overlap area and overlap / source cell area.
+pub(crate) struct ByTarget {
+    pub start: Vec<usize>,
+    pub src: Vec<u32>,
+    pub area: PairWeights,
+    pub frac: PairWeights,
+}
+
+#[cfg(feature = "analysis")]
+impl ByTarget {
+    /// Group `(target, source, area, frac)` pairs by target, keeping their order.
+    pub(crate) fn new(n_dst: usize, t: &[u32], s: &[u32], area: &[f64], frac: &[f64]) -> ByTarget {
+        let mut start = vec![0usize; n_dst + 1];
+        for &x in t {
+            start[x as usize + 1] += 1;
+        }
+        for i in 0..n_dst {
+            start[i + 1] += start[i];
+        }
+        let mut at = start.clone();
+        let n = t.len();
+        let (mut src, mut ar, mut fr) = (vec![0u32; n], vec![0.0; n], vec![0.0; n]);
+        for p in 0..n {
+            let k = &mut at[t[p] as usize];
+            (src[*k], ar[*k], fr[*k]) = (s[p], area[p], frac[p]);
+            *k += 1;
+        }
+        ByTarget { start, src, area: PairWeights::compact(ar), frac: PairWeights::compact(fr) }
+    }
+}
+
+#[cfg(feature = "analysis")]
+impl Crosswalk {
+    /// The pairs grouped by destination cell (the source cell with `reverse`).
+    pub(crate) fn by_target(&self, reverse: bool) -> Result<ByTarget> {
+        let dst = if reverse { &self.source } else { &self.target };
+        let (mut t, mut s, mut a, mut f) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let id = |x: usize| u32::try_from(x).map_err(|_| value_err("grids of more than 2^32 cells can't be projected here"));
+        self.blocks(reverse, &mut |b| {
+            for p in 0..b.s.len() {
+                t.push(id(b.t[p])?);
+                s.push(id(b.s[p])?);
+            }
+            a.extend_from_slice(&b.area);
+            f.extend_from_slice(&b.frac);
+            Ok(())
+        })?;
+        Ok(ByTarget::new(n_cells(dst), &t, &s, &a, &f))
+    }
+
+    /// Whether each pair covers its whole source cell (the target with `reverse`), so a
+    /// `sum` adds whole values. Reads no zones array.
+    pub(crate) fn whole_sources(&self, reverse: bool) -> Result<bool> {
+        let near = |f: f64| (f - 1.0).abs() <= 1e-9;
+        Ok(match self.kind {
+            Kind::Zones => !reverse || self.pixels.as_ref().is_some_and(|p| p.iter().all(|&n| n <= 1)),
+            Kind::Resample => {
+                let src = regular(if reverse { &self.target } else { &self.source }).expect("regular grids");
+                let (sx, sy) = (src.transform[0].abs(), src.transform[4].abs());
+                self.x.len.iter().all(|&l| near(l / sx)) && self.y.len.iter().all(|&l| near(l / sy))
+            }
+            Kind::Overlay => {
+                let (s, t, area) = self.pairs.as_ref().expect("overlay pairs");
+                let src = if reverse { &self.target } else { &self.source };
+                let Grid::Irregular(g) = &**src else { unreachable!() };
+                let sa = g.area(0)?;
+                let s = if reverse { t } else { s };
+                s.iter().zip(area).all(|(&i, &a)| near(a / sa[i as usize]))
+            }
+        })
+    }
+}
+
 /// Open a crosswalk file.
 pub fn open_crosswalk(path: impl AsRef<Path>, grids: &Grids) -> Result<Crosswalk> {
     Crosswalk::open(path, grids)

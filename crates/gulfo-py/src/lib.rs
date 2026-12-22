@@ -1281,6 +1281,11 @@ impl PyAnalysis {
         self.inner.doc.title.clone()
     }
 
+    /// The step that removed catalog column or axis `column` before output `name`, if any.
+    fn removed_by(&self, name: &str, column: &str) -> PyResult<Option<String>> {
+        self.inner.removed_by(name, column).py()
+    }
+
     fn output_names(&self) -> Vec<String> {
         self.inner.outputs.iter().map(|o| o.name.clone()).collect()
     }

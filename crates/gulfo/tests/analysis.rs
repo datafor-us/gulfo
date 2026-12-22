@@ -376,3 +376,41 @@ fn reduce_errors() {
         assert!(e.contains(msg), "{step}: {e}");
     }
 }
+
+#[test]
+fn blocks_match_one_region() {
+    let dir = setup("blocks");
+    let doc = |chunks: &str| {
+        format!(
+            "gulfo_analysis: 1
+inputs:
+  stage: {{href: d.gulfo, array: stage}}
+  cover: {{href: d.gulfo, array: cover}}
+steps:
+  - calculate: stage * cover
+  - reduce: {{by: [], aggregate: mean}}
+outputs:
+  r: {{{chunks}}}"
+        )
+    };
+    let one = build(&dir, &doc("")).unwrap();
+    let many = build(&dir, &doc("chunks: [1, 1, 1, 1]")).unwrap();
+    assert_eq!(f64s(&one.read("r", 0).unwrap()), f64s(&many.read("r", 0).unwrap()));
+    // positions out of order and repeated, across blocks
+    let idx = vec![vec![0], vec![1, 0, 1], vec![2, 0], vec![1, 0, 1]];
+    let a = f64s(&one.read_positions("r", &idx, 0).unwrap());
+    let b = f64s(&many.read_positions("r", &idx, 0).unwrap());
+    assert_eq!(a.len(), 18);
+    assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    let full = f64s(&one.read("r", 0).unwrap());
+    let at = |y: usize, r: usize, c: usize| full[(y * H + r) * W + c];
+    let mut k = 0;
+    for &y in &idx[1] {
+        for &r in &idx[2] {
+            for &c in &idx[3] {
+                assert_eq!(a[k].to_bits(), at(y, r, c).to_bits());
+                k += 1;
+            }
+        }
+    }
+}

@@ -237,6 +237,8 @@ def test_reduce_entries(rdata):
             _close(_reduce(d, f"{{by: [], aggregate: {agg}}}").read().data[0], fn(v, 0))
         o = _reduce(d, "{by: [], aggregate: count}")
         assert o.dtype == np.int64
+        with pytest.raises(KeyError, match=r"step 1 \(reduce\) removed it"):
+            o.read(scenario="low")
         np.testing.assert_array_equal(o.read().data[0], valid.sum(0))
 
 
@@ -311,3 +313,135 @@ def test_reduce_mode_overflow_and_errors(rdata):
             _reduce(d, step)
     with pytest.raises(gulfo.AnalysisError, match="bounds"):
         _reduce(d, "{axis: day, aggregate: sum, weight: duration(day)}", "m")
+
+
+# Projections (§4.6) over ``p/``: ``v.gulfo`` (the masked 12 x 10 grid: ``depth`` float32
+# NaN fill, ``cls`` int8 fill -1), ``c.gulfo`` (a 6 x 5 grid of 20 m cells over it), a zones
+# grid with a crosswalk from the 12 x 10 grid, and ``z.gulfo`` (values on the zones grid).
+
+
+@pytest.fixture(scope="module")
+def pdata(tmp_path_factory):
+    shapely = pytest.importorskip("shapely")
+    d = tmp_path_factory.mktemp("project")
+    depth = (RNG.random((2, 3, H, W)) * 4 - 1).astype(np.float32)
+    depth[1, 2, 3:7, 2:5] = np.nan
+    cls = RNG.integers(0, 4, (2, H, W)).astype(np.int8)
+    cls[0, 5, 5] = -1
+    with gulfo.create(d / "v.gulfo", _grid()) as f:
+        f.create_array("depth", "float32", axes={"year": YEARS}, chunks=(1, 3, 8, 8), fill_value=float("nan"),
+                       overview="mean").append({"scenario": ["low", "high"]}, depth)
+        f.create_array("cls", "int8", chunks=(1, 4, 4), fill_value=-1).append({"scenario": ["low", "high"]}, cls)
+    with gulfo.create(d / "c.gulfo", gulfo.RegularGrid("EPSG:32615", [20, 0, 500, 0, -20, 900], (6, 5))) as f:
+        f.create_array("w", "uint8", chunks=(1, 6, 5)).append({"k": [1]}, np.ones((1, 6, 5), np.uint8))
+    geoms = np.array([shapely.box(500, 840, 560, 900), shapely.box(560, 800, 600, 900), shapely.box(500, 780, 600, 840),
+                      shapely.box(520, 700, 590, 780)], dtype=object)
+    zg = gulfo.IrregularGrid.from_geometries(np.arange(4) + 10, geoms, "EPSG:32615", min_cells=4)
+    gulfo.write_grid(d / "zones.gulfo", zg).close()
+    xp = gulfo.write_crosswalk(d / "zx.gulfo", d / "v.gulfo", d / "zones.gulfo", chunks=(4, 10))
+    zv = RNG.random((2, 4)) * 10
+    with gulfo.open(d / "zones.gulfo") as zf, gulfo.create(d / "z.gulfo", grid_file=zf) as f:
+        f.create_array("zv", "float64", chunks=(1, 4), fill_value=float("nan")).append({"scenario": ["low", "high"]}, zv)
+    gulfo.write_library(d)
+    with gulfo.open(d / "zones.gulfo") as zf:
+        zfp = zf.grid.fingerprint
+    return d, depth, cls, zv, xp, zfp
+
+
+def _project(d, src, step, extra=""):
+    return gulfo.open_analysis(_yaml(d, f"""
+gulfo_analysis: 1
+inputs:
+  x: {{dataset: v, array: {src}}}
+  c: {{dataset: c, array: w}}
+  z: {{dataset: z, array: zv}}
+steps:
+  - project: {{of: x, {step}}}
+outputs:
+  r: {{{extra}}}
+"""), library=d)["r"]
+
+
+def test_project_resample_and_domain(pdata):
+    d, depth, cls, *_ = pdata
+    with gulfo.open(d / "v.gulfo") as v, gulfo.open(d / "c.gulfo") as c:
+        xw = gulfo.Crosswalk.resample(v, c)
+        dfull, cfull = v["depth"].read().data, v["cls"].read().data
+    for method in ["mean", "sum", "min", "max", "count", "mode"]:
+        o = _project(d, "depth", f"to: grid(c), method: {method}")
+        assert o.dims == ("entry", "year", "y", "x")
+        assert o.shape() == (2, 3, 6, 5)
+        got, want = o.read().data, xw.project(dfull, method)
+        assert got.dtype == want.dtype, method
+        np.testing.assert_allclose(got, want, rtol=1e-12, equal_nan=True, err_msg=method)
+        # a window reads only the source cells it needs, and the same values
+        np.testing.assert_array_equal(o.read(window=(1, 4, 2, 5), year=2021).data, got[:, 1:2, 1:4, 2:5])
+    # each 10 m cell lies in one 20 m cell, so an integer sum stays an integer
+    o = _project(d, "cls", "to: c, method: sum")
+    assert o.dtype == np.int64
+    want = np.where(cfull != -1, cfull, 0).reshape(2, 6, 2, 5, 2).sum((2, 4))
+    np.testing.assert_array_equal(o.read().data, want)
+    # domain: one cell over the grid's box
+    m = np.ones((H, W), bool)
+    m[0, :3] = False
+    for method, fn in [("mean", np.nanmean), ("sum", np.nansum), ("max", np.nanmax)]:
+        o = _project(d, "depth", f"to: domain, method: {method}")
+        assert o.shape() == (2, 3, 1, 1)
+        vals = np.where(m, depth.astype(np.float64), np.nan)
+        np.testing.assert_allclose(o.read().data[..., 0, 0], fn(vals, (2, 3)), rtol=1e-12)
+    o = _project(d, "depth", "to: domain, method: count")
+    np.testing.assert_array_equal(o.read().data[..., 0, 0], (~np.isnan(depth) & m).sum((2, 3)))
+
+
+def test_project_zones(pdata):
+    d, depth, cls, zv, xp, zfp = pdata
+    with gulfo.open(d / "v.gulfo") as v:
+        dfull, cfull = v["depth"].read().data, v["cls"].read()
+    with gulfo.open_crosswalk(xp, grids=[d / "v.gulfo", d / "zones.gulfo"]) as xw:
+        for method in ["mean", "sum", "max", "count", "mode"]:
+            o = _project(d, "depth", f"to: z, method: {method}")
+            assert o.dims == ("entry", "year", "cell")
+            np.testing.assert_allclose(o.read().data, xw.project(dfull, method), rtol=1e-12, equal_nan=True, err_msg=method)
+        # by grid fingerprint, and the cells read alone
+        o = _project(d, "cls", f"to: '{zfp}', method: mode")
+        want = xw.project(cfull.data, "mode", fill=-1)
+        np.testing.assert_array_equal(o.read().data, want)
+        with gulfo.open(d / "zones.gulfo") as zf:
+            ids = list(np.asarray(zf.grid.ids()))
+        np.testing.assert_array_equal(o.read(cells=[12, 10]).data, want[:, [ids.index(12), ids.index(10)]])
+        # reverse: zone values to the pixels in each zone
+        r = gulfo.open_analysis(_yaml(d, """
+gulfo_analysis: 1
+inputs:
+  z: {dataset: z, array: zv}
+  x: {dataset: v, array: depth}
+steps:
+  - project: {of: z, to: grid(x), method: mean}
+outputs:
+  r: {}
+"""), library=d)["r"]
+        assert r.dims == ("entry", "y", "x")
+        np.testing.assert_allclose(r.read().data, xw.project(zv, "mean", reverse=True), rtol=1e-12, equal_nan=True)
+    with pytest.raises(gulfo.AnalysisError, match="method"):
+        _project(d, "depth", "to: z, method: median")
+    with pytest.raises(gulfo.AnalysisError, match="crosswalk"):
+        gulfo.open_analysis(_yaml(d, """
+gulfo_analysis: 1
+inputs:
+  z: {dataset: z, array: zv}
+steps:
+  - project: {to: c, method: mean}
+outputs:
+  r: {}
+"""), library=d)
+
+
+def test_blocks_are_deterministic(pdata):
+    """Small output chunks (many blocks, on several threads) give the same bits as one block."""
+    d, *_ = pdata
+    one = _project(d, "depth", "to: domain, method: mean").read().data
+    many = _project(d, "depth", "to: domain, method: mean", "chunks: [1, 1, 1, 1]").read().data
+    np.testing.assert_array_equal(one, many)
+    big = _project(d, "depth", "to: grid(c), method: sum").read().data
+    small = _project(d, "depth", "to: grid(c), method: sum", "chunks: [1, 1, 2, 3]").read().data
+    assert big.tobytes() == small.tobytes()

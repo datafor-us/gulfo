@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::array::Axis;
 use crate::collection::Collection;
+use crate::crosswalk::Crosswalk;
 use crate::data::{DType, NdArray, Scalar};
 use crate::error::Result;
 use crate::file::{File, Grids};
@@ -16,7 +17,7 @@ use crate::grid::Grid;
 use crate::library::Library;
 use crate::table::{Column, Table};
 
-use super::doc::{self, Align, Calc, CastSpec, Document, InputSpec, Op, SelVal, SelectSpec};
+use super::doc::{self, Align, Calc, CastSpec, Document, InputSpec, Op, ProjectSpec, SelVal, SelectSpec};
 use super::err;
 use super::eval::{self, Leaf, Program, Scope};
 use super::expr::{self, Expr, Lit, Name, SelCond, Selector};
@@ -149,6 +150,12 @@ pub trait Resolver {
     fn dataset(&self, id: &str) -> Result<Arc<dyn Dataset>>;
     /// A dataset by path or URL, relative to the analysis file.
     fn href(&self, href: &str) -> Result<Arc<dyn Dataset>>;
+    /// A grid by fingerprint.
+    fn grid(&self, fingerprint: &str) -> Result<Arc<Grid>>;
+    /// The crosswalk named (a library record's href, or a path relative to the analysis
+    /// file), else the one listed between grids `a` and `b` in either direction; None when
+    /// none is.
+    fn crosswalk(&self, a: &Arc<Grid>, b: &Arc<Grid>, name: Option<&str>) -> Result<Option<Crosswalk>>;
 }
 
 /// Opens files (`.gulfo`) and collections (`.gulfoc`) on the filesystem, relative to `base`,
@@ -181,6 +188,42 @@ impl Resolver for Paths {
             return Err(err(format!("href {href:?}: URLs are not supported here")));
         }
         self.open(&self.base.join(href))
+    }
+
+    fn grid(&self, fingerprint: &str) -> Result<Arc<Grid>> {
+        self.grids.resolve(fingerprint)
+    }
+
+    fn crosswalk(&self, a: &Arc<Grid>, b: &Arc<Grid>, name: Option<&str>) -> Result<Option<Crosswalk>> {
+        let open = |p: &Path| {
+            self.grids.add(a);
+            self.grids.add(b);
+            Crosswalk::open(p, &self.grids)
+        };
+        let href = |r: &Value| r.get("href").and_then(Value::as_str).unwrap_or_default().to_string();
+        if let Some(n) = name {
+            if let Some(lib) = &self.library {
+                let stem = |h: &str| h.rsplit_once('.').map_or(h.to_string(), |(s, _)| s.to_string());
+                if let Some(r) = lib.crosswalks().iter().find(|r| href(r) == n || stem(&href(r)) == n) {
+                    return open(&lib.href(&href(r))?).map(Some);
+                }
+            }
+            return open(&self.base.join(n)).map(Some);
+        }
+        let (Some(fa), Some(fb), Some(lib)) = (a.fingerprint(), b.fingerprint(), &self.library) else { return Ok(None) };
+        let other = |r: &Value| {
+            let side = |k: &str| r.get(k).and_then(Value::as_str);
+            (side("source") == Some(fa) && side("target") == Some(fb)) || (side("source") == Some(fb) && side("target") == Some(fa))
+        };
+        let recs: Vec<&Value> = lib.crosswalks_for(fa).into_iter().filter(|r| other(r)).collect();
+        match recs.as_slice() {
+            [] => Ok(None),
+            [r] => open(&lib.href(&href(r))?).map(Some),
+            rs => Err(err(format!(
+                "several crosswalks between the grids ({}): name one with \"crosswalk\"",
+                rs.iter().map(|r| href(r)).collect::<Vec<_>>().join(", ")
+            ))),
+        }
     }
 }
 
@@ -226,6 +269,7 @@ pub enum NodeOp {
     Calc { operands: Vec<OperandMap>, leaves: Vec<LeafSrc>, prog: Program },
     Cast { src: usize, saturate: bool },
     Reduce { src: usize, how: Reduction, agg: Agg, weights: Option<Vec<f64>>, min_count: u64 },
+    Project { src: usize, proj: super::project::Projection },
 }
 
 pub struct Node {
@@ -256,6 +300,34 @@ impl Analysis {
 
     pub fn schema(&self, name: &str) -> Result<&Schema> {
         Ok(&self.nodes[self.output(name)?.node].schema)
+    }
+
+    /// The step that removed catalog column or axis `name` on the way to output `output`
+    /// (ANALYSIS §9.2), or None when no input had it.
+    pub fn removed_by(&self, output: &str, name: &str) -> Result<Option<String>> {
+        let has = |n: usize| {
+            let s = &self.nodes[n].schema;
+            s.catalog.column(name).is_some() || s.axis(name).is_some()
+        };
+        fn sources(op: &NodeOp) -> Vec<usize> {
+            match op {
+                NodeOp::Input { .. } => vec![],
+                NodeOp::Select { src, .. } | NodeOp::Cast { src, .. } | NodeOp::Reduce { src, .. } | NodeOp::Project { src, .. } => vec![*src],
+                NodeOp::Calc { operands, .. } => operands.iter().map(|o| o.node).collect(),
+            }
+        }
+        let mut stack = vec![self.output(output)?.node];
+        while let Some(n) = stack.pop() {
+            if has(n) {
+                continue;
+            }
+            let srcs = sources(&self.nodes[n].op);
+            if srcs.iter().any(|&s| has(s)) {
+                return Ok(Some(self.nodes[n].label.clone()));
+            }
+            stack.extend(srcs.into_iter().rev());
+        }
+        Ok(None)
     }
 }
 
@@ -592,8 +664,31 @@ impl Builder<'_> {
                 let min_count = r.min_count.unwrap_or(0);
                 Ok(self.add(NodeOp::Reduce { src, how, agg, weights, min_count }, schema, label))
             }
-            Op::Project(_) => Err(err("project is not implemented yet")),
+            Op::Project(p) => {
+                let src = self.operand(&p.of)?;
+                self.project(src, p, label)
+            }
         }
+    }
+
+    fn project(&mut self, src: usize, p: &ProjectSpec, label: &str) -> Result<usize> {
+        let sch = &self.nodes[src].schema;
+        let to = p.to.trim();
+        let grid = if to == "domain" {
+            None
+        } else if let Some(name) = to.strip_prefix("grid(").and_then(|x| x.strip_suffix(')')) {
+            Some(self.nodes[self.named(name.trim())?].schema.grid.clone())
+        } else if to.starts_with(&format!("{}:", crate::grid::FINGERPRINT_SCHEME)) {
+            Some(self.resolver.grid(to)?)
+        } else {
+            Some(self.resolver.dataset(to)?.grid())
+        };
+        let xw = match &grid {
+            Some(g) if p.crosswalk.is_some() || !same_grid(&sch.grid, g) => self.resolver.crosswalk(&sch.grid, g, p.crosswalk.as_deref())?,
+            _ => None,
+        };
+        let (proj, schema) = super::project::build(sch, p, grid, xw)?;
+        Ok(self.add(NodeOp::Project { src, proj }, schema, label))
     }
 
     fn select(&mut self, src: usize, s: &SelectSpec, label: &str) -> Result<usize> {
@@ -947,6 +1042,9 @@ fn same_grid(a: &Grid, b: &Grid) -> bool {
     match (a, b) {
         (Grid::Subset(x), Grid::Subset(y)) => same_grid(&x.grid, &y.grid) && x.indexes == y.indexes,
         (Grid::Subset(_), _) | (_, Grid::Subset(_)) => false,
+        (Grid::Regular(x), Grid::Regular(y)) if x.fingerprint.is_none() && y.fingerprint.is_none() => {
+            x.crs == y.crs && x.transform == y.transform && x.shape == y.shape && x.mask(0).ok().flatten().is_none() && y.mask(0).ok().flatten().is_none()
+        }
         _ => a.fingerprint().is_some() && a.fingerprint() == b.fingerprint() && a.spatial_shape(0) == b.spatial_shape(0),
     }
 }

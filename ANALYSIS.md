@@ -276,7 +276,7 @@ Sums are computed in float64 (or exactly, for integer `sum` without weights, whe
 - `domain` is a grid of one cell whose polygon is the source grid's box. Projecting to it computes totals or means over the whole grid, and keeps the result in the one shape, with a spatial dim of length 1.
 - The crosswalk is found in the library (SPEC §8.3, `crosswalks`), or built from the grid definitions for `resample` (SPEC §3.8). `crosswalk: <id or href>` names one when there are several.
 - `method` is one of `mean`, `sum`, `min`, `max`, `mode` and `count`, as SPEC §3.9 defines them. It is required.
-- Catalog and axes are unchanged. `count` gives int64, `mean` float64, `sum` the dtype rule of §4.5, and the others the input's dtype.
+- Catalog and axes are unchanged. `count` gives int64, `mean` float64, and `min`, `max` and `mode` the input's dtype. `sum` gives int64 for integer and bool inputs when every source cell lies whole in one target cell (zones forward, `domain`, a resample whose cells align), since its weights are then all 1; otherwise float64.
 
 ---
 
