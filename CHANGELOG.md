@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.2.0](https://github.com/datafor-us/gulfo/compare/v0.1.1...v0.2.0) (2026-12-23)
+
+
+### Features
+
+* analyses in libraries ([3196ec9](https://github.com/datafor-us/gulfo/commit/3196ec9da20067d374d616eec8ef22ed8eaa240c))
+* analyses in the C API and Fortran module ([4f75077](https://github.com/datafor-us/gulfo/commit/4f75077703a147188301769a4f87ef86aaa90ef6))
+* analysis benchmark and faster evaluation ([d3ac3b5](https://github.com/datafor-us/gulfo/commit/d3ac3b5c6d33c325b54c2ea62f4f7cea8dddcee0))
+* analysis conformance cases ([f49bb61](https://github.com/datafor-us/gulfo/commit/f49bb6112898cb05132a01572de92a36f6ed6a4e))
+* analysis engine core (calculate, mask, cast, select) ([a766d80](https://github.com/datafor-us/gulfo/commit/a766d808b1441de4deb19b0672302d62c35f8352))
+* analysis overviews and materialization ([a949a69](https://github.com/datafor-us/gulfo/commit/a949a6988b5501b239835ead7d8b69b1e69df042))
+* analysis projections and block evaluation ([a4904e2](https://github.com/datafor-us/gulfo/commit/a4904e2644ed91ae7054d0d84cfb1d9650fddab8))
+* analysis reductions over entries and axes ([d230b08](https://github.com/datafor-us/gulfo/commit/d230b08f1d7e63bf1f0a2e47dc7df8300909c8ef))
+* collection index attrs and dataset ids in libraries ([1f5efb2](https://github.com/datafor-us/gulfo/commit/1f5efb231dca6cd300c8d57756d7d533bb21d401))
+
+
+### Bug Fixes
+
+* build without the analysis feature ([04633a4](https://github.com/datafor-us/gulfo/commit/04633a493ae43cbb86204dcf714eb55e8f5096cb))
+* pass ruff and refresh third-party licenses ([c4803cc](https://github.com/datafor-us/gulfo/commit/c4803ccda7ab8135e044a4077670fa59bcbe61c3))
+* **py:** use mimalloc v2 to avoid a segfault on new threads ([6f0f46c](https://github.com/datafor-us/gulfo/commit/6f0f46c3034ce412f08ffe7f84cf84e68e637eb6))
+* sample nearest overviews like GDAL and keep selected values exact ([3bab5f8](https://github.com/datafor-us/gulfo/commit/3bab5f8947189d05225444c0edb4b810721a2f1e))
+
+
+### Performance Improvements
+
+* analysis evaluation guided by profiling ([8bebebc](https://github.com/datafor-us/gulfo/commit/8bebebc05271efb1e50b862cb9d36b77150ca9db))
+* broadcast zones onto pixels directly, with nearest overviews ([85604bb](https://github.com/datafor-us/gulfo/commit/85604bbcfde187ee8d82e0394a00bee52dabf01d))
+* compute broadcasts once per zone, a tile at a time ([4828ff5](https://github.com/datafor-us/gulfo/commit/4828ff59eaef7e889eb52b709c7322b6e4a8908d))
+* decode sized zstd frames in one call ([6550b20](https://github.com/datafor-us/gulfo/commit/6550b2073df166786d0d7d52e0a5cc8946e29691))
+* evaluate analyses tile by tile ([9dad2d4](https://github.com/datafor-us/gulfo/commit/9dad2d498427f305e87c4a3e2d4f2eb33f96372e))
+* evaluate case and in-lists directly ([b29ce78](https://github.com/datafor-us/gulfo/commit/b29ce7878ee6346637e18444b56d8e998e906b6b))
+
 ## [0.1.1](https://github.com/datafor-us/gulfo/compare/v0.1.0...v0.1.1) (2026-12-20)
 
 
