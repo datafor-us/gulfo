@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "pco",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-c"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gulfo",
  "serde_json",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-py"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gulfo",
  "mimalloc",
