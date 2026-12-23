@@ -291,7 +291,7 @@ def test_reduce_axis(rdata):
 
 
 def test_reduce_mode_overflow_and_errors(rdata):
-    d, _, m = rdata
+    d, _, _m = rdata
     # ties go to the smaller value; the missing value is skipped
     o = _reduce(d, "{axis: day, aggregate: mode}", "m")
     assert o.dtype == np.int8
@@ -363,7 +363,7 @@ outputs:
 
 
 def test_project_resample_and_domain(pdata):
-    d, depth, cls, *_ = pdata
+    d, depth, _cls, *_ = pdata
     with gulfo.open(d / "v.gulfo") as v, gulfo.open(d / "c.gulfo") as c:
         xw = gulfo.Crosswalk.resample(v, c)
         dfull, cfull = v["depth"].read().data, v["cls"].read().data
@@ -394,7 +394,7 @@ def test_project_resample_and_domain(pdata):
 
 
 def test_project_zones(pdata):
-    d, depth, cls, zv, xp, zfp = pdata
+    d, _depth, _cls, zv, xp, zfp = pdata
     with gulfo.open(d / "v.gulfo") as v:
         dfull, cfull = v["depth"].read().data, v["cls"].read()
     with gulfo.open_crosswalk(xp, grids=[d / "v.gulfo", d / "zones.gulfo"]) as xw:

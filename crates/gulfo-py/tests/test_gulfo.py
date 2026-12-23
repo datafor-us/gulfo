@@ -448,7 +448,7 @@ def test_collection_index_attrs(tmp_path):
     man = gulfo.write_collection_index(tmp_path / "c.gulfoc", paths)
     want = {k: v for k, v in ATTRS.items()} | {"edited": True, "dataset": {"variable": "depth", "grid": "g", "deep": {"a": 1}}}
     assert man["attrs"] == want
-    with gulfo.open_collection(tmp_path / "c.gulfoc") as c:
+    with gulfo.open_collection(tmp_path / "c.gulfoc"):
         pass
     man = gulfo.write_collection_index(tmp_path / "d.gulfoc", paths, attrs={"id": "depth/all", "title": "Depth"})
     assert man["attrs"] == {"id": "depth/all", "title": "Depth"}
