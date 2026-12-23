@@ -75,6 +75,8 @@ pub enum Node {
     And(Box<Typed>, Box<Typed>),
     Or(Box<Typed>, Box<Typed>),
     IsNull(Box<Typed>, bool),
+    /// `x [not] in (...)` of int or float literals of `x`'s type: the `=`s ored together.
+    In(Box<Typed>, Col, bool),
     /// A function, with constant arguments (decimals, a unit, a month) after the values.
     Func(Func, Vec<Typed>, Vec<i64>),
     Cast(Box<Typed>, DType),
@@ -264,6 +266,23 @@ impl Binder<'_> {
             Expr::IsNull(x, neg, _) => typed(Node::IsNull(Box::new(self.bind(x)?), *neg), Ty::Bool, pos),
             Expr::In(x, items, neg, _) => {
                 let x = self.bind(x)?;
+                let lits = items.iter().map(|it| self.constant(it).map(|c| lit_col(&c))).collect::<Result<Vec<Col>>>()?;
+                let set = match x.ty {
+                    Ty::Int => lits
+                        .iter()
+                        .map(|c| if let Arr::Int(v) = &c.arr { Some(v[0]) } else { None })
+                        .collect::<Option<Vec<_>>>()
+                        .map(Arr::Int),
+                    Ty::Float => lits
+                        .iter()
+                        .map(|c| if let Arr::Float(v) = &c.arr { Some(v[0]) } else { None })
+                        .collect::<Option<Vec<_>>>()
+                        .map(Arr::Float),
+                    _ => None,
+                };
+                if let Some(set) = set.filter(|_| !items.is_empty()) {
+                    return Ok(typed(Node::In(Box::new(x), Col::new(set, None), *neg), Ty::Bool, pos));
+                }
                 let mut acc: Option<Typed> = None;
                 for it in items {
                     let c = self.constant(it)?;
@@ -894,6 +913,16 @@ impl<'a> Ev<'a> {
                 let Arr::Bool(a) = v.col.arr else { unreachable!() };
                 V { col: Col::new(Arr::Bool(a.iter().map(|b| !b).collect()), v.col.valid), shape: v.shape }
             }
+            Node::In(x, set, neg) => {
+                let v = self.eval_cow(x)?;
+                let r: Vec<bool> = match (&v.col.arr, &set.arr) {
+                    // without an early exit, so the loops vectorize
+                    (Arr::Int(a), Arr::Int(s)) => a.iter().map(|x| s.iter().fold(false, |r, y| r | (x == y)) != *neg).collect(),
+                    (Arr::Float(a), Arr::Float(s)) => a.iter().map(|x| s.iter().fold(false, |r, y| r | (x == y)) != *neg).collect(),
+                    _ => unreachable!(),
+                };
+                V { col: Col::new(Arr::Bool(r), v.col.valid.clone()), shape: v.shape.clone() }
+            }
             Node::IsNull(x, neg) => {
                 let v = self.eval(x)?;
                 let ok = v.col.validity();
@@ -1033,14 +1062,21 @@ impl<'a> Ev<'a> {
             Node::Case(arms, other) => {
                 let mut vs = Vec::new();
                 for (c, v) in arms {
-                    vs.push(self.eval(c)?);
-                    vs.push(self.eval(v)?);
+                    vs.push(self.eval_cow(c)?);
+                    vs.push(self.eval_cow(v)?);
                 }
                 if let Some(o) = other {
-                    vs.push(self.eval(o)?);
+                    vs.push(self.eval_cow(o)?);
                 }
-                let (cols, shape) = broadcast_all(vs);
+                // the conditions at full length, the values kept as one element if they are
+                let shape = vs.iter().fold(vec![1; vs[0].shape.len()], |s: Vec<usize>, v| union_shape(&s, &v.shape));
                 let n: usize = shape.iter().product();
+                let cols: Vec<Cow<Col>> =
+                    vs.into_iter().enumerate().map(|(k, v)| fit(v, &shape, k % 2 == 1 || k == 2 * arms.len())).collect();
+                if let Some(col) = case_select(&cols, arms.len(), other.is_some(), t.ty, n) {
+                    return Ok(V { col, shape });
+                }
+                let cols: Vec<Col> = cols.into_iter().map(|c| if c.len() == n { c.into_owned() } else { c.repeat(n) }).collect();
                 let m = arms.len();
                 let mut pick: Vec<Option<(usize, usize)>> = vec![None; n];
                 for (i, p) in pick.iter_mut().enumerate() {
@@ -1291,6 +1327,65 @@ fn select(cols: &[Cow<Col>], ty: Ty) -> Option<Col> {
     Some(Col::new(arr, valid))
 }
 
+/// `case` over columns `[cond, value, cond, value, ..., other]` (`m` arms; the values may be
+/// one element) of one numeric or bool type, element by element; None for other types,
+/// which `gather_picks` handles.
+fn case_select(cols: &[Cow<Col>], m: usize, other: bool, ty: Ty, n: usize) -> Option<Col> {
+    if !matches!(ty, Ty::Bool | Ty::Int | Ty::Float) {
+        return None;
+    }
+    let vals: Vec<&Col> = (0..m).map(|a| &*cols[2 * a + 1]).chain(other.then(|| &*cols[2 * m])).collect();
+    // the conditions with their missing elements false
+    let conds: Vec<Cow<[bool]>> = (0..m)
+        .map(|a| {
+            let c = &cols[2 * a];
+            let Arr::Bool(v) = &c.arr else { unreachable!() };
+            match &c.valid {
+                None => Cow::Borrowed(v.as_slice()),
+                Some(ok) => Cow::Owned(v.iter().zip(ok).map(|(&v, &o)| v && o).collect()),
+            }
+        })
+        .collect();
+    const NONE: u8 = u8::MAX;
+    if vals.len() >= NONE as usize {
+        return None;
+    }
+    // the value each element takes: the first true condition's, so later arms go first
+    let mut which = vec![if other { m as u8 } else { NONE }; n];
+    for (a, c) in conds.iter().enumerate().rev() {
+        for (w, &c) in which.iter_mut().zip(c.iter()) {
+            *w = if c { a as u8 } else { *w };
+        }
+    }
+    fn at<T: Copy>(v: &[T], i: usize) -> T {
+        v[if v.len() == 1 { 0 } else { i }]
+    }
+    let ok = |c: &Col, i: usize| !matches!(c.arr, Arr::Null(_)) && c.valid.as_ref().is_none_or(|v| at(v, i));
+    let valid = if other && vals.iter().all(|c| c.valid.is_none() && !matches!(c.arr, Arr::Null(_))) {
+        None
+    } else {
+        Some(which.iter().enumerate().map(|(i, &w)| w != NONE && ok(vals[w as usize], i)).collect())
+    };
+    macro_rules! sel {
+        ($var:ident, $zero:expr) => {{
+            let xs: Vec<&[_]> = vals
+                .iter()
+                .map(|c| match &c.arr {
+                    Arr::$var(v) => Some(v.as_slice()),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            Arr::$var(which.iter().enumerate().map(|(i, &w)| if w == NONE { $zero } else { at(xs[w as usize], i) }).collect())
+        }};
+    }
+    let arr = match ty {
+        Ty::Bool => sel!(Bool, false),
+        Ty::Int => sel!(Int, 0),
+        _ => sel!(Float, 0.0),
+    };
+    Some(Col::new(arr, valid))
+}
+
 /// For each element, the value at `(column, index)` of `cols`, or missing for None.
 fn gather_picks(cols: &[Col], pick: &[Option<(usize, usize)>], ty: Ty) -> Col {
     let n = pick.len();
@@ -1466,6 +1561,32 @@ mod tests {
         assert_eq!(opt_i(&run("where(x > 1, x)", vec![("x", x.clone())]).unwrap()), [None, Some(2), Some(3), None]);
         assert_eq!(opt_i(&run("where(x > 1, x, -1)", vec![("x", x.clone())]).unwrap()), [Some(-1), Some(2), Some(3), Some(-1)]);
         assert_eq!(opt_i(&run("clamp(x, 2, 2)", vec![("x", x.clone())]).unwrap()), [Some(2), Some(2), Some(2), None]);
+        // in-lists: a missing value stays missing, as the ored `=`s leave it
+        assert_eq!(opt_b(&run("x not in (1, 3)", vec![("x", x.clone())]).unwrap()), [Some(false), Some(true), Some(false), None]);
+        assert_eq!(opt_b(&run("x in (2, 2.5)", vec![("x", x.clone())]).unwrap()), [Some(false), Some(true), Some(false), None]);
+        let f = Col::new(Arr::Float(vec![f64::NAN, -0.0, 2.5, 1.0]), Some(vec![true, true, true, false]));
+        assert_eq!(opt_b(&run("f in (0.0, 2.5)", vec![("f", f.clone())]).unwrap()), [Some(false), Some(true), Some(true), None]);
+        assert_eq!(opt_b(&run("f not in (0.0, 2.5)", vec![("f", f.clone())]).unwrap()), [Some(true), Some(false), Some(false), None]);
+        // case: a missing condition is not taken, a taken value may be missing, and values
+        // may be columns or one element
+        let b = Col::new(Arr::Bool(vec![true, false, true, true]), Some(vec![true, true, false, true]));
+        assert_eq!(
+            opt_i(&run("case when b then x when x > 1 then 7 end", vec![("b", b.clone()), ("x", x.clone())]).unwrap()),
+            [Some(1), Some(7), Some(7), None]
+        );
+        assert_eq!(
+            opt_i(&run("case when b then 5 else x end", vec![("b", b.clone()), ("x", x.clone())]).unwrap()),
+            [Some(5), Some(2), Some(3), Some(5)]
+        );
+        assert_eq!(
+            opt_b(&run("case when x > 1 then b end", vec![("b", b.clone()), ("x", x.clone())]).unwrap()),
+            [None, Some(false), None, None]
+        );
+        assert_eq!(
+            opt_f(&run("case when x > 1 then 1.5 else 0 end", vec![("x", x.clone())]).unwrap()),
+            [Some(0.0), Some(1.5), Some(1.5), Some(0.0)]
+        );
+        assert_eq!(opt_i(&run("case when x > 1 then null else 4 end", vec![("x", x.clone())]).unwrap()), [Some(4), None, None, Some(4)]);
     }
 
     #[test]
