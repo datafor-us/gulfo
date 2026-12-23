@@ -102,7 +102,7 @@ fn materialize_streams() {
     let (ps, pl) = (peak(&dir, small), peak(&dir, large));
     let out_bytes = large * N * N * 8;
     eprintln!("peak: {} MB for {small} entries, {} MB for {large} ({} MB of output)", ps >> 20, pl >> 20, out_bytes >> 20);
-    assert!(pl < out_bytes / 2, "peak {pl} for {out_bytes} bytes of output");
+    assert!(pl < out_bytes / 4, "peak {pl} for {out_bytes} bytes of output");
     assert!(pl < ps + ps / 2 + (16 << 20), "peak grows with the result: {ps} -> {pl}");
     let _ = std::fs::remove_dir_all(&dir);
 }

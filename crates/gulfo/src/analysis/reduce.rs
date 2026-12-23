@@ -15,6 +15,7 @@ use super::doc::{ReduceSpec, Weight};
 use super::err;
 use super::exec::{Region, dedup};
 use super::plan::{Analysis, Columns, Key, NodeOp, Schema, default_fill, eval_cols, keys};
+use super::tile::{Prep, TILE};
 use super::value::{Arr, Col, V, format_date, format_timestamp};
 
 /// Elements a reduction evaluates its source over at a time.
@@ -507,6 +508,90 @@ impl Acc {
         Ok(())
     }
 
+    /// Fold source elements `at..at + len` of `col`, element `at + t` into output element
+    /// `to(t).0` with weight `to(t).1`, from source axis position `p`, as `fold` does one by
+    /// one. Sums, means and counts take a direct loop.
+    #[inline]
+    pub(super) fn fold_run(
+        &mut self,
+        col: &Col,
+        src: &Src,
+        at: usize,
+        len: usize,
+        p: usize,
+        to: impl Fn(usize) -> (usize, f64),
+    ) -> Result<()> {
+        let ok = |t: usize| col.valid.as_ref().is_none_or(|v| v[at + t]);
+        // runs of values for one output element fold into registers, in the same order
+        match (self.agg, src) {
+            (Agg::Count, Src::Int(_) | Src::Bool(_)) => {
+                for t in 0..len {
+                    if ok(t) {
+                        self.count[to(t).0] += 1;
+                    }
+                }
+            }
+            (Agg::Sum | Agg::Mean, Src::Float(v)) if self.isum.is_empty() => {
+                let mean = self.agg == Agg::Mean;
+                let mut cur = usize::MAX;
+                let (mut n, mut fs, mut ws) = (0u64, 0.0, 0.0);
+                for (t, &x) in v[at..at + len].iter().enumerate() {
+                    if ok(t) && !x.is_nan() {
+                        let (o, w) = to(t);
+                        if o != cur {
+                            if cur != usize::MAX {
+                                self.flush_f(cur, n, fs, ws, mean);
+                            }
+                            (cur, n, fs, ws) = (o, self.count[o], self.fsum[o], if mean { self.wsum[o] } else { 0.0 });
+                        }
+                        n += 1;
+                        fs += w * x;
+                        ws += w;
+                    }
+                }
+                if cur != usize::MAX {
+                    self.flush_f(cur, n, fs, ws, mean);
+                }
+            }
+            (Agg::Sum, Src::Int(v)) if !self.isum.is_empty() => {
+                let mut cur = usize::MAX;
+                let (mut n, mut is) = (0u64, 0i64);
+                for (t, &x) in v[at..at + len].iter().enumerate() {
+                    if ok(t) {
+                        let o = to(t).0;
+                        if o != cur {
+                            if cur != usize::MAX {
+                                (self.count[cur], self.isum[cur]) = (n, is);
+                            }
+                            (cur, n, is) = (o, self.count[o], self.isum[o]);
+                        }
+                        n += 1;
+                        is = is.checked_add(x).ok_or_else(|| err("an integer sum overflows int64"))?;
+                    }
+                }
+                if cur != usize::MAX {
+                    (self.count[cur], self.isum[cur]) = (n, is);
+                }
+            }
+            _ => {
+                for t in 0..len {
+                    if is_valid(col, src, at + t) {
+                        let (o, w) = to(t);
+                        self.fold(o, src, at + t, w, p)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flush_f(&mut self, o: usize, n: u64, fs: f64, ws: f64, mean: bool) {
+        (self.count[o], self.fsum[o]) = (n, fs);
+        if mean {
+            self.wsum[o] = ws;
+        }
+    }
+
     /// The results, valid where at least `min_count` (and one) values were folded.
     pub(super) fn finish(self, dtype: DType, min_count: u64, axis: Option<&Axis>) -> Result<Col> {
         let n = self.count.len();
@@ -571,6 +656,32 @@ pub(super) fn is_valid(c: &Col, src: &Src, i: usize) -> bool {
     c.is_valid(i) && !matches!(src, Src::Float(v) if v[i].is_nan())
 }
 
+/// Fold a source's values, tile by tile, into `acc`. The source has `rows` rows of `inner`
+/// elements; row `o * nu + u` (with `nu = contrib.len()`) adds, for each `(c, w, p)` of
+/// `contrib[u]`, to output row `o * n_c + c` with weight `w` from source axis position `p`.
+/// Each output element receives its values in row order, as a whole-batch fold would.
+fn fold_tiles(acc: &mut Acc, src: &Prep, rows: usize, inner: usize, n_c: usize, contrib: &[Vec<(usize, f64, usize)>]) -> Result<()> {
+    let n = rows * inner;
+    let nu = contrib.len();
+    for s0 in (0..n).step_by(TILE) {
+        let e = (s0 + TILE).min(n);
+        let col = src.tile(s0..e)?;
+        let s = Src::of(&col);
+        let mut f = s0;
+        while f < e {
+            let (row, t0) = (f / inner, f % inner);
+            let len = (inner - t0).min(e - f);
+            let (o, u, at) = (row / nu, row % nu, f - s0);
+            for &(c, w, p) in &contrib[u] {
+                let bo = (o * n_c + c) * inner + t0;
+                acc.fold_run(&col, &s, at, len, p, |t| (bo + t, w))?;
+            }
+            f += len;
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate reduce node `n` over region `r` at `level`.
 pub(super) fn eval(a: &Analysis, n: usize, r: &Region, level: usize) -> Result<V> {
     let node = &a.nodes[n];
@@ -590,18 +701,12 @@ pub(super) fn eval(a: &Analysis, n: usize, r: &Region, level: usize) -> Result<V
             if let Some(per) = BATCH.checked_div(inner) {
                 for batch in pairs.chunks(per.max(1)) {
                     let (uniq, inv) = dedup(&batch.iter().map(|p| p.1).collect::<Vec<_>>());
-                    let sr = Region { entries: uniq, axes: r.axes.clone(), spatial: r.spatial.clone() };
-                    let v = a.eval_node(*src, &sr, level)?;
-                    let s = Src::of(&v.col);
+                    let mut contrib = vec![Vec::new(); uniq.len()];
                     for (j, &(k, se)) in batch.iter().enumerate() {
-                        let w = weights.as_ref().map_or(1.0, |w| w[se]);
-                        let (bi, bo) = (inv[j] * inner, k * inner);
-                        for t in 0..inner {
-                            if is_valid(&v.col, &s, bi + t) {
-                                acc.fold(bo + t, &s, bi + t, w, 0)?;
-                            }
-                        }
+                        contrib[inv[j]].push((k, weights.as_ref().map_or(1.0, |w| w[se]), 0));
                     }
+                    let sr = Region { entries: uniq, axes: r.axes.clone(), spatial: r.spatial.clone() };
+                    fold_tiles(&mut acc, &a.prepare(*src, &sr, level)?, contrib.len(), inner, shape[0], &contrib)?;
                 }
             }
         }
@@ -639,24 +744,14 @@ pub(super) fn eval(a: &Analysis, n: usize, r: &Region, level: usize) -> Result<V
                 let mut axes: Vec<Vec<usize>> = r.axes[..ax].to_vec();
                 axes.push(uniq.clone());
                 axes.extend(r.axes[ax + k..].iter().cloned());
-                let sr = Region { entries: r.entries.clone(), axes, spatial: r.spatial.clone() };
-                let v = a.eval_node(*src, &sr, level)?;
-                let s = Src::of(&v.col);
-                let nu = uniq.len();
+                let mut contrib = vec![Vec::new(); uniq.len()];
                 for c in start..end {
                     for &p in &members[combos[c]] {
-                        let u = seen[&p];
-                        let w = weights.as_ref().map_or(1.0, |w| w[p]);
-                        for o in 0..outer {
-                            let (bi, bo) = ((o * nu + u) * inner, (o * n_c + c) * inner);
-                            for t in 0..inner {
-                                if is_valid(&v.col, &s, bi + t) {
-                                    acc.fold(bo + t, &s, bi + t, w, p)?;
-                                }
-                            }
-                        }
+                        contrib[seen[&p]].push((c, weights.as_ref().map_or(1.0, |w| w[p]), p));
                     }
                 }
+                let sr = Region { entries: r.entries.clone(), axes, spatial: r.spatial.clone() };
+                fold_tiles(&mut acc, &a.prepare(*src, &sr, level)?, outer * uniq.len(), inner, n_c, &contrib)?;
                 start = end;
             }
         }

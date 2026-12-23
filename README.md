@@ -184,15 +184,15 @@ a.materialize("exceedance.gulfo")                                     # exact ov
 
 | Analysis | Engine | NumPy | Polars (long) |
 |---|---:|---:|---:|
-| calculate: `where(depth > 0.3, depth * 3.2808, 0)` | 0.84 s | 0.89 s | 0.60 s |
-| reduce: mean over the runs of each scenario | 0.80 s | 0.80 s | 2.63 s |
-| probability: fraction of runs with depth > 1 | 0.91 s | 0.93 s | 2.58 s |
-| domain: cells with depth > 1, per entry and year | 0.71 s | 0.32 s | 0.15 s |
-| probability, 128×128 window | 58 ms | 61 ms | 48 ms |
-| probability, overview level 2, `prefer="speed"` | 62 ms | 58 ms | |
-| probability, overview level 2, exact | 0.99 s | | |
+| calculate: `where(depth > 0.3, depth * 3.2808, 0)` | 0.50 s | 0.83 s | 0.60 s |
+| reduce: mean over the runs of each scenario | 0.60 s | 0.79 s | 2.59 s |
+| probability: fraction of runs with depth > 1 | 0.67 s | 0.94 s | 2.52 s |
+| domain: cells with depth > 1, per entry and year | 0.45 s | 0.31 s | 0.15 s |
+| probability, 128×128 window | 57 ms | 58 ms | 43 ms |
+| probability, overview level 2, `prefer="speed"` | 52 ms | 59 ms | |
+| probability, overview level 2, exact | 0.64 s | | |
 
-Materializing the probability with its overviews took 1.8 s; an exact level 2 read from the result then took 7 ms. The engine evaluates in blocks of whole chunks, in parallel, and runs each calculation over cache-sized tiles of a block. It tracks missing values per element and computes in float64, so it moves more memory per value than NumPy does; it is about even with NumPy on whole-array calculations and reductions, slower on the domain sum, and faster than a long frame on reductions. Selections read only the chunks they need.
+Materializing the probability with its overviews took 1.6 s; an exact level 2 read from the result then took 6 ms. The engine evaluates in blocks of whole chunks, in parallel, and runs each block's chain of steps, from decoded values to output, over cache-sized tiles; reductions and projections fold their sources a tile at a time. It computes in float64 and tracks missing values only where some are missing. It is faster than NumPy on whole-array calculations and reductions, slower on the domain sum, and faster than a long frame on reductions. Selections read only the chunks they need.
 
 ### Remote reading
 

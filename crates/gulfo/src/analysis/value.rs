@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::data::{DType, Data, Scalar, with_data};
+use crate::data::{DType, Data, Scalar};
 use crate::error::Result;
 use crate::table::{ColType, Column, Values};
 
@@ -336,37 +336,52 @@ impl Col {
     /// A stored array's values: missing where they equal `fill` or are NaN. uint64 values
     /// above the int64 range are an error.
     pub fn from_data(data: &Data, fill: Option<Scalar>) -> Result<Col> {
-        // floats without a fill value (the common case): convert and find NaN in one pass
-        if fill.is_none_or(|f| matches!(f, Scalar::Float(x) if x.is_nan())) {
-            match data {
-                // flags only when something is missing
-                Data::Float32(v) if !v.iter().any(|x| x.is_nan()) => {
-                    return Ok(Col::new(Arr::Float(v.iter().map(|&x| x as f64).collect()), None));
-                }
-                Data::Float32(v) => {
-                    let (arr, valid) = v.iter().map(|&x| (x as f64, !x.is_nan())).unzip();
-                    return Ok(Col::new(Arr::Float(arr), Some(valid)));
-                }
-                Data::Float64(v) if !v.iter().any(|x| x.is_nan()) => return Ok(Col::new(Arr::Float(v.clone()), None)),
-                Data::Float64(v) => return Ok(Col::new(Arr::Float(v.clone()), Some(v.iter().map(|x| !x.is_nan()).collect()))),
-                _ => {}
-            }
+        Col::from_data_range(data, 0..data.len(), fill)
+    }
+
+    /// Elements `r` of a stored array, as [`Col::from_data`] gives them; flags only when
+    /// one is missing.
+    pub fn from_data_range(data: &Data, r: std::ops::Range<usize>, fill: Option<Scalar>) -> Result<Col> {
+        use crate::data::Element;
+        let fill = fill.filter(|f| !matches!(f, Scalar::Float(x) if x.is_nan()));
+        fn flags<T: Copy>(v: &[T], miss: impl Fn(T) -> bool) -> Option<Vec<bool>> {
+            v.iter().any(|&x| miss(x)).then(|| v.iter().map(|&x| !miss(x)).collect())
         }
-        let valid = data.valid(fill);
-        #[allow(clippy::unnecessary_cast)]
-        let arr = match data {
-            Data::Bool(v) => Arr::Bool(v.iter().map(|&x| x != 0).collect()),
-            Data::Float32(v) => Arr::Float(v.iter().map(|&x| x as f64).collect()),
-            Data::Float64(v) => Arr::Float(v.clone()),
+        fn int<T: Element + PartialEq + Into<i64>>(v: &[T], fill: Option<Scalar>) -> Col {
+            let f = fill.map(T::from_scalar);
+            Col::new(Arr::Int(v.iter().map(|&x| x.into()).collect()), f.and_then(|f| flags(v, |x| x == f)))
+        }
+        fn float<T: Element + PartialEq>(v: &[T], fill: Option<Scalar>) -> Col {
+            let f = fill.map(T::from_scalar);
+            let valid = flags(v, |x: T| x.to_f64().is_nan() || f.is_some_and(|f| x == f));
+            Col::new(Arr::Float(v.iter().map(|&x| x.to_f64()).collect()), valid)
+        }
+        Ok(match data {
+            Data::Bool(v) => {
+                let v = &v[r];
+                let f = fill.map(|f| (f.as_f64() != 0.0) as u8);
+                Col::new(Arr::Bool(v.iter().map(|&x| x != 0).collect()), f.and_then(|f| flags(v, |x| x == f)))
+            }
+            Data::Int8(v) => int(&v[r], fill),
+            Data::Int16(v) => int(&v[r], fill),
+            Data::Int32(v) => int(&v[r], fill),
+            Data::Int64(v) => int(&v[r], fill),
+            Data::UInt8(v) => int(&v[r], fill),
+            Data::UInt16(v) => int(&v[r], fill),
+            Data::UInt32(v) => int(&v[r], fill),
             Data::UInt64(v) => {
-                if v.iter().zip(&valid).any(|(&x, &ok)| ok && x > i64::MAX as u64) {
+                let v = &v[r];
+                let f = fill.map(u64::from_scalar);
+                let valid = f.and_then(|f| flags(v, |x| x == f));
+                let ok = |i: usize| valid.as_ref().is_none_or(|m| m[i]);
+                if v.iter().enumerate().any(|(i, &x)| x > i64::MAX as u64 && ok(i)) {
                     return Err(err("a uint64 value is above the int64 range"));
                 }
-                Arr::Int(v.iter().map(|&x| x as i64).collect())
+                Col::new(Arr::Int(v.iter().map(|&x| x as i64).collect()), valid)
             }
-            d => Arr::Int(with_data!(d, v => v.iter().map(|&x| x as i64).collect())),
-        };
-        Ok(Col::new(arr, Some(valid)))
+            Data::Float32(v) => float(&v[r], fill),
+            Data::Float64(v) => float(&v[r], fill),
+        })
     }
 
     /// A table column's values; nulls and NaN are missing.

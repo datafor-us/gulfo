@@ -635,6 +635,68 @@ impl<'a> SharedOut<'a> {
         with_data!(&src.data, v => unsafe { scatter_raw(v, &src.shape, spos, self.ptr.cast(), &self.shape, dpos) });
         Ok(())
     }
+
+    /// Copy `src`, elements `start..` (in row-major order) of a box of shape `box_shape`, to
+    /// the output positions of that box: the cross product of `dpos`, one list per dim.
+    ///
+    /// # Safety
+    /// No other thread may write any of the positions `dpos` while the output is shared.
+    pub(crate) unsafe fn write_run(&self, src: &Data, box_shape: &[usize], start: usize, dpos: &[Vec<usize>]) -> Result<()> {
+        if src.dtype() != self.dtype {
+            return Err(value_err("dtype mismatch"));
+        }
+        let nd = box_shape.len();
+        assert!(dpos.len() == nd && self.shape.len() == nd, "write_run: dimensions differ");
+        assert!(dpos.iter().zip(box_shape).all(|(p, &n)| p.len() == n), "write_run: position counts differ");
+        assert!(dpos.iter().zip(&self.shape).all(|(p, &n)| p.iter().all(|&i| i < n)), "write_run: position out of range");
+        assert!(start + src.len() <= box_shape.iter().product::<usize>(), "write_run: past the box");
+        // SAFETY: the dtypes match, so the pointer has the element type of `v`
+        with_data!(src, v => unsafe { write_run_raw(v, box_shape, start, self.ptr.cast(), &self.shape, dpos) });
+        Ok(())
+    }
+}
+
+/// `SharedOut::write_run` on raw memory: row by row, one copy per row where the output's
+/// positions along the last dim are a run.
+///
+/// # Safety
+/// `dst` holds `dst_shape` elements and no other thread writes the positions `dpos`.
+unsafe fn write_run_raw<T: Copy>(src: &[T], box_shape: &[usize], start: usize, dst: *mut T, dst_shape: &[usize], dpos: &[Vec<usize>]) {
+    let nd = box_shape.len();
+    if src.is_empty() {
+        return;
+    }
+    if nd == 0 {
+        unsafe { *dst = src[0] };
+        return;
+    }
+    let ds = strides(dst_shape);
+    let last = nd - 1;
+    let w = box_shape[last];
+    let cols = &dpos[last];
+    let run = cols.windows(2).all(|p| p[1] == p[0] + 1);
+    let (mut row, mut col) = (start / w, start % w);
+    let mut done = 0;
+    while done < src.len() {
+        // the output offset of this row of the box
+        let (mut rest, mut base) = (row, 0);
+        for a in (0..last).rev() {
+            base += dpos[a][rest % box_shape[a]] * ds[a];
+            rest /= box_shape[a];
+        }
+        let n = (w - col).min(src.len() - done);
+        let from = &src[done..done + n];
+        if run {
+            unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), dst.add(base + cols[col]), n) }
+        } else {
+            for (x, &c) in from.iter().zip(&cols[col..col + n]) {
+                unsafe { *dst.add(base + c) = *x };
+            }
+        }
+        done += n;
+        row += 1;
+        col = 0;
+    }
 }
 
 /// Write `src` (shape `box_shape`) into `dst` at `start`.
@@ -1176,6 +1238,27 @@ impl<'a> NdRef<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_written_to_a_box() {
+        // a 2x3 box at rows [3, 1] and columns [0, 2, 3] (not a run) of a 4x4 array, and at
+        // columns [1, 2, 3] (a run); written in two parts that split a row
+        for cols in [vec![0, 2, 3], vec![1, 2, 3]] {
+            let mut out = vec![0i32; 16];
+            let shared = SharedOut::new(&[4, 4], DataMut::Int32(&mut out));
+            let at = [vec![3, 1], cols.clone()];
+            unsafe {
+                shared.write_run(&Data::Int32(vec![1, 2, 3, 4]), &[2, 3], 0, &at).unwrap();
+                shared.write_run(&Data::Int32(vec![5, 6]), &[2, 3], 4, &at).unwrap();
+            }
+            drop(shared);
+            let mut want = vec![0i32; 16];
+            for (k, v) in (1..=6).enumerate() {
+                want[at[0][k / 3] * 4 + cols[k % 3]] = v;
+            }
+            assert_eq!(out, want);
+        }
+    }
 
     #[test]
     fn fill_for_dtype() {

@@ -14,6 +14,7 @@ use super::err;
 use super::exec::Region;
 use super::plan::{Analysis, NodeOp, Schema, default_fill};
 use super::reduce::{Acc, Agg, Src, is_valid};
+use super::tile::TILE;
 use super::value::{Col, V};
 
 /// Elements of source values a projection reads at a time (at least one entry).
@@ -240,16 +241,68 @@ pub(super) fn eval(a: &Analysis, n: usize, r: &Region) -> Result<V> {
                     .collect()
             })
             .collect();
+        // when each target's pairs are in source order, the source is folded a tile at a
+        // time: each target still receives its values in pair order. Each source place's
+        // targets and weights are `bk[bs[i]..bs[i + 1]]` and `bw[...]`.
+        let by_src: Option<(Vec<usize>, Vec<usize>, Vec<f64>)> = pl.iter().all(|ps| ps.windows(2).all(|w| w[0].0 < w[1].0)).then(|| {
+            let mut bs = vec![0usize; n_src + 1];
+            for ps in &pl {
+                for &(i, _) in ps {
+                    bs[i + 1] += 1;
+                }
+            }
+            for i in 0..n_src {
+                bs[i + 1] += bs[i];
+            }
+            let mut fill = bs.clone();
+            let (mut bk, mut bw) = (vec![0usize; bs[n_src]], vec![0f64; bs[n_src]]);
+            for (k, ps) in pl.iter().enumerate() {
+                for &(i, w) in ps {
+                    (bk[fill[i]], bw[fill[i]]) = (k, w);
+                    fill[i] += 1;
+                }
+            }
+            (bs, bk, bw)
+        });
         // batches of entries are independent: each folds into its own rows
         let mut out: Option<Col> = None;
         crate::pool::ordered(
             crate::pool::lanes(crate::pool::default_workers(), None, 0),
             |entries: &[usize]| -> Result<Col> {
                 let sr = Region { entries: entries.to_vec(), axes: r.axes.clone(), spatial: spatial.clone() };
-                let v = a.eval_node(*src, &sr, 0)?;
-                let s = Src::of(&v.col);
                 let rows = entries.len() * per_entry;
                 let mut acc = Acc::new(proj.agg, float, proj.int_sum, rows * n_t);
+                if let Some((bs, bk, bw)) = &by_src {
+                    let p = a.prepare(*src, &sr, 0)?;
+                    let n = rows * n_src;
+                    for s0 in (0..n).step_by(TILE) {
+                        let e = (s0 + TILE).min(n);
+                        let c = p.tile(s0..e)?;
+                        let s = Src::of(&c);
+                        let mut f = s0;
+                        while f < e {
+                            let (bo, i0) = (f / n_src * n_t, f % n_src);
+                            let len = (n_src - i0).min(e - f);
+                            let one = bs[i0 + 1..=i0 + len].iter().zip(&bs[i0..i0 + len]).all(|(b, a)| b - a == 1);
+                            if one {
+                                acc.fold_run(&c, &s, f - s0, len, 0, |j| (bo + bk[bs[i0 + j]], bw[bs[i0 + j]]))?;
+                            } else {
+                                for j in 0..len {
+                                    let at = f - s0 + j;
+                                    if is_valid(&c, &s, at) {
+                                        for q in bs[i0 + j]..bs[i0 + j + 1] {
+                                            acc.fold(bo + bk[q], &s, at, bw[q], 0)?;
+                                        }
+                                    }
+                                }
+                            }
+                            f += len;
+                        }
+                    }
+                    return finish(acc);
+                }
+                let v = a.eval_node(*src, &sr, 0)?;
+                let s = Src::of(&v.col);
                 for l in 0..rows {
                     let (bi, bo) = (l * n_src, l * n_t);
                     for (k, ps) in pl.iter().enumerate() {

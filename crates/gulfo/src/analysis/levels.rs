@@ -10,9 +10,10 @@ use crate::grid::Grid;
 use crate::overview::{Method, aggregate_irregular, aggregate_regular};
 
 use super::err;
-use super::exec::{BLOCK, Region, gather, group_positions};
+use super::exec::{BLOCK, Region, Sink, gather, group_positions};
 use super::plan::{Analysis, LeafSrc, Node, NodeOp, Output, Schema};
 use super::reduce::Agg;
+use super::tile::{TILE, keep_flags, mask};
 
 /// How a read at an overview level is computed (ANALYSIS §10).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,27 +161,49 @@ impl Analysis {
         if base == level { self.eval_positions(o, idx, level) } else { self.build_up(o, idx, base, level) }
     }
 
-    /// Output values at `level` over a region, as a read returns them: masked cells are
-    /// missing where the output has a fill value, and a `nearest` overview cell is missing
-    /// where the level-0 cell it samples is masked (SPEC §1.6).
+    /// Flags per spatial position of a region where output values are kept, as a read
+    /// returns them (None when all are): masked cells are missing where the output has a fill
+    /// value, and a `nearest` overview cell is missing where the level-0 cell it samples is
+    /// masked (SPEC §1.6).
+    fn output_keep(&self, o: &Output, r: &Region, level: usize) -> Result<Option<Vec<bool>>> {
+        let s = &self.nodes[o.node].schema;
+        if read_fill(s).is_none() {
+            return Ok(None);
+        }
+        let Grid::Regular(g) = &*s.grid else { return Ok(None) };
+        let sample = o.method == Method::Nearest && level > 0;
+        let Some(m) = g.mask(if sample { 0 } else { level })? else { return Ok(None) };
+        let w = g.spatial_shape(if sample { 0 } else { level }).1;
+        let sh = if sample { level } else { 0 };
+        let m = &m;
+        Ok(keep_flags(r.spatial[0].iter().flat_map(|&y| r.spatial[1].iter().map(move |&x| m[(y << sh) * w + (x << sh)])).collect()))
+    }
+
+    /// Output values at `level` over a region, as a read returns them.
     pub(super) fn level_values(&self, o: &Output, r: &Region, level: usize) -> Result<NdArray> {
         let s = &self.nodes[o.node].schema;
-        let fill = read_fill(s);
-        let mut v = self.eval_node(o.node, r, level)?;
-        if fill.is_some()
-            && let Grid::Regular(g) = &*s.grid
-        {
-            let sample = o.method == Method::Nearest && level > 0;
-            if let Some(m) = g.mask(if sample { 0 } else { level })? {
-                let w = g.spatial_shape(if sample { 0 } else { level }).1;
-                let sh = if sample { level } else { 0 };
-                let m = &m;
-                let keep: Vec<bool> =
-                    r.spatial[0].iter().flat_map(|&y| r.spatial[1].iter().map(move |&x| m[(y << sh) * w + (x << sh)])).collect();
-                v = super::exec::mask_spatial(v, &keep);
-            }
+        let mut col = self.eval_node(o.node, r, level)?.col;
+        if let Some(k) = self.output_keep(o, r, level)? {
+            col = mask(col, &k, 0);
         }
-        NdArray::new(r.shape(), v.col.to_data(s.dtype, fill)?)
+        NdArray::new(r.shape(), col.to_data(s.dtype, read_fill(s))?)
+    }
+
+    /// [`Analysis::level_values`] written to a block's [`Sink`] a tile at a time.
+    pub(super) fn level_into(&self, o: &Output, r: &Region, level: usize, sink: &Sink) -> Result<()> {
+        let s = &self.nodes[o.node].schema;
+        let fill = read_fill(s);
+        let keep = self.output_keep(o, r, level)?;
+        let p = self.prepare(o.node, r, level)?;
+        let n: usize = r.shape().iter().product();
+        for st in (0..n).step_by(TILE) {
+            let mut c = p.tile(st..(st + TILE).min(n))?;
+            if let Some(k) = &keep {
+                c = mask(c, k, st);
+            }
+            sink.write(st, &c.to_data(s.dtype, fill)?)?;
+        }
+        Ok(())
     }
 
     /// Exact values at `level`: values at `base`, then levels `base+1..=level` built with the
@@ -197,7 +220,11 @@ impl Analysis {
         match &*s.grid {
             Grid::Regular(g) => {
                 // a tile of t×t cells at `level` is (t·2^d)² cells at `base`
-                let t = (((BLOCK / lead) as f64).sqrt() as usize >> d).max(1);
+                // base tiles cover whole chunks where they can, so no chunk is decoded twice
+                let side = ((BLOCK / lead) as f64).sqrt() as usize;
+                let ch = s.chunks[n - 2].max(s.chunks[n - 1]).max(1);
+                let side = if side >= ch { side / ch * ch } else { (1..=side.max(1)).rev().find(|k| ch.is_multiple_of(*k)).unwrap_or(1) };
+                let t = (side >> d).max(1);
                 let mut groups = lead_groups;
                 groups.push(group_positions(&idx[n - 2], t));
                 groups.push(group_positions(&idx[n - 1], t));
