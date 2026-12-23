@@ -41,6 +41,16 @@ pub struct Projection {
 }
 
 impl Projection {
+    /// A zones crosswalk used in reverse (irregular → regular): each pixel takes the value
+    /// of the one cell it lies in. It reads the zone array window by window, and commutes
+    /// with `nearest` overviews.
+    pub(super) fn broadcast(&self) -> Option<&Crosswalk> {
+        match &self.target {
+            Target::Crosswalk { xw, reverse: true } if xw.kind == crate::crosswalk::Kind::Zones => Some(xw),
+            _ => None,
+        }
+    }
+
     fn pairs(&self, src: &Grid) -> Result<Arc<ByTarget>> {
         let mut g = self.pairs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = &*g {
@@ -162,20 +172,30 @@ pub(super) fn build(sch: &Schema, p: &ProjectSpec, to: Option<Arc<Grid>>, xw: Op
     s.fill = if dtype == sch.dtype { sch.fill.or_else(|| default_fill(dtype)) } else { default_fill(dtype) };
     s.dtype = dtype;
     s.grid = grid;
-    // overviews of a projection are not inferred yet: level 0 only
-    s.levels = 0;
-    s.overview = None;
     s.attrs = serde_json::Value::Object(serde_json::Map::new());
-    Ok((Projection { target, agg, int_sum, pairs: Mutex::new(None) }, s))
+    let proj = Projection { target, agg, int_sum, pairs: Mutex::new(None) };
+    // a broadcast evaluates at the target grid's levels as `nearest` overviews (ANALYSIS
+    // §10); other projections at level 0 only
+    if proj.broadcast().is_some() {
+        s.levels = s.grid.default_levels();
+        s.overview = Some("nearest".into());
+    } else {
+        s.levels = 0;
+        s.overview = None;
+    }
+    Ok((proj, s))
 }
 
-/// Evaluate project node `n` over region `r` (level 0).
 /// Maps a source cell to its position in the source region.
 type Placer = Box<dyn Fn(u32) -> usize + Sync>;
 
-pub(super) fn eval(a: &Analysis, n: usize, r: &Region) -> Result<V> {
+/// Evaluate project node `n` over region `r` at `level` (0 unless it is a broadcast).
+pub(super) fn eval(a: &Analysis, n: usize, r: &Region, level: usize) -> Result<V> {
     let node = &a.nodes[n];
     let NodeOp::Project { src, proj } = &node.op else { unreachable!() };
+    if let Some(xw) = proj.broadcast() {
+        return broadcast(a, n, xw, r, level);
+    }
     let ss = &a.nodes[*src].schema;
     let pairs = proj.pairs(&ss.grid)?;
     // target cells of the region, row-major
@@ -328,15 +348,83 @@ pub(super) fn eval(a: &Analysis, n: usize, r: &Region) -> Result<V> {
     } else {
         finish(Acc::new(proj.agg, float, proj.int_sum, total))?
     };
-    // cells outside the target grid's mask are missing
-    if let Grid::Regular(g) = &*node.schema.grid
-        && let Some(m) = g.mask(0)?
-    {
-        let mut valid = col.validity();
-        for (j, ok) in valid.iter_mut().enumerate() {
-            *ok &= m[tcells[j % n_t]];
-        }
-        col = Col::new(col.arr, Some(valid));
-    }
+    col = mask_target(&node.schema.grid, col, &tcells)?;
     Ok(V { col, shape })
+}
+
+/// Target cells outside the grid's level-0 mask are missing. `tcells` are the level-0
+/// cells of the region's values (at an overview level, those a `nearest` overview samples).
+fn mask_target(grid: &Grid, col: Col, tcells: &[usize]) -> Result<Col> {
+    let Grid::Regular(g) = grid else { return Ok(col) };
+    let Some(m) = g.mask(0)? else { return Ok(col) };
+    let n_t = tcells.len();
+    let mut valid = col.validity();
+    for (j, ok) in valid.iter_mut().enumerate() {
+        *ok &= m[tcells[j % n_t]];
+    }
+    Ok(Col::new(col.arr, Some(valid)))
+}
+
+/// Evaluate a broadcast (`Projection::broadcast`) over region `r` at `level`: each pixel
+/// folds the one source cell its zone names, as the pair-list fold does, so the values are
+/// the same bits. An overview pixel takes the zone of the level-0 pixel it samples.
+fn broadcast(a: &Analysis, n: usize, xw: &Crosswalk, r: &Region, level: usize) -> Result<V> {
+    let node = &a.nodes[n];
+    let NodeOp::Project { src, proj } = &node.op else { unreachable!() };
+    let ss = &a.nodes[*src].schema;
+    let Grid::Regular(g) = &*node.schema.grid else { unreachable!("a zones crosswalk's pixels are on a regular grid") };
+    let (rows, cols) = (&r.spatial[0], &r.spatial[1]);
+    let zones = xw.zones_at(rows, cols, level)?;
+    let w0 = g.shape.1;
+    let tcells: Vec<usize> = rows.iter().flat_map(|&y| cols.iter().map(move |&x| (y << level) * w0 + (x << level))).collect();
+    // the source cells the zones name, and each zone's place among them
+    let mut need: Vec<usize> = zones.iter().filter(|&&z| z >= 0).map(|&z| z as usize).collect();
+    need.sort_unstable();
+    need.dedup();
+    let n_cells = xw.pixels().map_or(0, <[i64]>::len);
+    let mut place = vec![usize::MAX; if need.is_empty() { 0 } else { n_cells }];
+    for (i, &c) in need.iter().enumerate() {
+        place[c] = i;
+    }
+    let shape = r.shape();
+    let total: usize = shape.iter().product();
+    let n_t = tcells.len();
+    let float = ss.dtype.is_float();
+    let mut acc = Acc::new(proj.agg, float, proj.int_sum, total);
+    if !need.is_empty() && n_t > 0 && total > 0 {
+        let src_g = regular_of(&xw.source);
+        let pa = src_g.pixel_area();
+        let pixels = xw.pixels().expect("zones pixels");
+        let n_src = need.len();
+        let sr = Region { entries: r.entries.clone(), axes: r.axes.clone(), spatial: vec![need] };
+        let v = a.eval_node(*src, &sr, 0)?;
+        let s = Src::of(&v.col);
+        // the weights the pair list gives: area for means and modes, the fraction of the
+        // cell for an allocated sum
+        let wt = |z: usize| match proj.agg {
+            Agg::Mean | Agg::Mode => pa,
+            Agg::Sum if !proj.int_sum => 1.0 / pixels[z] as f64,
+            _ => 1.0,
+        };
+        let pz: Vec<(usize, usize, f64)> =
+            zones.iter().enumerate().filter(|(_, z)| **z >= 0).map(|(k, &z)| (k, place[z as usize], wt(z as usize))).collect();
+        for l in 0..total / n_t {
+            let (bi, bo) = (l * n_src, l * n_t);
+            for &(k, i, w) in &pz {
+                if is_valid(&v.col, &s, bi + i) {
+                    acc.fold(bo + k, &s, bi + i, w, 0)?;
+                }
+            }
+        }
+    }
+    let col = acc.finish(node.schema.dtype, 0, None).map_err(|e| err(format!("{}: {e}", node.label)))?;
+    let col = mask_target(&node.schema.grid, col, &tcells)?;
+    Ok(V { col, shape })
+}
+
+fn regular_of(g: &Grid) -> &RegularGrid {
+    match g {
+        Grid::Regular(r) => r,
+        _ => unreachable!("a zones crosswalk's source is regular"),
+    }
 }

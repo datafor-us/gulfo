@@ -553,13 +553,13 @@ For many analyses the two are equal, and a reader can tell from the analysis alo
 
 `nearest` is kept by any per-cell function because every level-k `nearest` value is the value of one fixed level-0 cell (SPEC §1.6), whatever the values are. Inputs on different grids, inputs without overviews, and inputs whose levels differ give the empty set from that point.
 
-The table gives the most a reader may infer. A reader MAY infer a subset (an empty set is always correct): a smaller set only costs speed, never correctness. Gulfo's reader keeps `min`, `max` and `mode` through a `cast` only when it widens the dtype and keeps the fill value, and keeps only `nearest` through `calculate` and `mask`. It infers nothing for `project`, or for expressions that use `cell` (§6.1).
+The table gives the most a reader may infer. A reader MAY infer a subset (an empty set is always correct): a smaller set only costs speed, never correctness. Gulfo's reader keeps `min`, `max` and `mode` through a `cast` only when it widens the dtype and keeps the fill value, and keeps only `nearest` through `calculate` and `mask`. For `project` it infers `nearest` only from a `zones` crosswalk used in reverse (SPEC §3.8), whatever the source's overviews, and nothing for other projections or for expressions that use `cell` (§6.1).
 
 If the output's `overview` method is in its inferred set, fast reads are exact. If no method was declared, a reader uses the inferred method, preferring `nearest`, then `mode`, `min`, `max`; if none was inferred, the stored method of the first input, else `nearest`.
 
 `mean` and `sum` levels are rounded to the output's `decimals` (§7); without `decimals` they are not rounded.
 
-**Levels.** An output has the overview levels at which its inputs can all be evaluated: the levels its inputs have in common. An output with none (after a `project`, or with no inputs that have overviews) has the default depth of its grid, and is evaluated only at level 0.
+**Levels.** An output has the overview levels at which its inputs can all be evaluated: the levels its inputs have in common. A `project` from zones to pixels through a `zones` crosswalk can be evaluated at every level of its grid's default depth: a level-k pixel takes the value of the cell that holds the level-0 pixel its `nearest` overview samples, read from the zones array's `nearest` overview if it has one, else from level 0. An output with none (after another `project`, or with no inputs that have overviews) has the default depth of its grid, and is evaluated only at level 0.
 
 **Masks.** An exact level-k value is missing where the level-k mask (SPEC §1.6) is false, as for stored arrays. For `nearest`, it is also missing where the level-0 cell it takes its value from is masked, since that cell's value is missing at level 0.
 

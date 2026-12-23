@@ -642,7 +642,7 @@ A crosswalk file is a Gulfo file whose `grid` is a reference (§3.7) to the cros
 
 Rows are sorted by `source`, then `target`, with no duplicates, so the pairs of a source cell are contiguous. There is a row for every pair of level-0 cells whose polygons, as decoded from the grids, intersect with positive area. Pairs that only touch along a boundary or at a point are left out, as are cells without geometry. Where a source cell lies in the target grid's coverage, its areas sum to the cell's `area`, up to floating-point error. Where it lies partly outside, they sum to less.
 
-**`zones`** (regular → irregular). The file has one array, named by `array`: `int32`, fill value `-1`, one entry, no axes and no overview levels. Its catalog has one row (the reference writer stores the target fingerprint in a `target` column).
+**`zones`** (regular → irregular). The file has one array, named by `array`: `int32`, fill value `-1`, one entry and no axes, with either no overview levels or `nearest` overviews (§1.6). Its catalog has one row (the reference writer stores the target fingerprint in a `target` column).
 
 ```json
 "crosswalk": {"kind": "zones", "target": "gulfo1-sha256:...", "array": "zone", "pixels": {"offset": ..., "length": ...}}
@@ -651,6 +651,7 @@ Rows are sorted by `source`, then `target`, with no duplicates, so the pairs of 
 - The array's value at a pixel is the level-0 storage index of the target cell whose polygon holds the pixel's centre, boundary included. If several do (on a shared edge, or where polygons overlap), the value is the lowest of their storage indexes. If none does, or the pixel is masked out, it is `-1`. Partly covered pixels are not split: a pixel belongs whole to one cell or to none.
 - `pixels` is a table BLOB (§2.5) with one row per target level-0 cell, in storage order, whose `pixels` column says how many pixels have that cell's index.
 - Writers SHOULD use the chunk shape of the data the crosswalk will be used with (its last two `chunks`), so a reader can pair chunk *k* of the zones with chunk *k* of the data.
+- `nearest` overviews give, at each overview pixel, the zone of the level-0 pixel it samples, so a reader projecting onto overview pixels can read them instead of sampling level 0. Every other use reads level 0.
 
 A pixel-to-cell `overlay` would hold exact partial areas, but it would need a row per pixel. As a raster, the zones compress like any categorical map, and a reader reads them chunk by chunk with the data.
 

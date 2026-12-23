@@ -296,10 +296,15 @@ impl Crosswalk {
                     bail!("a zones crosswalk is from a regular to an irregular grid")
                 };
                 let name = d.get("array").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                let ok =
-                    f.arrays.len() == 1 && f.array(&name).is_some_and(|z| z.dtype == DType::Int32 && z.axes.is_empty() && z.n_entries == 1);
+                let ok = f.arrays.len() == 1
+                    && f.array(&name).is_some_and(|z| {
+                        z.dtype == DType::Int32
+                            && z.axes.is_empty()
+                            && z.n_entries == 1
+                            && (z.levels == 0 || z.overview_method.as_deref() == Some("nearest"))
+                    });
                 if !ok {
-                    bail!("a zones crosswalk has one int32 array with one entry and no axes");
+                    bail!("a zones crosswalk has one int32 array with one entry, no axes, and no overviews or nearest ones");
                 }
                 let r = Ref::opt(&d, "pixels")?.ok_or_else(|| format_err("zones crosswalk has no pixels"))?;
                 let crate::data::Data::Int64(pixels) =
@@ -637,6 +642,27 @@ impl Crosswalk {
             Ok(())
         })?;
         Ok(ByTarget::new(n_cells(dst), &t, &s, &a, &f))
+    }
+
+    /// zones: the zone (target cell, -1 for none) of each pixel of the cross product of
+    /// `rows` and `cols` at `level`, row-major, where an overview pixel takes the zone of
+    /// the level-0 pixel at its top-left corner, as `nearest` overviews sample (SPEC §1.6).
+    /// Reads the zone array's own overview when it has that level, else level-0 positions.
+    pub(crate) fn zones_at(&self, rows: &[usize], cols: &[usize], level: usize) -> Result<Vec<i32>> {
+        let (file, name) = self.zone.as_ref().ok_or_else(|| value_err("not a zones crosswalk"))?;
+        let z = file.array(name).expect("zones array");
+        let (rows, cols, lv) = if level <= z.levels {
+            (rows.to_vec(), cols.to_vec(), level)
+        } else {
+            (rows.iter().map(|&r| r << level).collect(), cols.iter().map(|&c| c << level).collect(), 0)
+        };
+        let band = z.read_positions(&[vec![0], rows, cols], lv)?;
+        let Data::Int32(band) = band.data else { bail!("zones array must be int32") };
+        let n = self.pixels.as_ref().map_or(0, Vec::len);
+        if band.iter().any(|&x| x >= 0 && x as usize >= n) {
+            bail!("zone out of range");
+        }
+        Ok(band)
     }
 
     /// Whether each pair covers its whole source cell (the target with `reverse`), so a

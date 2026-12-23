@@ -72,6 +72,8 @@ pub(super) fn infer(nodes: &[Node], op: &NodeOp, schema: &Schema) -> Vec<Method>
             .copied()
             .filter(|&m| m == Nearest || (*min_count <= 1 && ((m == Max && *agg == Agg::Max) || (m == Min && *agg == Agg::Min))))
             .collect(),
+        // a pixel's value is its cell's, wherever the pixel is sampled
+        NodeOp::Project { proj, .. } if proj.broadcast().is_some() => vec![Nearest],
         NodeOp::Project { .. } => vec![],
     }
 }

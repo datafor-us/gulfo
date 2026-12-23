@@ -1378,13 +1378,13 @@ def _overlay_pairs(source: Grid, target: Grid):
     return s[order].astype(np.int32), t[order].astype(np.int32), area[order].astype(np.float64)
 
 
-def _zones(f: File, source: Grid, target: Grid, chunks) -> np.ndarray:
+def _zones(f: File, source: Grid, target: Grid, chunks, overviews) -> np.ndarray:
     """Write the zone array of a regular → irregular crosswalk into ``f``; return pixels per cell."""
     import shapely
     a, _, c, _, e, ff = source.transform
     h, w = source.shape
     ch, cw = chunks
-    arr = f.create_array("zone", "int32", chunks=(1, ch, cw), fill_value=-1)
+    arr = f.create_array("zone", "int32", chunks=(1, ch, cw), fill_value=-1, overview="nearest" if overviews else None)
     arr.append({"target": [target.fingerprint]})
     geoms = target.geometries(0)
     xs = c + a * (np.arange(w) + 0.5)
@@ -1413,14 +1413,17 @@ def _zones(f: File, source: Grid, target: Grid, chunks) -> np.ndarray:
     return pixels
 
 
-def write_crosswalk(path, source, target, *, chunks=(512, 512), attrs=None, grids=None) -> str:
+def write_crosswalk(path, source, target, *, chunks=(512, 512), overviews=True, attrs=None, grids=None) -> str:
     """Compute the crosswalk from ``source`` to ``target`` and write it as a crosswalk file
     (SPEC §3.8). Each is a ``Grid``, an open ``File`` or ``Collection``, or the path of a file
     that embeds or references a grid (found through ``grids``, as in ``open``).
 
     - irregular → irregular: an ``overlay`` (pairs of cells and their intersection area);
     - regular → irregular: ``zones`` (the target cell containing each pixel's centre), in
-      chunks of ``chunks`` (rows, cols); match the data it will be used with.
+      chunks of ``chunks`` (rows, cols); match the data it will be used with. With
+      ``overviews`` (the default), the zone array has ``nearest`` overviews at the source
+      grid's default levels, which projections onto zoomed-out pixels read instead of
+      sampling level 0.
 
     The file references the source grid. Each file serves both directions. Regular →
     regular crosswalks aren't stored (``Crosswalk.resample``). Needs shapely (and pyproj
@@ -1446,7 +1449,7 @@ def write_crosswalk(path, source, target, *, chunks=(512, 512), attrs=None, grid
                 s, t, area = _overlay_pairs(src, tgt)
                 f._native.set_overlay_crosswalk(tgt.fingerprint, s, t, area)
             else:
-                pixels = _zones(f, src, tgt, chunks)
+                pixels = _zones(f, src, tgt, chunks, overviews)
                 f._native.set_zones_crosswalk(tgt.fingerprint, "zone", pixels)
     finally:
         for x in (sf, tf):

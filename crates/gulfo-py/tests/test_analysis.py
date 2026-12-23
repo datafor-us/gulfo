@@ -422,18 +422,60 @@ outputs:
 """), library=d)["r"]
         assert r.dims == ("entry", "y", "x")
         np.testing.assert_allclose(r.read().data, xw.project(zv, "mean", reverse=True), rtol=1e-12, equal_nan=True)
-    with pytest.raises(gulfo.AnalysisError, match="method"):
-        _project(d, "depth", "to: z, method: median")
-    with pytest.raises(gulfo.AnalysisError, match="crosswalk"):
-        gulfo.open_analysis(_yaml(d, """
+def test_project_broadcast_overviews(tmp_path):
+    """Zone values projected onto pixels: every method gives each pixel its zone's value,
+    and a read at an overview level evaluates there, giving the `nearest` overview."""
+    shapely = pytest.importorskip("shapely")
+    d = tmp_path
+    n = 520  # two default overview levels
+    mask = np.ones((n, n), bool)
+    mask[:7, :] = False
+    grid = gulfo.RegularGrid("EPSG:32615", [10, 0, 0, 0, -10, 10 * n], (n, n), mask=mask)
+    with gulfo.create(d / "p.gulfo", grid) as f:
+        f.create_array("k", "uint8", chunks=(1, 128, 128)).append({"k": [1]}, np.ones((1, n, n), np.uint8))
+    boxes = [(0, 0, 2600, 5200), (2600, 2000, 5200, 5200), (2600, 0, 4000, 2000), (4100, 100, 5000, 1900)]
+    zg = gulfo.IrregularGrid.from_geometries(np.arange(4), np.array([shapely.box(*b) for b in boxes], dtype=object),
+                                             "EPSG:32615", min_cells=4)
+    gulfo.write_grid(d / "zones.gulfo", zg).close()
+    gulfo.write_crosswalk(d / "zx.gulfo", d / "p.gulfo", d / "zones.gulfo", chunks=(128, 128), overviews=False)
+    gulfo.write_crosswalk(d / "zxo.gulfo", d / "p.gulfo", d / "zones.gulfo", chunks=(128, 128))
+    zv = RNG.random((2, 4)) * 10
+    zv[1, 2] = np.nan
+    with gulfo.open(d / "zones.gulfo") as zf, gulfo.create(d / "z.gulfo", grid_file=zf) as f:
+        f.create_array("zv", "float64", chunks=(1, 4), fill_value=float("nan")).append({"s": ["a", "b"]}, zv)
+    gulfo.write_library(d)
+    with gulfo.open(d / "zxo.gulfo", grids=[d / "p.gulfo"]) as f:
+        assert f["zone"].levels == 2
+    with gulfo.open_crosswalk(d / "zx.gulfo", grids=[d / "p.gulfo", d / "zones.gulfo"]) as xw:
+        for method in ["mean", "sum", "min", "max", "count", "mode"]:
+            reads = {}
+            for xwf in ("zx.gulfo", "zxo.gulfo"):
+                r = gulfo.open_analysis(_yaml(d, f"""
 gulfo_analysis: 1
 inputs:
-  z: {dataset: z, array: zv}
+  z: {{dataset: z, array: zv}}
+  p: {{dataset: p, array: k}}
 steps:
-  - project: {to: c, method: mean}
+  - project: {{of: z, to: grid(p), method: {method}, crosswalk: {xwf}}}
 outputs:
-  r: {}
-"""), library=d)
+  r: {{}}
+"""), library=d)["r"]
+                full = r.read().data
+                # masked pixels are missing in the analysis
+                np.testing.assert_allclose(full[:, mask], xw.project(zv, method, reverse=True)[:, mask], rtol=1e-12,
+                                           equal_nan=True, err_msg=method)
+                assert r.is_exact(2, prefer="speed")
+                reads[xwf] = [full]
+                for level in (1, 2):
+                    want = full[:, :: 1 << level, :: 1 << level]
+                    for prefer in ("speed", "exact"):
+                        got = r.read(level=level, prefer=prefer).data
+                        np.testing.assert_array_equal(got, want, err_msg=f"{method} {level}")
+                    reads[xwf].append(got)
+                    # a window at the level reads the same values
+                    np.testing.assert_array_equal(r.read(level=level, window=(3, 40, 5, 60)).data, want[:, 3:40, 5:60])
+            for a, b in zip(reads["zx.gulfo"], reads["zxo.gulfo"]):
+                assert a.tobytes() == b.tobytes()
 
 
 def test_blocks_are_deterministic(pdata):
