@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 
-use crate::data::{DType, Data, NdArray, scatter, with_data2};
+use crate::data::{DType, Data, NdArray, SharedOut};
 use crate::error::Result;
 use crate::grid::Grid;
 
 use super::err;
 use super::eval;
 use super::plan::{Analysis, AxisSel, CellSel, LeafSrc, NodeOp, OperandMap, Output};
-use super::value::{Arr, Col, V};
+use super::value::{Arr, Col, ColBuf, V};
 
 /// Positions along each dim of a node: entries, axes, spatial dims.
 #[derive(Clone, Debug)]
@@ -102,9 +102,14 @@ pub(super) fn mask_spatial(mut v: V, keep: &[bool]) -> V {
     if keep.iter().all(|&k| k) {
         return v;
     }
-    let mut valid = v.col.validity();
-    for (i, ok) in valid.iter_mut().enumerate() {
-        *ok &= keep[i % ns];
+    let mut valid = match v.col.valid.take() {
+        Some(x) => x,
+        None => v.col.validity(),
+    };
+    for row in valid.chunks_mut(ns) {
+        for (ok, &k) in row.iter_mut().zip(keep) {
+            *ok &= k;
+        }
     }
     v.col = Col::new(v.col.arr, Some(valid));
     v
@@ -240,11 +245,25 @@ impl Analysis {
             NodeOp::Calc { operands, leaves, prog } => {
                 let ndim = node.schema.ndim();
                 let n_axes = node.schema.axes.len();
-                let vals: Vec<V> = operands.iter().map(|m| self.operand(m, r, n_axes, level)).collect::<Result<_>>()?;
+                let mut vals: Vec<V> = operands.iter().map(|m| self.operand(m, r, n_axes, level)).collect::<Result<_>>()?;
+                // an operand moves to its last leaf, and is copied only for the ones before
+                let mut uses = vec![0usize; vals.len()];
+                for l in leaves {
+                    if let LeafSrc::Operand(i) = l {
+                        uses[*i] += 1;
+                    }
+                }
                 let mut ls = Vec::with_capacity(leaves.len());
                 for l in leaves {
                     ls.push(match l {
-                        LeafSrc::Operand(i) => vals[*i].clone(),
+                        LeafSrc::Operand(i) => {
+                            uses[*i] -= 1;
+                            if uses[*i] == 0 {
+                                std::mem::replace(&mut vals[*i], V { col: Col::new(Arr::Null(0), None), shape: vec![] })
+                            } else {
+                                vals[*i].clone()
+                            }
+                        }
                         LeafSrc::Axis(i) => {
                             let col = Col::from_column(&node.schema.axes[*i].values)?.take(&r.axes[*i]);
                             eval::along(col, 1 + i, ndim)
@@ -259,9 +278,9 @@ impl Analysis {
                         }
                     });
                 }
-                let out = eval::eval(prog, &ls, ndim).map_err(|e| err(format!("{}: {e}", node.label)))?;
                 let shape = r.shape();
-                Ok(V { col: eval::materialize(out, &shape), shape })
+                let col = calc(prog, ls, ndim, &shape).map_err(|e| err(format!("{}: {e}", node.label)))?;
+                Ok(V { col, shape })
             }
             NodeOp::Cast { src, saturate } => {
                 let v = self.eval_node(*src, r, level)?;
@@ -372,22 +391,59 @@ pub(super) fn gather(
         }
         (pos, at)
     };
+    // each block is copied into `out` on its worker: blocks' places in `out` are disjoint, as
+    // each group of a dim has its own places
+    let shared = SharedOut::new(&out_shape, out.data.as_mut());
     crate::pool::ordered(
         crate::pool::lanes(crate::pool::default_workers(), None, 0),
-        |k: usize| -> Result<(NdArray, Vec<Vec<usize>>)> {
+        |k: usize| -> Result<()> {
             let (pos, at) = block(k);
-            Ok((f(&pos)?, at))
-        },
-        |(b, at): (NdArray, Vec<Vec<usize>>)| {
+            let b = f(&pos)?;
             let spos: Vec<Vec<usize>> = b.shape.iter().map(|&n| (0..n).collect()).collect();
-            with_data2!(&b.data, &mut out.data, x, y => {
-                scatter(x, &b.shape, &spos, y, &out_shape, &at);
-                Ok(())
-            }, Err(err("block dtype differs")))
+            // SAFETY: block `k` alone writes places `at`
+            unsafe { shared.scatter(&b, &spos, &at) }.map_err(|_| err("block dtype differs"))
         },
+        |()| Ok(()),
         |push| (0..n_blocks).try_for_each(push),
     )?;
+    drop(shared);
     Ok(out)
+}
+
+/// Elements per tile of a calculation: its temporaries stay in a core's cache.
+const TILE: usize = 1 << 14;
+
+/// A calculation's values over `shape`. When every leaf is full size or one element, it runs
+/// tile by tile, so each operation reads and writes cache rather than memory.
+fn calc(prog: &eval::Program, mut ls: Vec<V>, ndim: usize, shape: &[usize]) -> Result<Col> {
+    if let (true, eval::Node::Leaf(i)) = (prog.lets.is_empty(), &prog.body.node) {
+        return Ok(eval::materialize(ls.swap_remove(*i), shape));
+    }
+    let n: usize = shape.iter().product();
+    let full = |v: &V| v.shape == shape && v.col.len() == n;
+    let whole = |ls: &[V]| Ok(eval::materialize(eval::eval(prog, ls, ndim)?, shape));
+    if n <= TILE || !ls.iter().all(|v| full(v) || v.col.len() == 1) || !ls.iter().any(full) {
+        return whole(&ls);
+    }
+    let mut out: Option<ColBuf> = None;
+    let mut tshape = vec![1; ndim];
+    for s in (0..n).step_by(TILE) {
+        let e = (s + TILE).min(n);
+        tshape[ndim - 1] = e - s;
+        let tl: Vec<V> = ls
+            .iter()
+            .map(|v| match full(v) {
+                true => V { col: v.col.slice(s..e), shape: tshape.clone() },
+                false => v.clone(),
+            })
+            .collect();
+        let t = eval::materialize(eval::eval(prog, &tl, ndim)?, &tshape);
+        // tiles of different types (one all missing, say): the whole region at once
+        if !out.get_or_insert_with(|| ColBuf::new(&t.arr, n)).push(&t) {
+            return whole(&ls);
+        }
+    }
+    Ok(out.expect("n > TILE").finish())
 }
 
 #[cfg(test)]
@@ -403,5 +459,52 @@ mod tests {
         let g = take_dim(v, 1, &[2, 2, 0]);
         assert!(matches!(g.col.arr, Arr::Int(ref x) if x == &[2, 2, 0, 5, 5, 3]));
         assert_eq!(dedup(&[3, 1, 3, 2]), (vec![3, 1, 2], vec![0, 1, 0, 2]));
+    }
+
+    /// Leaves `x` (float), `y` (int) and `k` (one float).
+    struct Xy;
+
+    impl eval::Scope for Xy {
+        fn name(&mut self, name: &str) -> Result<Option<eval::Leaf>> {
+            use crate::analysis::value::Ty;
+            Ok(["x", "y", "k"]
+                .iter()
+                .position(|n| *n == name)
+                .map(|index| eval::Leaf { index, ty: [Ty::Float, Ty::Int, Ty::Float][index] }))
+        }
+        fn dotted(&mut self, _: &str, _: &str) -> Result<Option<eval::Leaf>> {
+            Ok(None)
+        }
+        fn param(&self, _: &[String]) -> Result<crate::analysis::expr::Lit> {
+            Err(err("no parameters"))
+        }
+    }
+
+    #[test]
+    fn tiles_match_the_whole() {
+        let shape = [3, TILE + 7];
+        let n = shape[0] * shape[1];
+        // some missing, and a stretch longer than a tile where x is missing
+        let x: Vec<f64> =
+            (0..n).map(|i| if (TILE..2 * TILE + 3).contains(&i) || i % 7 == 0 { f64::NAN } else { (i % 13) as f64 / 4.0 }).collect();
+        let xv: Vec<bool> = x.iter().map(|v| !v.is_nan()).collect();
+        let y: Vec<i64> = (0..n as i64).map(|i| i % 5 - 2).collect();
+        let yv: Vec<bool> = (0..n).map(|i| i % 11 != 0).collect();
+        let ls = vec![
+            V { col: Col::new(Arr::Float(x), Some(xv)), shape: shape.to_vec() },
+            V { col: Col::new(Arr::Int(y), Some(yv)), shape: shape.to_vec() },
+            V { col: Col::new(Arr::Float(vec![1.5]), None), shape: vec![1, 1] },
+        ];
+        for src in ["x", "where(x > k, x * 2, y)", "x > 1", "coalesce(x, y)", "where(x > 1, 1, 0)", "y / 0", "x + y * k", "where(y > 0, x)"]
+        {
+            let p = eval::bind(&[], src, &mut Xy).unwrap();
+            let whole = eval::materialize(eval::eval(&p, &ls, 2).unwrap(), &shape);
+            let tiled = calc(&p, ls.clone(), 2, &shape).unwrap();
+            assert_eq!(tiled.arr.len(), n, "{src}");
+            assert_eq!(tiled.validity(), whole.validity(), "{src}");
+            let valid = whole.validity();
+            let pick = |c: &Col| -> Vec<Option<String>> { (0..n).map(|i| valid[i].then(|| format!("{:?}", c.arr.take(&[i])))).collect() };
+            assert_eq!(pick(&tiled), pick(&whole), "{src}");
+        }
     }
 }

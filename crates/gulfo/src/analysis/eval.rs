@@ -1,6 +1,7 @@
 //! Type checking (ANALYSIS §6.3) and vectorized evaluation of expressions, with missing
 //! values as SQL nulls (§6.2).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::data::DType;
@@ -536,6 +537,19 @@ fn and_valid(a: &Option<Vec<bool>>, b: &Option<Vec<bool>>) -> Option<Vec<bool>> 
     }
 }
 
+/// `v`'s column broadcast to `shape`, still borrowed if it has that shape already, or if it has
+/// one element and `one` allows that (see `zip2`).
+fn fit<'a>(v: Cow<'a, V>, shape: &[usize], one: bool) -> Cow<'a, Col> {
+    if v.shape == shape || (one && v.col.len() == 1) {
+        match v {
+            Cow::Borrowed(v) => Cow::Borrowed(&v.col),
+            Cow::Owned(v) => Cow::Owned(v.col),
+        }
+    } else {
+        Cow::Owned(v.into_owned().broadcast(shape))
+    }
+}
+
 /// `f` over two columns of one length, or of which one has a single element.
 fn zip2<A, B, R>(x: &[A], y: &[B], f: impl Fn(&A, &B) -> R) -> Vec<R> {
     match (x.len(), y.len()) {
@@ -849,7 +863,7 @@ fn promote(col: Col, to: Ty) -> Result<Col> {
     Ok(Col { arr, valid: col.valid })
 }
 
-impl Ev<'_> {
+impl<'a> Ev<'a> {
     fn eval(&self, t: &Typed) -> Result<V> {
         let nd = self.ndim;
         Ok(match &t.node {
@@ -889,7 +903,7 @@ impl Ev<'_> {
                 let (a, b, shape) = self.pair_scalar(a, b)?;
                 let n: usize = shape.iter().product();
                 let mut valid = valid_n(&a, &b, n).unwrap_or_else(|| vec![true; n]);
-                let col = match (a.arr, b.arr) {
+                let col = match (&a.arr, &b.arr) {
                     (Arr::Int(x), Arr::Int(y)) => {
                         let (sx, sy) = (x.len() == 1, y.len() == 1);
                         let mut out = Vec::with_capacity(n);
@@ -923,17 +937,17 @@ impl Ev<'_> {
                     }
                     (Arr::Float(x), Arr::Float(y)) => {
                         let v = match op {
-                            BinOp::Add => zip2(&x, &y, |&p, &q| p + q),
-                            BinOp::Sub => zip2(&x, &y, |&p, &q| p - q),
-                            BinOp::Mul => zip2(&x, &y, |&p, &q| p * q),
-                            BinOp::Div => zip2(&x, &y, |&p, &q| p / q),
-                            BinOp::FloorDiv => zip2(&x, &y, |&p, &q| float_floordiv(p, q)),
-                            BinOp::Mod => zip2(&x, &y, |&p, &q| float_mod(p, q)),
+                            BinOp::Add => zip2(x, y, |&p, &q| p + q),
+                            BinOp::Sub => zip2(x, y, |&p, &q| p - q),
+                            BinOp::Mul => zip2(x, y, |&p, &q| p * q),
+                            BinOp::Div => zip2(x, y, |&p, &q| p / q),
+                            BinOp::FloorDiv => zip2(x, y, |&p, &q| float_floordiv(p, q)),
+                            BinOp::Mod => zip2(x, y, |&p, &q| float_mod(p, q)),
                             _ => unreachable!(),
                         };
                         float_col(v, Some(valid))
                     }
-                    (Arr::Date(x), Arr::Date(y)) => Col::new(Arr::Int(zip2(&x, &y, |&p, &q| p as i64 - q as i64)), Some(valid)),
+                    (Arr::Date(x), Arr::Date(y)) => Col::new(Arr::Int(zip2(x, y, |&p, &q| p as i64 - q as i64)), Some(valid)),
                     _ => unreachable!(),
                 };
                 V { col, shape }
@@ -972,6 +986,9 @@ impl Ev<'_> {
                     (Arr::Bool(x), Arr::Bool(y)) => direct(*op, x, y),
                     (Arr::Int(x), Arr::Int(y)) => direct(*op, x, y),
                     (Arr::Float(x), Arr::Float(y)) => direct(*op, x, y),
+                    // an int literal that is exactly a float compares as that float
+                    (Arr::Int(x), Arr::Float(y)) if x.len() == 1 && x[0].unsigned_abs() <= 1 << 53 => direct(*op, &[x[0] as f64], y),
+                    (Arr::Float(x), Arr::Int(y)) if y.len() == 1 && y[0].unsigned_abs() <= 1 << 53 => direct(*op, x, &[y[0] as f64]),
                     (Arr::Int(x), Arr::Float(y)) => ords(*op, x, y, |&p, &q| cmp_int_float(p, q)),
                     (Arr::Float(x), Arr::Int(y)) => ords(*op, x, y, |&p, &q| cmp_int_float(q, p).map(Ordering::reverse)),
                     (Arr::Str(x), Arr::Str(y)) => ords(*op, x, y, |p, q| Some(p.as_bytes().cmp(q.as_bytes()))),
@@ -985,6 +1002,10 @@ impl Ev<'_> {
                 let and = matches!(t.node, Node::And(..));
                 let (a, b, shape) = self.pair(a, b)?;
                 let (Arr::Bool(x), Arr::Bool(y)) = (&a.arr, &b.arr) else { unreachable!() };
+                if a.valid.is_none() && b.valid.is_none() {
+                    let v = if and { zip2(x, y, |&p, &q| p && q) } else { zip2(x, y, |&p, &q| p || q) };
+                    return Ok(V { col: Col::new(Arr::Bool(v), None), shape });
+                }
                 let (va, vb) = (a.validity(), b.validity());
                 let mut val = Vec::with_capacity(x.len());
                 let mut ok = Vec::with_capacity(x.len());
@@ -1044,19 +1065,18 @@ impl Ev<'_> {
                 V { col: gather_picks(&cols, &pick, t.ty), shape }
             }
             Node::Where(c, x, y) => {
-                let mut vs = vec![self.eval(c)?, self.eval(x)?];
+                let mut vs = vec![self.eval_cow(c)?, self.eval_cow(x)?];
                 if let Some(y) = y {
-                    vs.push(self.eval(y)?);
+                    vs.push(self.eval_cow(y)?);
                 }
                 // the condition at full length, the branches kept as one element if they are
-                let shape = vs.iter().fold(vec![1; vs[0].shape.len()], |s, v| union_shape(&s, &v.shape));
+                let shape = vs.iter().fold(vec![1; vs[0].shape.len()], |s: Vec<usize>, v| union_shape(&s, &v.shape));
                 let n: usize = shape.iter().product();
-                let cols: Vec<Col> =
-                    vs.into_iter().enumerate().map(|(k, v)| if k > 0 && v.col.len() == 1 { v.col } else { v.broadcast(&shape) }).collect();
+                let cols: Vec<Cow<Col>> = vs.into_iter().enumerate().map(|(k, v)| fit(v, &shape, k > 0)).collect();
                 if let Some(col) = select(&cols, t.ty) {
                     return Ok(V { col, shape });
                 }
-                let cols: Vec<Col> = cols.into_iter().map(|c| if c.len() == n { c } else { c.repeat(n) }).collect();
+                let cols: Vec<Col> = cols.into_iter().map(|c| if c.len() == n { c.into_owned() } else { c.repeat(n) }).collect();
                 let Arr::Bool(cv) = &cols[0].arr else { unreachable!() };
                 let pick: Vec<_> = (0..n)
                     .map(|i| {
@@ -1076,11 +1096,21 @@ impl Ev<'_> {
 
     /// Two operands broadcast to one shape.
     /// Like `pair`, but a one-element side stays one element (see `zip2` and `valid_n`).
-    fn pair_scalar(&self, a: &Typed, b: &Typed) -> Result<(Col, Col, Vec<usize>)> {
-        let (a, b) = (self.eval(a)?, self.eval(b)?);
+    /// `t`'s value, borrowed when it is an input or a `let` (they are read, not copied).
+    fn eval_cow(&self, t: &Typed) -> Result<Cow<'a, V>> {
+        Ok(match &t.node {
+            Node::Leaf(i) => Cow::Borrowed(&self.leaves[*i]),
+            Node::Let(i) => Cow::Borrowed(&self.lets[*i]),
+            _ => Cow::Owned(self.eval(t)?),
+        })
+    }
+
+    /// Like `pair`, but a one-element side stays one element (see `zip2` and `valid_n`), and
+    /// inputs are borrowed.
+    fn pair_scalar(&self, a: &Typed, b: &Typed) -> Result<(Cow<'a, Col>, Cow<'a, Col>, Vec<usize>)> {
+        let (a, b) = (self.eval_cow(a)?, self.eval_cow(b)?);
         let shape = union_shape(&a.shape, &b.shape);
-        let keep = |v: V| if v.col.len() == 1 { v.col } else { v.broadcast(&shape) };
-        Ok((keep(a), keep(b), shape))
+        Ok((fit(a, &shape, true), fit(b, &shape, true), shape))
     }
 
     fn pair(&self, a: &Typed, b: &Typed) -> Result<(Col, Col, Vec<usize>)> {
@@ -1209,16 +1239,20 @@ impl Ev<'_> {
 
 /// Values broadcast to their common shape.
 fn broadcast_all(vs: Vec<V>) -> (Vec<Col>, Vec<usize>) {
-    let shape = vs.iter().fold(vec![1; vs[0].shape.len()], |s, v| union_shape(&s, &v.shape));
+    let shape = vs.iter().fold(vec![1; vs[0].shape.len()], |s: Vec<usize>, v| union_shape(&s, &v.shape));
     (vs.into_iter().map(|v| v.broadcast(&shape)).collect(), shape)
 }
 
 /// `where(c, x[, y])` over broadcast columns of one numeric or bool type, element by element;
 /// None for other types (strings, dates, a null branch), which `gather_picks` handles.
-fn select(cols: &[Col], ty: Ty) -> Option<Col> {
+fn select(cols: &[Cow<Col>], ty: Ty) -> Option<Col> {
     let Arr::Bool(c) = &cols[0].arr else { return None };
     let n = c.len();
-    let take = |i: usize| cols[0].valid.as_ref().is_none_or(|v| v[i]) && c[i];
+    // the condition with its missing elements false, so the loops below test one slice
+    let cond: Cow<[bool]> = match &cols[0].valid {
+        None => Cow::Borrowed(c),
+        Some(v) => Cow::Owned(c.iter().zip(v).map(|(&c, &v)| c && v).collect()),
+    };
     // a branch may be one element, used for every element
     fn at<T: Copy>(v: &[T], i: usize) -> T {
         v[if v.len() == 1 { 0 } else { i }]
@@ -1227,14 +1261,23 @@ fn select(cols: &[Col], ty: Ty) -> Option<Col> {
     let ok = |c: &Col, i: usize| !matches!(c.arr, Arr::Null(_)) && c.valid.as_ref().is_none_or(|v| at(v, i));
     let valid: Option<Vec<bool>> = match (&cols[1].valid, y.map(|y| &y.valid)) {
         (None, Some(None)) => None,
-        _ => Some((0..n).map(|i| if take(i) { ok(&cols[1], i) } else { y.is_some_and(|y| ok(y, i)) }).collect()),
+        _ => Some((0..n).map(|i| if cond[i] { ok(&cols[1], i) } else { y.is_some_and(|y| ok(y, i)) }).collect()),
     };
+    /// Pick from `x` or `y`, either of which may be one element; a loop per case keeps them simple.
+    fn pick<T: Copy>(c: &[bool], x: &[T], y: &[T]) -> Vec<T> {
+        match (x.len() == 1, y.len() == 1) {
+            (true, true) => c.iter().map(|&c| if c { x[0] } else { y[0] }).collect(),
+            (true, false) => c.iter().zip(y).map(|(&c, &y)| if c { x[0] } else { y }).collect(),
+            (false, true) => c.iter().zip(x).map(|(&c, &x)| if c { x } else { y[0] }).collect(),
+            (false, false) => c.iter().zip(x).zip(y).map(|((&c, &x), &y)| if c { x } else { y }).collect(),
+        }
+    }
     macro_rules! sel {
         ($var:ident, $zero:expr) => {{
             let Arr::$var(x) = &cols[1].arr else { return None };
             match y.map(|y| &y.arr) {
-                Some(Arr::$var(y)) => Arr::$var((0..n).map(|i| if take(i) { at(x, i) } else { at(y, i) }).collect()),
-                None => Arr::$var((0..n).map(|i| if take(i) { at(x, i) } else { $zero }).collect()),
+                Some(Arr::$var(y)) => Arr::$var(pick(&cond, x, y)),
+                None => Arr::$var(pick(&cond, x, &[$zero])),
                 _ => return None,
             }
         }};

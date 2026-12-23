@@ -181,6 +181,51 @@ impl Arr {
     }
 }
 
+/// A column built from parts in order, with room for all of them.
+pub struct ColBuf {
+    arr: Arr,
+    valid: Vec<bool>,
+}
+
+impl ColBuf {
+    /// Empty, of `like`'s type, with room for `n` elements.
+    pub fn new(like: &Arr, n: usize) -> ColBuf {
+        let arr = match like {
+            Arr::Null(_) => Arr::Null(0),
+            Arr::Bool(_) => Arr::Bool(Vec::with_capacity(n)),
+            Arr::Int(_) => Arr::Int(Vec::with_capacity(n)),
+            Arr::Float(_) => Arr::Float(Vec::with_capacity(n)),
+            Arr::Str(_) => Arr::Str(Vec::with_capacity(n)),
+            Arr::Date(_) => Arr::Date(Vec::with_capacity(n)),
+            Arr::Ts(_, u) => Arr::Ts(Vec::with_capacity(n), *u),
+        };
+        ColBuf { arr, valid: Vec::with_capacity(n) }
+    }
+
+    /// Append `c`'s elements; false, with nothing appended, if its type differs.
+    pub fn push(&mut self, c: &Col) -> bool {
+        match (&mut self.arr, &c.arr) {
+            (Arr::Null(n), Arr::Null(m)) => *n += m,
+            (Arr::Bool(a), Arr::Bool(b)) => a.extend_from_slice(b),
+            (Arr::Int(a), Arr::Int(b)) => a.extend_from_slice(b),
+            (Arr::Float(a), Arr::Float(b)) => a.extend_from_slice(b),
+            (Arr::Str(a), Arr::Str(b)) => a.extend_from_slice(b),
+            (Arr::Date(a), Arr::Date(b)) => a.extend_from_slice(b),
+            (Arr::Ts(a, u), Arr::Ts(b, w)) if u == w => a.extend_from_slice(b),
+            _ => return false,
+        }
+        match &c.valid {
+            Some(v) => self.valid.extend_from_slice(v),
+            None => self.valid.resize(self.valid.len() + c.len(), !matches!(c.arr, Arr::Null(_))),
+        }
+        true
+    }
+
+    pub fn finish(self) -> Col {
+        Col::new(self.arr, Some(self.valid))
+    }
+}
+
 /// A column of values with validity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Col {
@@ -235,26 +280,31 @@ impl Col {
 
     /// `other`'s elements after this column's; None if their types differ.
     pub fn append(self, other: Col) -> Option<Col> {
-        let (n, m) = (self.len(), other.len());
-        let valid = match (&self.valid, &other.valid) {
-            (None, None) if !matches!(self.arr, Arr::Null(_)) && !matches!(other.arr, Arr::Null(_)) => None,
-            _ => Some([self.validity(), other.validity()].concat()),
-        };
-        fn cat<T>(mut a: Vec<T>, b: Vec<T>) -> Vec<T> {
-            a.extend(b);
-            a
+        Col::concat(vec![self, other])
+    }
+
+    /// The columns' elements in order; None if their types differ.
+    pub fn concat(parts: Vec<Col>) -> Option<Col> {
+        let n = parts.iter().map(Col::len).sum();
+        let mut out = ColBuf::new(&parts.first()?.arr, n);
+        for c in &parts {
+            out.push(c).then_some(())?;
         }
-        let arr = match (self.arr, other.arr) {
-            (Arr::Null(_), Arr::Null(_)) => Arr::Null(n + m),
-            (Arr::Bool(a), Arr::Bool(b)) => Arr::Bool(cat(a, b)),
-            (Arr::Int(a), Arr::Int(b)) => Arr::Int(cat(a, b)),
-            (Arr::Float(a), Arr::Float(b)) => Arr::Float(cat(a, b)),
-            (Arr::Str(a), Arr::Str(b)) => Arr::Str(cat(a, b)),
-            (Arr::Date(a), Arr::Date(b)) => Arr::Date(cat(a, b)),
-            (Arr::Ts(a, u), Arr::Ts(b, w)) if u == w => Arr::Ts(cat(a, b), u),
-            _ => return None,
+        Some(out.finish())
+    }
+
+    /// Elements `r`.
+    pub fn slice(&self, r: std::ops::Range<usize>) -> Col {
+        let arr = match &self.arr {
+            Arr::Null(_) => Arr::Null(r.len()),
+            Arr::Bool(v) => Arr::Bool(v[r.clone()].to_vec()),
+            Arr::Int(v) => Arr::Int(v[r.clone()].to_vec()),
+            Arr::Float(v) => Arr::Float(v[r.clone()].to_vec()),
+            Arr::Str(v) => Arr::Str(v[r.clone()].to_vec()),
+            Arr::Date(v) => Arr::Date(v[r.clone()].to_vec()),
+            Arr::Ts(v, u) => Arr::Ts(v[r.clone()].to_vec(), *u),
         };
-        Some(Col::new(arr, valid))
+        Col { arr, valid: self.valid.as_ref().map(|v| v[r].to_vec()) }
     }
 
     pub fn take(&self, idx: &[usize]) -> Col {
@@ -286,6 +336,22 @@ impl Col {
     /// A stored array's values: missing where they equal `fill` or are NaN. uint64 values
     /// above the int64 range are an error.
     pub fn from_data(data: &Data, fill: Option<Scalar>) -> Result<Col> {
+        // floats without a fill value (the common case): convert and find NaN in one pass
+        if fill.is_none_or(|f| matches!(f, Scalar::Float(x) if x.is_nan())) {
+            match data {
+                // flags only when something is missing
+                Data::Float32(v) if !v.iter().any(|x| x.is_nan()) => {
+                    return Ok(Col::new(Arr::Float(v.iter().map(|&x| x as f64).collect()), None));
+                }
+                Data::Float32(v) => {
+                    let (arr, valid) = v.iter().map(|&x| (x as f64, !x.is_nan())).unzip();
+                    return Ok(Col::new(Arr::Float(arr), Some(valid)));
+                }
+                Data::Float64(v) if !v.iter().any(|x| x.is_nan()) => return Ok(Col::new(Arr::Float(v.clone()), None)),
+                Data::Float64(v) => return Ok(Col::new(Arr::Float(v.clone()), Some(v.iter().map(|x| !x.is_nan()).collect()))),
+                _ => {}
+            }
+        }
         let valid = data.valid(fill);
         #[allow(clippy::unnecessary_cast)]
         let arr = match data {
@@ -331,8 +397,19 @@ impl Col {
     /// cast has made sure of that).
     pub fn to_data(&self, dtype: DType, fill: Option<Scalar>) -> Result<Data> {
         let n = self.len();
-        let valid = self.validity();
         let fill_nan = matches!(fill, Some(Scalar::Float(f)) if f.is_nan());
+        // floats to a float type with NaN as the fill: convert and mask in one pass
+        if let (Arr::Float(v), true, DType::Float32 | DType::Float64) = (&self.arr, fill.is_none() || fill_nan, dtype) {
+            return Ok(match (dtype, &self.valid) {
+                (DType::Float32, Some(ok)) => Data::Float32(v.iter().zip(ok).map(|(&x, &k)| if k { x as f32 } else { f32::NAN }).collect()),
+                (DType::Float32, None) => Data::Float32(v.iter().map(|&x| x as f32).collect()),
+                (_, Some(ok)) => Data::Float64(v.iter().zip(ok).map(|(&x, &k)| if k { x } else { f64::NAN }).collect()),
+                (_, None) => Data::Float64(v.clone()),
+            });
+        }
+        // no missing values: no flags to build or apply
+        let all = self.valid.is_none() && !matches!(self.arr, Arr::Null(_));
+        let valid = if all { Vec::new() } else { self.validity() };
         if fill.is_none() && !dtype.is_float() && valid.iter().any(|&v| !v) {
             return Err(err(format!("a missing {} value has no fill value to be written as", dtype.name())));
         }
@@ -348,12 +425,15 @@ impl Col {
         }
         if let Some(f) = fill.filter(|_| !fill_nan) {
             let fd = Data::filled(dtype, 1, f);
-            let clash = crate::data::with_data2!(&data, &fd, v, w => v.iter().zip(&valid).any(|(x, &ok)| ok && x == &w[0]), false);
+            let clash =
+                crate::data::with_data2!(&data, &fd, v, w => v.iter().enumerate().any(|(i, x)| (all || valid[i]) && x == &w[0]), false);
             if clash {
                 return Err(err(format!("a valid value equals the fill value {}", f.to_json())));
             }
         }
-        data.mask_with(&valid, fill.unwrap_or(Scalar::Float(f64::NAN)));
+        if !all {
+            data.mask_with(&valid, fill.unwrap_or(Scalar::Float(f64::NAN)));
+        }
         Ok(data)
     }
 }

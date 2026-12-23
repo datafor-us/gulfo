@@ -184,15 +184,15 @@ a.materialize("exceedance.gulfo")                                     # exact ov
 
 | Analysis | Engine | NumPy | Polars (long) |
 |---|---:|---:|---:|
-| calculate: `where(depth > 0.3, depth * 3.2808, 0)` | 1.43 s | 0.80 s | 0.58 s |
-| reduce: mean over the runs of each scenario | 0.81 s | 0.77 s | 2.63 s |
-| probability: fraction of runs with depth > 1 | 1.06 s | 0.92 s | 2.56 s |
-| domain: cells with depth > 1, per entry and year | 0.89 s | 0.31 s | 0.15 s |
-| probability, 128×128 window | 59 ms | 57 ms | 49 ms |
-| probability, overview level 2, `prefer="speed"` | 84 ms | 58 ms | |
-| probability, overview level 2, exact | 1.21 s | | |
+| calculate: `where(depth > 0.3, depth * 3.2808, 0)` | 0.84 s | 0.89 s | 0.60 s |
+| reduce: mean over the runs of each scenario | 0.80 s | 0.80 s | 2.63 s |
+| probability: fraction of runs with depth > 1 | 0.91 s | 0.93 s | 2.58 s |
+| domain: cells with depth > 1, per entry and year | 0.71 s | 0.32 s | 0.15 s |
+| probability, 128×128 window | 58 ms | 61 ms | 48 ms |
+| probability, overview level 2, `prefer="speed"` | 62 ms | 58 ms | |
+| probability, overview level 2, exact | 0.99 s | | |
 
-Materializing the probability with its overviews took 2.1 s; an exact level 2 read from the result then took 8 ms. The engine evaluates in blocks, with missing values tracked per element, and writes full-size intermediates for each operation, so it is slower than NumPy on whole-array calculations and faster than a long frame on reductions. Selections read only the chunks they need.
+Materializing the probability with its overviews took 1.8 s; an exact level 2 read from the result then took 7 ms. The engine evaluates in blocks of whole chunks, in parallel, and runs each calculation over cache-sized tiles of a block. It tracks missing values per element and computes in float64, so it moves more memory per value than NumPy does; it is about even with NumPy on whole-array calculations and reductions, slower on the domain sum, and faster than a long frame on reductions. Selections read only the chunks they need.
 
 ### Remote reading
 
