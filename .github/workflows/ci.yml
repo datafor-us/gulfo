@@ -1,5 +1,6 @@
 # Tests: the Rust crates (with the C and Fortran ABI), the Python bindings and the independent
-# Python reader, the conformance corpus, lint, and the license files.
+# Python reader, the QGIS plugin (LTR and latest), the conformance corpus, lint, and the
+# license files.
 name: CI
 
 on:
@@ -88,6 +89,35 @@ jobs:
       - name: Smoke test (the wheel builds run it on the installed wheel)
         working-directory: crates/gulfo-py
         run: uv run --locked python tests/smoke.py --geo
+
+  qgis:
+    name: QGIS plugin (QGIS ${{ matrix.qgis }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        qgis: ["3.44", "4.4"] # the LTR (Qt 5) and the latest release (Qt 6)
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      # QGIS and its Python from conda-forge; the tests run headless (QT_QPA_PLATFORM=offscreen)
+      - uses: mamba-org/setup-micromamba@v3.2.1
+        with:
+          environment-name: qgis
+          create-args: qgis=${{ matrix.qgis }} pytest
+          cache-environment: true
+      - name: Vendor the gulfo package into the plugin
+        run: python3 qgis-plugin/build.py
+      - name: Tests (the test data is written through the gulfo-py environment)
+        working-directory: qgis-plugin
+        shell: bash -el {0}
+        run: |
+          export PYTHONPATH="$CONDA_PREFIX/share/qgis/python" QGIS_PREFIX_PATH="$CONDA_PREFIX"
+          python -m pytest -q tests
 
   conformance:
     name: Conformance and lint

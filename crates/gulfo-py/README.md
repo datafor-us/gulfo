@@ -25,7 +25,7 @@ for path in paths:
         ...
 ```
 
-Files, grid files, collection indexes and libraries can also be read from http(s) URLs, over range requests (SPEC §6.1). Opening reads the end of the file in one request, which usually holds all the metadata. Chunk reads are merged into a few requests, issued in parallel, and cached. `reader_options` tunes the reader (`tail`, `gap`, `max_request`, `workers`, `cache`, `timeout`), on `open` and on `open_collection` (for the index and every member), and `io_stats` counts the reads, requests and bytes of a file or a collection's members. Remote files are read-only:
+Files, grid files, collection indexes and libraries can also be read from http(s) URLs, over range requests (SPEC §6.1). Opening reads the end of the file in one request, which usually holds all the metadata. Chunk reads are merged into a few requests, issued in parallel, and cached. `reader_options` tunes the reader (`tail`, `gap`, `max_request`, `workers`, `cache`, `timeout`, `proxy`, and `fetch` to make the requests with another HTTP client), on `open` and on `open_collection` (for the index and every member), and `io_stats` counts the reads, requests and bytes of a file or a collection's members. Remote files are read-only:
 
 ```python
 with gulfo.open("https://example.org/data/run.gulfo", grids="https://example.org/grids/") as f:
@@ -34,7 +34,9 @@ with gulfo.open("https://example.org/data/run.gulfo", grids="https://example.org
 
 Crosswalks project values between grids. `write_crosswalk` writes overlay (irregular → irregular) and zones (regular → irregular) crosswalk files, byte for byte as the reference implementation does; `open_crosswalk` reads them, and `Crosswalk.resample` derives one between two regular grids. `project` gives the same results, bit for bit, as the reference implementation (methods `mean`, `sum`, `min`, `max`, `count`, `mode`; forward or `reverse=True`). `Grid.geometries()` returns cell geometries as shapely objects. Building irregular grids, writing crosswalks and reading geometries need shapely: install the `geo` extra (`gulfo[geo]`), which also brings pyproj.
 
-Libraries are built with `build_library` / `write_library` and read with `open_library`; a `Library` is also a grid source (`grids=lib`), and `lib.open`, `lib.open_collection` and `lib.open_crosswalk` resolve grids through it. The `gulfo` command (also `python -m gulfo`) writes a library (`gulfo library DIR [--title T] [--description D]`) and lists the files changed since (`gulfo stale LIBRARY`, exit status 1 if any).
+Libraries are built with `build_library` / `write_library` (whose `facets` declares how clients browse the datasets, SPEC §8.3) and read with `open_library`; a `Library` is also a grid source (`grids=lib`), and `lib.open`, `lib.open_collection` and `lib.open_crosswalk` resolve grids through it. The `gulfo` command (also `python -m gulfo`) writes a library (`gulfo library DIR [--title T] [--description D] [--facets FACETS.json]`) and lists the files changed since (`gulfo stale LIBRARY`, exit status 1 if any).
+
+`gulfo.browse` serves selection interfaces such as the QGIS plugin and needs only NumPy: `Browser(location)` opens a library, collection index, file or analysis, `state(selection)` returns the choices to show (dataset facets, array, catalog columns and axes, SPEC §2.8 and §8.3) with what they select, and `read` / `read_window` read the selected map.
 
 ```python
 gulfo.write_crosswalk("xw.gulfo", "dem.gulfo", "zones.gulfo")

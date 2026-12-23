@@ -44,6 +44,8 @@ pub struct CollectionArray {
     pub levels: usize,
     /// The members' overview method, when they all have the same one.
     pub overview: Option<String>,
+    /// The array's `attrs` in the last member that has the array (SPEC §8.2).
+    pub attrs: Value,
     /// Member index of each entry, and the entry index within that member.
     pub member: Vec<usize>,
     pub local: Vec<usize>,
@@ -189,6 +191,7 @@ impl Collection {
                 fill_value: Scalar::from_json(&fill_json)?,
                 levels: d.get("levels").and_then(Value::as_u64).unwrap_or(0) as usize,
                 overview: d.get("overview").and_then(Value::as_str).map(String::from),
+                attrs: d.get("attrs").cloned().unwrap_or_else(|| json!({})),
                 member,
                 local,
                 signature: sig.clone(),
@@ -200,7 +203,7 @@ impl Collection {
             Ok(g) => g,
             Err(Error::GridNotFound(msg)) => {
                 // a member that embeds the grid serves as the grid file
-                match members.first().map(|m| open_grid(&m.path, fp, false)).transpose()?.flatten() {
+                match members.first().map(|m| open_grid(&m.path, fp, false, &opts.http)).transpose()?.flatten() {
                     Some(g) => g,
                     None => return Err(Error::GridNotFound(msg)),
                 }
@@ -267,6 +270,7 @@ impl Collection {
                             fill_value: a.fill_value,
                             levels: a.levels,
                             overview: a.overview_method.clone(),
+                            attrs: Value::Null,
                             member: vec![],
                             local: vec![],
                             signature: sig,
@@ -275,6 +279,7 @@ impl Collection {
                     }
                 };
                 ca.levels = ca.levels.min(a.levels);
+                ca.attrs = a.attrs.clone();
                 if ca.overview != a.overview_method {
                     ca.overview = None;
                 }
@@ -531,12 +536,17 @@ pub fn write_index(path: impl AsRef<Path>, members: &[PathBuf], grids: Arc<Grids
         let mut axes = Vec::new();
         for a in &ca.axes {
             let r = w.write_record(b"BLOB", &a.bytes(&w)?)?;
-            axes.push(json!({"name": a.name, "sorted": a.sorted, "values": r.to_json()}));
+            let mut x = json!({"name": a.name, "sorted": a.sorted, "values": r.to_json()});
+            if !a.attrs.is_empty() {
+                x["attrs"] = Value::Object(a.attrs.clone());
+            }
+            axes.push(x);
         }
         let catalog = w.write_record(b"BLOB", &table::encode_for(&w, &cat, None)?)?;
         arrays.insert(
             ca.name.clone(),
-            json!({"signature": ca.signature, "levels": ca.levels, "overview": ca.overview, "axes": axes, "catalog": catalog.to_json()}),
+            json!({"signature": ca.signature, "levels": ca.levels, "overview": ca.overview, "axes": axes, "catalog": catalog.to_json(),
+                   "attrs": ca.attrs}),
         );
     }
     let mut manifest = json!({

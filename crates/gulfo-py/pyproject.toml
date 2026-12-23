@@ -41,7 +41,7 @@ gulfo-reference = { path = "../../reference", editable = true }
 
 [tool.uv]
 # rebuild the extension when the Rust sources change
-cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }, { file = "../gulfo/Cargo.toml" }, { file = "../gulfo/src/**/*.rs" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "src/**/*.rs" }, { file = "../gulfo/Cargo.toml" }, { file = "../gulfo/src/**/*.rs" }, { file = "../gulfo-browse/Cargo.toml" }, { file = "../gulfo-browse/src/**/*.rs" }]
 
 [build-system]
 requires = ["maturin>=1.9,<2"]

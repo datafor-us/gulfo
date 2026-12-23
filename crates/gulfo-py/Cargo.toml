@@ -20,6 +20,7 @@ numpy = "0.30"
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
 serde_json = "1.0"
 gulfo.workspace = true
+gulfo-browse = { path = "../gulfo-browse" }
 # v2: mimalloc v3 (the default) segfaults in `mi_thread_init` on a new thread's first
 # allocation after another thread that allocated has exited, in a long-running host.
 mimalloc = { version = "0.1.52", features = ["v2"] }

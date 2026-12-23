@@ -18,16 +18,35 @@ from __future__ import annotations
 
 import builtins
 import glob
+import importlib
 import json
 import math
 import os
+import types
 import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
-import polars as pl
 
-from . import _gulfo, _table
+from . import _gulfo
+
+
+class _Lazy(types.ModuleType):
+    """A module imported on first use, so that ``import gulfo`` needs only numpy: polars and
+    pyarrow are needed only for catalogs, tables and selections as data frames."""
+
+    def __init__(self, name):
+        super().__init__(name)
+        self._lazy_name = name
+
+    def __getattr__(self, attr):
+        mod = importlib.import_module(self._lazy_name, __name__)
+        self.__dict__.update(mod.__dict__)
+        return getattr(mod, attr)
+
+
+pl = _Lazy("polars")
+_table = _Lazy("._table")
 from ._gulfo import AnalysisError, CollectionError, FormatError, GridNotFound, __version__
 
 __all__ = [
@@ -282,11 +301,13 @@ class Grids:
     fingerprint is an error. A ``Grids`` keeps every grid it finds, so passing the same one
     to many ``open``, ``open_collection`` and ``compact`` calls reads each grid once (and
     keeps it in memory while the ``Grids`` lives). Those functions take a ``Grids`` or
-    anything its constructor takes (one source or a list of them)."""
+    anything its constructor takes (one source or a list of them).
 
-    def __init__(self, *sources):
+    Sources may be URLs, read with ``reader_options`` as in ``open``."""
+
+    def __init__(self, *sources, reader_options=None):
         self.sources = list(sources)
-        self._native = _gulfo.Grids([_native_source(s) for s in self.sources])
+        self._native = _gulfo.Grids([_native_source(s) for s in self.sources], reader_options)
 
     @classmethod
     def of(cls, grids) -> Grids:
@@ -607,7 +628,14 @@ class Array(_Reads):
 
     @property
     def attrs(self) -> dict:
+        """The array's attributes (SPEC §2.7). Assign a new dict to change them; they are
+        written at the next flush. Changing the returned dict in place has no effect."""
         return self.meta["attrs"]
+
+    @attrs.setter
+    def attrs(self, value: dict):
+        self._native.set_array_attrs(self.name, json.dumps(value))
+        self._changed(catalog=False)
 
     @property
     def pipelines(self):
@@ -880,8 +908,21 @@ def open(path, mode="r", *, grids=None, compact_threshold=None, merge_full=False
     ``path`` may be an http(s) URL, read with range requests (read-only). ``reader_options``
     tunes that reader: ``tail`` (bytes read from the end on open, default 1 MiB), ``gap``
     (ranges closer than this are merged, 64 KiB), ``max_request`` (8 MiB), ``workers``
-    (parallel requests, 8), ``cache`` (bytes of ranges kept, 128 MiB) and ``timeout``
-    (seconds, 30). Grid sources, collection indexes and libraries may be URLs too."""
+    (parallel requests, 8), ``cache`` (bytes of ranges kept, 128 MiB), ``timeout``
+    (seconds, 30) and ``proxy`` (a URL such as ``http://host:3128`` or ``socks5://host``,
+    ``""`` for none, or None, the default, for the one in ``ALL_PROXY``, ``HTTPS_PROXY`` or
+    ``HTTP_PROXY``). Grid sources, collection indexes and libraries may be URLs too; grid
+    sources take their own ``reader_options`` (``Grids(..., reader_options=)``).
+
+    ``fetch`` hands the requests to another HTTP client (such as a host application's, for
+    its proxies, authentication and certificates); ``workers``, ``timeout`` and ``proxy``
+    then don't apply. It is called, from any thread, with a list of ``(url, range)`` pairs,
+    ``range`` being a ``Range`` header value such as ``"bytes=0-99"`` or ``"bytes=-4096"``, or
+    None for the whole resource, and returns a list in the same order with, for each, a
+    ``(status, content_range, body)`` tuple (``content_range`` is the ``Content-Range``
+    header or None, ``body`` bytes) or an exception. Gulfo checks the statuses and ranges,
+    so it can return whatever the server sent. Make the requests of one call concurrently:
+    a read sends all the ranges it needs in one call."""
     path = os.fspath(path)
     native = _gulfo.open(path, mode, _resolver(grids), compact_threshold, merge_full,
                          _remote_options(path, max_memory, reader_options))
@@ -1502,22 +1543,31 @@ def _bbox_wgs84(crs, bbox):
     return [round(v, 7) for v in out]
 
 
-def build_library(root, *, title=None, description=None, attrs=None, max_distinct=64) -> dict:
+def _json_or_none(v):
+    return None if v is None else json.dumps(v)
+
+
+def build_library(root, *, title=None, description=None, attrs=None, max_distinct=64, facets=None) -> dict:
     """The library record for ``root`` (see ``write_library``), without writing it."""
-    return json.loads(_gulfo.build_library(os.fspath(root), title, description, None if attrs is None else json.dumps(attrs),
-                                          max_distinct, _bbox_wgs84))
+    return json.loads(_gulfo.build_library(os.fspath(root), title, description, _json_or_none(attrs),
+                                          max_distinct, _bbox_wgs84, _json_or_none(facets)))
 
 
-def write_library(root, *, title=None, description=None, attrs=None, max_distinct=64) -> str:
+def write_library(root, *, title=None, description=None, attrs=None, max_distinct=64, facets=None) -> str:
     """Scan ``root`` and write ``root/gulfo-library.json`` (SPEC §8.3). Returns its path.
 
     Every ``.gulfo`` and ``.gulfoc`` file below ``root`` is listed as a dataset, grid file or
     crosswalk file, with hrefs relative to ``root``. Members of a listed collection index
     appear under it, not separately. A subdirectory that already has a library is linked as
     a child instead of being scanned. Files that aren't readable Gulfo files are listed under
-    ``skipped``. Grid records get a WGS84 box when pyproj is installed."""
-    return os.fspath(_gulfo.write_library(os.fspath(root), title, description, None if attrs is None else json.dumps(attrs),
-                                         max_distinct, _bbox_wgs84))
+    ``skipped``. Grid records get a WGS84 box when pyproj is installed.
+
+    ``facets`` declares how clients browse the datasets (SPEC §8.3): a list of
+    ``{"name", "long_name", "labels", ...}`` dicts. Without it the declarations of the library
+    being replaced are kept. Facet names the datasets use but no declaration lists are
+    appended by name."""
+    return os.fspath(_gulfo.write_library(os.fspath(root), title, description, _json_or_none(attrs),
+                                         max_distinct, _bbox_wgs84, _json_or_none(facets)))
 
 
 class Library:

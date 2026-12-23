@@ -32,7 +32,7 @@ use gulfo::{
 };
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyReadwriteArrayDyn, PyUntypedArrayMethods};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyKeyError, PyLookupError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyBaseException, PyException, PyKeyError, PyLookupError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use serde_json::{Value, json};
@@ -355,9 +355,11 @@ type PyAxis<'py> = (String, Bound<'py, PyAny>, Option<bool>, Option<(Bound<'py, 
 #[pymethods]
 impl PyGrids {
     #[new]
-    fn new(sources: &Bound<'_, PyList>) -> PyResult<PyGrids> {
+    #[pyo3(signature = (sources, reader_options=None))]
+    fn new(sources: &Bound<'_, PyList>, reader_options: Option<&Bound<'_, PyDict>>) -> PyResult<PyGrids> {
         let sources = sources.iter().map(|s| grid_source(&s)).collect::<PyResult<_>>()?;
-        Ok(PyGrids { inner: Arc::new(Grids::new(sources)) })
+        let http = reader_options.map(http_options).transpose()?.unwrap_or_default();
+        Ok(PyGrids { inner: Arc::new(Grids::new(sources).with_http(http)) })
     }
 
     /// The grid with `fingerprint`.
@@ -406,6 +408,15 @@ impl PyGrid {
 
     fn grid_parent<'py>(&self, py: Python<'py>, level: usize) -> PyResult<Bound<'py, PyAny>> {
         grid_parent_py(py, &self.inner, level)
+    }
+
+    /// Storage indexes of an irregular grid's cells at `level` whose boxes meet `bbox`
+    /// (xmin, ymin, xmax, ymax), found through the grid's spatial index.
+    fn cells_in_bbox<'py>(&self, py: Python<'py>, level: usize, bbox: [f64; 4]) -> PyResult<Bound<'py, PyAny>> {
+        let Grid::Irregular(g) = &*self.inner else { return Err(value_error("cells_in_bbox needs an irregular grid")) };
+        let v = py.detach(|| g.cells_in_bbox(level, bbox)).py()?;
+        let n = v.len();
+        to_numpy(py, v.into_iter().map(|i| i as i64).collect::<Vec<_>>(), &[n])
     }
 }
 
@@ -747,6 +758,19 @@ impl PyFile {
         Ok(array_meta(a).to_string())
     }
 
+    /// Replace an array's attributes (SPEC §2.7), written at the next flush.
+    fn set_array_attrs(&self, name: &str, attrs: &str) -> PyResult<()> {
+        let v = parse_json(attrs, "attrs")?;
+        if !v.is_object() {
+            return Err(value_error("attrs must be a dict"));
+        }
+        let mut g = self.lock()?;
+        let f = g.as_mut().unwrap();
+        f.check_writable().py()?;
+        f.array_mut(name).ok_or_else(|| no_array(name))?.attrs = v;
+        Ok(())
+    }
+
     /// The values of an axis, as a column dict.
     fn axis<'py>(&self, py: Python<'py>, name: &str, axis: &str) -> PyResult<Bound<'py, PyDict>> {
         let g = self.lock()?;
@@ -940,7 +964,42 @@ impl PyFile {
     }
 }
 
-/// `HttpOptions` from a dict of `tail`, `gap`, `workers`, `max_request`, `cache`, `timeout`.
+/// A transport that calls a Python function with a batch of `(url, range or None)` requests;
+/// it returns one `(status, Content-Range or None, bytes)` tuple or exception per request.
+/// An exception raised by the function fails the whole batch.
+struct PyTransport(Py<PyAny>);
+
+impl gulfo::Transport for PyTransport {
+    fn fetch(&self, requests: &[gulfo::Request]) -> Vec<gulfo::Result<gulfo::Response>> {
+        let ext = |e: PyErr| gulfo::Error::External(Box::new(e));
+        Python::attach(|py| {
+            let batch: Vec<(&str, Option<&str>)> = requests.iter().map(|r| (r.url.as_str(), r.range.as_deref())).collect();
+            let out = match self.0.bind(py).call1((batch,)).and_then(|o| o.extract::<Vec<Bound<'_, PyAny>>>()) {
+                Ok(out) => out,
+                Err(e) => return requests.iter().map(|_| Err(ext(e.clone_ref(py)))).collect(),
+            };
+            if out.len() != requests.len() {
+                let m = format!("fetch returned {} responses to {} requests", out.len(), requests.len());
+                return requests.iter().map(|_| Err(ext(value_error(m.clone())))).collect();
+            }
+            out.iter()
+                .map(|o| {
+                    if o.is_instance_of::<PyBaseException>() {
+                        return Err(ext(PyErr::from_value(o.clone())));
+                    }
+                    let (status, content_range, body): (u16, Option<String>, Bound<'_, PyBytes>) = o.extract().map_err(|_| {
+                        ext(PyTypeError::new_err("fetch must return (status, content_range, bytes) or an exception per request"))
+                    })?;
+                    Ok(gulfo::Response { status, content_range, body: body.as_bytes().to_vec() })
+                })
+                .collect()
+        })
+    }
+}
+
+/// `HttpOptions` from a dict of `tail`, `gap`, `workers`, `max_request`, `cache`, `timeout`,
+/// `proxy` (None for the environment's, "" for none, or a proxy URL) and `fetch` (a function
+/// that makes the requests, see `PyTransport`).
 fn http_options(d: &Bound<'_, PyDict>) -> PyResult<gulfo::HttpOptions> {
     let mut o = gulfo::HttpOptions::default();
     for (k, v) in d.iter() {
@@ -951,6 +1010,10 @@ fn http_options(d: &Bound<'_, PyDict>) -> PyResult<gulfo::HttpOptions> {
             "max_request" => o.max_request = v.extract()?,
             "cache" => o.cache = v.extract()?,
             "timeout" => o.timeout = v.extract()?,
+            "proxy" => o.proxy = v.extract()?,
+            "fetch" if v.is_none() => o.transport = None,
+            "fetch" if v.is_callable() => o.transport = Some(Arc::new(PyTransport(v.unbind()))),
+            "fetch" => return Err(PyTypeError::new_err("reader option fetch must be callable")),
             k => return Err(value_error(format!("unknown reader option {k:?}"))),
         }
     }
@@ -1383,6 +1446,121 @@ impl PyAnalysis {
     }
 }
 
+// --- browsing ----------------------------------------------------------------------------
+
+/// A browsing session (`gulfo_browse::Browser`): JSON text in and out.
+#[pyclass(module = "gulfo._gulfo", name = "Browser", frozen)]
+struct PyBrowser {
+    inner: gulfo_browse::Browser,
+}
+
+fn prefer(p: &str) -> PyResult<gulfo::analysis::levels::Prefer> {
+    gulfo::analysis::levels::Prefer::parse(p).py()
+}
+
+#[pymethods]
+impl PyBrowser {
+    #[new]
+    #[pyo3(signature = (location, reader_options=None))]
+    fn new(py: Python<'_>, location: PathBuf, reader_options: Option<&Bound<'_, PyDict>>) -> PyResult<PyBrowser> {
+        let http = reader_options.map(http_options).transpose()?.unwrap_or_default();
+        Ok(PyBrowser { inner: py.detach(|| gulfo_browse::Browser::open(&location, http)).py()? })
+    }
+
+    /// A session over an analysis document's text.
+    #[staticmethod]
+    #[pyo3(signature = (text, json_doc, base, library=None, id="analysis", reader_options=None))]
+    fn from_analysis(
+        py: Python<'_>,
+        text: &str,
+        json_doc: bool,
+        base: PathBuf,
+        library: Option<PathBuf>,
+        id: &str,
+        reader_options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyBrowser> {
+        let http = reader_options.map(http_options).transpose()?.unwrap_or_default();
+        let inner = py.detach(|| gulfo_browse::Browser::from_analysis(text, json_doc, base, library.as_deref(), id, http)).py()?;
+        Ok(PyBrowser { inner })
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.inner.kind()
+    }
+
+    #[getter]
+    fn title(&self) -> String {
+        self.inner.title()
+    }
+
+    #[getter]
+    fn location(&self) -> std::ffi::OsString {
+        self.inner.location.clone().into_os_string()
+    }
+
+    #[getter]
+    fn library(&self) -> Option<std::ffi::OsString> {
+        self.inner.library().map(|p| p.as_os_str().to_owned())
+    }
+
+    /// The datasets the session offers, as JSON (`gulfo_browse::Browser::datasets`).
+    fn datasets(&self) -> String {
+        self.inner.datasets().to_string()
+    }
+
+    fn state(&self, py: Python<'_>, request: &str) -> PyResult<String> {
+        let req = parse_json(request, "request")?;
+        Ok(py.detach(|| self.inner.state(&req)).py()?.to_string())
+    }
+
+    /// Read what `read` (JSON, from `state`) selects at the cross product of `spatial`
+    /// positions and `level`.
+    #[pyo3(signature = (read, spatial, level, prefer="exact"))]
+    fn read<'py>(
+        &self,
+        py: Python<'py>,
+        read: &str,
+        spatial: Vec<PyReadonlyArray1<'py, i64>>,
+        level: usize,
+        prefer: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let r = parse_json(read, "read")?;
+        let idx = positions(spatial)?;
+        let p = self::prefer(prefer)?;
+        let out = py.detach(|| self.inner.read(&r, idx, level, p)).py()?;
+        nd_to_numpy(py, out)
+    }
+
+    fn is_exact(&self, read: &str, level: usize, prefer: &str) -> PyResult<bool> {
+        self.inner.is_exact(&parse_json(read, "read")?, level, self::prefer(prefer)?).py()
+    }
+
+    fn grid(&self, py: Python<'_>, dataset: &str, array: &str) -> PyResult<PyGrid> {
+        Ok(PyGrid { inner: py.detach(|| self.inner.grid(dataset, array)).py()? })
+    }
+
+    fn level_for(&self, py: Python<'_>, dataset: &str, array: &str, pixel_size: f64, min_pixels: f64) -> PyResult<usize> {
+        py.detach(|| self.inner.level_for(dataset, array, pixel_size, min_pixels)).py()
+    }
+
+    fn validate_analysis(&self, py: Python<'_>, text: &str, json_doc: bool, base: PathBuf) -> String {
+        py.detach(|| self.inner.validate_analysis(text, json_doc, base)).to_string()
+    }
+}
+
+/// The grid description `gulfo_browse::grid_info` gives.
+#[pyfunction]
+fn browse_grid_info(grid: PyRef<'_, PyGrid>) -> String {
+    gulfo_browse::grid_info(&grid.inner).to_string()
+}
+
+/// Resolve the symbology of array `attrs` (JSON; `gulfo_browse::style::resolve`).
+#[pyfunction]
+fn resolve_style(attrs: &str) -> PyResult<String> {
+    Ok(gulfo_browse::style::resolve(&parse_json(attrs, "attrs")?).to_string())
+}
+
 /// Build an analysis from its document text (YAML, or JSON if `json`). Paths in it are
 /// relative to `base`; dataset ids are looked up in `library`.
 #[pyfunction]
@@ -1778,8 +1956,14 @@ fn library_options(
     description: Option<String>,
     attrs: Option<&str>,
     max_distinct: usize,
+    facets: Option<&str>,
     bbox_wgs84: Option<Py<PyAny>>,
 ) -> PyResult<gulfo::LibraryOptions> {
+    let facets = match facets.map(|a| parse_json(a, "facets")).transpose()? {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(v)) => Some(v),
+        Some(_) => return Err(value_error("facets must be a list")),
+    };
     let attrs = match attrs.map(|a| parse_json(a, "attrs")).transpose()? {
         None | Some(Value::Null) => None,
         Some(Value::Object(m)) => Some(m),
@@ -1790,7 +1974,7 @@ fn library_options(
             Python::attach(|py| f.bind(py).call1((crs, b.to_vec())).ok().and_then(|r| r.extract::<Option<[f64; 4]>>().ok().flatten()))
         })
     });
-    Ok(gulfo::LibraryOptions { title, description, attrs, max_distinct, bbox_wgs84 })
+    Ok(gulfo::LibraryOptions { title, description, attrs, max_distinct, facets, bbox_wgs84 })
 }
 
 /// Let collection paths and library hrefs lead outside the file's directory (SPEC §6.3).
@@ -1822,7 +2006,8 @@ fn set_limits(json_bytes: Option<usize>, table_bytes: Option<usize>, chunk_bytes
 /// The library record of `root` as JSON text. `bbox_wgs84(crs, bbox)` returns the WGS84 box
 /// of a grid record, or None.
 #[pyfunction]
-#[pyo3(signature = (root, title=None, description=None, attrs=None, max_distinct=64, bbox_wgs84=None))]
+#[pyo3(signature = (root, title=None, description=None, attrs=None, max_distinct=64, bbox_wgs84=None, facets=None))]
+#[allow(clippy::too_many_arguments)]
 fn build_library(
     py: Python<'_>,
     root: PathBuf,
@@ -1831,14 +2016,16 @@ fn build_library(
     attrs: Option<&str>,
     max_distinct: usize,
     bbox_wgs84: Option<Py<PyAny>>,
+    facets: Option<&str>,
 ) -> PyResult<String> {
-    let o = library_options(title, description, attrs, max_distinct, bbox_wgs84)?;
+    let o = library_options(title, description, attrs, max_distinct, facets, bbox_wgs84)?;
     Ok(py.detach(|| gulfo::build_library(&root, &o)).py()?.to_string())
 }
 
 /// Write `root/gulfo-library.json`; returns its path.
 #[pyfunction]
-#[pyo3(signature = (root, title=None, description=None, attrs=None, max_distinct=64, bbox_wgs84=None))]
+#[pyo3(signature = (root, title=None, description=None, attrs=None, max_distinct=64, bbox_wgs84=None, facets=None))]
+#[allow(clippy::too_many_arguments)]
 fn write_library(
     py: Python<'_>,
     root: PathBuf,
@@ -1847,8 +2034,9 @@ fn write_library(
     attrs: Option<&str>,
     max_distinct: usize,
     bbox_wgs84: Option<Py<PyAny>>,
+    facets: Option<&str>,
 ) -> PyResult<std::ffi::OsString> {
-    let o = library_options(title, description, attrs, max_distinct, bbox_wgs84)?;
+    let o = library_options(title, description, attrs, max_distinct, facets, bbox_wgs84)?;
     Ok(py.detach(|| gulfo::write_library(&root, &o)).py()?.into_os_string())
 }
 
@@ -1888,6 +2076,9 @@ fn _gulfo(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_uuid_seed, m)?)?;
     m.add_class::<PyCrosswalk>()?;
     m.add_class::<PyLibrary>()?;
+    m.add_class::<PyBrowser>()?;
+    m.add_function(wrap_pyfunction!(browse_grid_info, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_style, m)?)?;
     m.add_function(wrap_pyfunction!(open_crosswalk, m)?)?;
     m.add_function(wrap_pyfunction!(resample, m)?)?;
     m.add_function(wrap_pyfunction!(open_library, m)?)?;

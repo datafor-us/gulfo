@@ -123,6 +123,29 @@ fn reductions_over_tiles() {
         }
     }
 
+    // std over entries (Welford, in entry order) and an integer range over years
+    let s = build(&dir, "  - reduce: {dimension: scenario, aggregate: std, of: v}");
+    let std = |vals: Vec<f64>| -> f64 {
+        let (mut w, mut mean, mut m2) = (0.0f64, 0.0f64, 0.0f64);
+        for x in vals.into_iter().filter(|x| !x.is_nan()) {
+            w += 1.0;
+            let d = x - mean;
+            mean += d * (1.0 / w);
+            m2 += d * (x - mean);
+        }
+        if w > 0.0 { (m2.max(0.0) / w).sqrt() } else { f64::NAN }
+    };
+    let want: Vec<f64> = (0..Y * n).map(|j| std((0..E).map(|e| v(e, j / n, j % n) as f64).collect())).collect();
+    same(&f64s(&s.read("out", 0).unwrap()), &want);
+    let r = build(&dir, "  - reduce: {dimension: year, aggregate: range, of: k}");
+    let got = i64s(&r.read("out", 0).unwrap());
+    for (j, &g) in got.iter().enumerate() {
+        let ok: Vec<i64> = (0..Y).map(|y| k(j / n, y, j % n)).filter(|&x| x >= 0).map(i64::from).collect();
+        if !ok.is_empty() {
+            assert_eq!(g, ok.iter().max().unwrap() - ok.iter().min().unwrap(), "element {j}");
+        }
+    }
+
     // a reduction broadcast back over the entries it reduced
     let f = build(&dir, "  - reduce: {by: [], aggregate: mean, of: v}\n    as: m\n  - calculate: v - m");
     let m: Vec<f64> = (0..Y * n).map(|j| mean((0..E).map(|e| v(e, j / n, j % n) as f64).collect())).collect();

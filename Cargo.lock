@@ -244,6 +244,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gulfo-browse"
+version = "0.1.1"
+dependencies = [
+ "gulfo",
+ "serde_json",
+]
+
+[[package]]
 name = "gulfo-c"
 version = "0.2.0"
 dependencies = [
@@ -257,6 +265,7 @@ name = "gulfo-py"
 version = "0.2.0"
 dependencies = [
  "gulfo",
+ "gulfo-browse",
  "mimalloc",
  "numpy",
  "pyo3",

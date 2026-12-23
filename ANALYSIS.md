@@ -62,6 +62,7 @@ outputs:
 |---|---|---|
 | `gulfo_analysis` | integer, required | The version of this document's rules: `1`. A reader MUST reject a version it doesn't support. |
 | `title`, `description` | string | As for files (SPEC §2.7). |
+| `label` | string | A dimension tool's longer name for the row it replaces, e.g. `Difference: A − B` (§8.4). |
 | `attrs` | object | Free metadata. Well-known keys are those of file `attrs` (SPEC §2.7). |
 | `listed` | bool, default `true` | Whether a library lists the analysis for browsing. Unlisted analyses can still be opened by id. |
 | `params` | object | Parameter declarations (§8). |
@@ -77,7 +78,7 @@ The **canonical form** of an analysis is the JSON object that results from:
 
 1. parsing the document;
 2. expanding every shorthand to its full form (each section gives both);
-3. removing `title`, `description`, `attrs` and `listed` at the top level, which don't affect the result;
+3. removing `title`, `description`, `label`, `attrs` and `listed` at the top level, and `title` and `description` of parameters, which don't affect the result;
 4. serializing with the JSON Canonicalization Scheme (RFC 8785).
 
 The **pipeline hash** is `"sha256:"` followed by the lowercase hex SHA-256 of the canonical form's bytes. Two documents with the same hash compute the same result from the same inputs and parameters. The hash identifies the pipeline in library records and caches (§11).
@@ -162,7 +163,7 @@ Names reserved for later versions: `concat`, `assign`, `stack`, `unstack`, and t
 ```
 
 - A key that names a **catalog column** keeps the entries whose value is in the list, equals the scalar, or lies in the range. A key that names an **axis** keeps those positions, in axis order. A key that names both is an error.
-- A **scalar** keeps the matching entries or the one matching position, and drops the column or axis: the result no longer varies along it. A scalar that matches no entries is an error; on an axis, a scalar that matches no position is an error. Lists and ranges keep the dimension, and MAY match nothing (an empty result).
+- A **scalar** keeps the matching entries or the one matching position, and drops the column or axis: the result no longer varies along it. A scalar on a column also drops the columns it determines that vary with it: those with one value for each of its values, and more than one value in all, such as a run number that follows from the scenario. They describe the value that was removed, and would otherwise keep `x[scenario = 'high'] - x[scenario = 'low']` from aligning (§5). A scalar that matches no entries is an error; on an axis, a scalar that matches no position is an error. Lists and ranges keep the dimension, and MAY match nothing (an empty result).
 - `where` is an expression (§6) over the catalog columns, written as bare names, that is true for the entries to keep.
 - `cells` (a list of cell indexes, or for regular grids `[[y0, y1], [x0, x1]]` half-open windows) and `bbox` select cells. Cells outside the selection read as missing; the grid is unchanged. *Rationale:* the shape stays the grid's, so results line up with other arrays on the same grid.
 - Values compare as SPEC §1.4 says. A date or timestamp is written as an ISO 8601 string.
@@ -223,7 +224,7 @@ The current value where the condition is true, and missing elsewhere (including 
 
 - `over: [columns]` reduces those columns. The other columns are the group keys.
 - `by: [columns]` keeps those columns as group keys and reduces the rest. Columns whose value is the same in every entry of each group are kept as well, so `by: [scenario]` keeps a `scenario_label` column that varies with it.
-- Exactly one of `over` and `by` is given. `by: []` reduces every entry to one.
+- Exactly one of `over`, `by`, `axis` and `dimension` is given. `by: []` reduces every entry to one.
 - The output catalog has one entry per group, in the order of each group's first entry.
 - `weight` is a catalog column of a numeric type, or a map from one catalog column to a weight per value. A value missing from the map is an error when the analysis is built. Weights MUST be finite and non-negative.
 
@@ -248,6 +249,8 @@ The current value where the condition is true, and missing elsewhere (including 
 - The new axis's bounds are the smallest start and largest end of its members' bounds, if the source axis has bounds. Its `attrs` are the source axis's.
 - A position of the result is covered (SPEC §2.4) if any of its source positions is.
 
+**Along a dimension:** `dimension: name` reduces a catalog column or an axis, whichever `name` is: it is `over: [name, …]` for a column, with the columns it determines (those §4.1 drops with a scalar selection on it, such as a `scenario_label`, which would otherwise keep each value its own group), and `axis: name` (without `to`) for an axis. It lets a template reduce a `dimension` parameter (§8.1) without knowing which kind it is (`dimension: $dimension`). `weight` follows the form it resolves to.
+
 **Aggregates.** Missing values are skipped, as in SQL. A group or bin with no valid values is missing, except for `count`, which gives 0.
 
 | Aggregate | Result | Result dtype |
@@ -259,10 +262,12 @@ The current value where the condition is true, and missing elsewhere (including 
 | `mode` | the value with the largest total weight; ties go to the smallest value | the input's |
 | `count` | the number of valid values | int64 |
 | `argmin`, `argmax` | the axis value at the smallest or largest value; ties go to the first. Axes only. | the axis's |
+| `range` | `max − min` | int64 for integer and bool inputs, else float64 |
+| `std` | the population standard deviation, `sqrt(Σ w·(x − mean)² / Σ w)` | float64 |
 
-Weights default to 1. `min`, `max`, `first`, `last`, `count`, `argmin` and `argmax` ignore weights, and giving one is an error.
+Weights default to 1. `min`, `max`, `first`, `last`, `count`, `argmin`, `argmax` and `range` ignore weights, and giving one is an error. An integer `range` that overflows int64 is an error.
 
-Sums are computed in float64 (or exactly, for integer `sum` without weights, where overflow of int64 is an error), adding values in entry order, or axis order (§9.3).
+Sums are computed in float64 (or exactly, for integer `sum` without weights, where overflow of int64 is an error), adding values in entry order, or axis order (§9.3). `std` is computed in one pass in the same order (Welford's method: for each valid value, `W += w`, `d = x − mean`, `mean += d·w/W`, `M2 += w·d·(x − mean)`; the result is `sqrt(max(M2, 0)/W)`), so it too is the same bits everywhere.
 
 ### 4.6 `project`
 
@@ -318,14 +323,15 @@ and       = not { "and" not } ;
 not       = "not" not | compare ;
 compare   = sum [ cmp_op sum
                 | "is" [ "not" ] "null"
-                | [ "not" ] "in" "(" literal { "," literal } ")"
+                | [ "not" ] "in" list
                 | [ "not" ] "between" sum "and" sum ] ;
 cmp_op    = "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" ;
 sum       = product { ( "+" | "-" ) product } ;
 product   = unary { ( "*" | "/" | "//" | "%" ) unary } ;
 unary     = "-" unary | postfix ;
 postfix   = primary [ "[" selector { "," selector } "]" ] ;
-selector  = ( name | param ) ( "=" literal | "in" "(" literal { "," literal } ")" | "between" literal "and" literal ) ;
+selector  = ( name | param ) ( "=" literal | "in" list | "between" literal "and" literal ) ;
+list      = "(" literal { "," literal } ")" | param ;
 primary   = literal | name | name "." name | call | case | param | "(" expr ")" ;
 call      = name "(" [ expr { "," expr } ] ")" | "cast" "(" expr "as" name ")" ;
 case      = "case" { "when" expr "then" expr } [ "else" expr ] "end" ;
@@ -338,6 +344,7 @@ param     = "$" name | "${" name { "." name } "}" ;
 - Strings are in single quotes, with `''` for a quote. Numbers are decimal: `12`, `-3`, `0.5`, `1e-3`. A number with `.` or an exponent is a float.
 - `--` starts a comment to the end of the line.
 - `case` needs at least one `when`.
+- A `values` parameter (§8.1) stands for its whole list after `in`, alone (`year in $years`) or as an item of a list (`(2020, $years)`). Anywhere else it is an error.
 
 **Names** in an expression refer to:
 
@@ -422,7 +429,7 @@ outputs:
 - `dtype`, `fill` and `saturate` apply a final `cast` (§4.4).
 - `overview` is the output's overview method (SPEC §1.6). If left out, the reader infers one (§10).
 - `decimals` is as for stored arrays (SPEC §2.4): `mean` and `sum` overview values are rounded to it.
-- `attrs` are the array's attributes (SPEC §2.7). Without them, an output that is a passed-through input keeps the input's `attrs`; others have none.
+- `attrs` are the array's attributes (SPEC §2.7). Without them, an output that is a passed-through input keeps the input's `attrs`. Other outputs, and outputs with `attrs`, inherit their inputs' display metadata (SPEC §2.8) for the catalog columns and axes they keep: the `dimensions` items and `default` values naming them, each name from the first input that has it, with inputs in the order their step reads them. `attrs` that give `dimensions` or `default` replace the inherited one. Nothing else is inherited: a computed array's values have a new meaning, so the inputs' `style`, `units` and `long_name` don't apply.
 - `chunks` MAY give a chunk shape for evaluation and materialization (§9.1).
 
 ### 7.1 Catalog and axes
@@ -459,12 +466,16 @@ steps:
 | Type | Value | Extra keys |
 |---|---|---|
 | `int`, `float`, `string`, `bool` | a literal | `default`, `min`, `max`, `choices` (a list) |
-| `value` | one value of a catalog column or axis | `of: <input>.<column or axis>`; the input and the column may be parameters (`of: data.dimension`) |
+| `value` | one value of a catalog column or axis | `of: <input>.<column or axis>`; the input and the column may be parameters (`of: data.dimension`); `after: <parameter>` |
+| `values` | a non-empty list of distinct values of a catalog column or axis | as `value`, without `after`; `min`, `max` and `choices` apply to each value |
 | `dimension` | the name of a catalog column or axis | `of: <input>` (an input or a dataset parameter) |
+| `array` | the name of an array of a dataset | `of: <input>` (an input or a dataset parameter); `categorical: true` or `false` to require an array with or without `categories` (SPEC §2.7) |
 | `dataset` | a library dataset id | `match` (§8.3) |
 
-- Parameters are used as `$name` in expressions and selector values, and as `${name}` inside strings (§8.2). A `dimension` parameter can appear where a column or axis name can: as a selector name, a `select` key, and in `over`, `by` and `axis`. A `dataset` parameter can appear only as an input.
-- Values are checked against the declaration and, for `value` and `dimension`, against the resolved input's catalog and axes.
+- Parameters are used as `$name` in expressions and selector values, and as `${name}` inside strings (§8.2). A `dimension` parameter can appear where a column or axis name can: as a selector name, a `select` key, and in `over`, `by`, `axis` and `dimension` (§4.5). A `values` parameter can appear after `in` (§6.1) and as a `select` value, where it is a list (`{$dimension: $years}`).
+- `after: b` on a `value` parameter requires its value to come after that of `b`, another `value` parameter with the same `of`: greater, for numbers, and later in character order, for strings (so ISO 8601 dates and timestamps compare in time). It keeps a "change since" tool from being set backwards. A `dataset` parameter can appear only as an input, and an `array` parameter only as an input's `array` (`{dataset: $data, array: $array}`).
+- Every parameter MAY have a `title` and a `description`, a label and an explanation for clients that ask for values (`title: Later year`). Like the top-level ones, they are left out of the canonical form (§1.3).
+- Values are checked against the declaration and, for `value`, `dimension` and `array`, against the resolved input's catalog, axes and arrays.
 - A parameter changes which data is read, never the structure of the pipeline: the steps and their order are fixed, so the schema can be inferred for any valid values.
 
 An analysis with parameters that have no default is a **template**: opening it needs values for them (`open(id, params={…})`).
@@ -506,6 +517,20 @@ steps:
 - An instance whose template needs more parameters is still a template, and is listed with its remaining declarations.
 
 *Rationale.* Keeping the matching data in `attrs` lets a new dataset gain every analysis that applies to it, without editing the analyses. A collection (SPEC §8.2) is matched by its own `attrs`, so a dataset split into one file per run is matched once, not once per file.
+
+### 8.4 Dimension tools
+
+A template whose parameters without defaults are
+
+- one `dataset` parameter,
+- one `dimension` parameter of it,
+- at most one `array` parameter of it,
+- any number of `value` and `values` parameters of that dimension (`of: data.dimension`), and
+- any number of literals (`int`, `float`, `string`, `bool`)
+
+is a **dimension tool**: an analysis along one dimension of whichever dataset is chosen, such as a difference between two years, a change from a baseline scenario, or a spread across scenarios. A browsing client MAY offer it on each dimension of each dataset that its `dataset` parameter's `match` accepts, filling in the dataset, the dimension and the array chosen, asking for the `value` and `values` parameters among that dimension's values (with defaults that satisfy `after`) and for the literals, and showing the result in place of the dataset. The template's `title` names the tool, e.g. in a menu of tools; its `label`, if any, is a longer name for the dimension's row while the tool is applied, such as `Difference: A − B`, naming the parameters asked for below it. Clients leave other templates out of browsing, since they can't be opened without values.
+
+A spread across the chosen dimension (§13) asks for no values at all.
 
 ---
 
@@ -700,20 +725,41 @@ outputs:
   flooded_cells: {}
 ```
 
-**A two-value comparison chosen by the caller:**
+**A two-value comparison chosen by the caller** (a dimension tool, §8.4):
 
 ```yaml
 gulfo_analysis: 1
 title: Difference
+label: "Difference: A − B"
 params:
   data:      {type: dataset}
   dimension: {type: dimension, of: data}
+  array:     {type: array, of: data}
   a:         {type: value, of: data.dimension}
   b:         {type: value, of: data.dimension}
 inputs:
-  x: $data
+  x: {dataset: $data, array: $array}
 steps:
   - calculate: "x[$dimension = $a] - x[$dimension = $b]"
 outputs:
-  difference: {}
+  difference:
+    attrs: {long_name: Difference, style: {type: stretch, colors: ["#2166ac", "#f7f7f7", "#b2182b"], center: 0}}
+```
+
+**A spread along any dimension** (a dimension tool with no values to ask for; `dimension` reduces a column or an axis alike, §4.5):
+
+```yaml
+gulfo_analysis: 1
+title: Spread
+params:
+  data:      {type: dataset}
+  dimension: {type: dimension, of: data}
+  array:     {type: array, of: data, categorical: false}
+inputs:
+  x: {dataset: $data, array: $array}
+steps:
+  - reduce: {dimension: $dimension, aggregate: std}
+outputs:
+  spread:
+    attrs: {long_name: Standard deviation, style: {type: stretch, colors: ["#ffffcc", "#41b6c4", "#253494"], min: 0, percentiles: [0, 98]}}
 ```

@@ -18,7 +18,7 @@ serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"]
 sha2 = "0.10"
 thiserror = "2.0"
 unicode-normalization = "0.1.26"
-ureq = { version = "3.6", default-features = false, features = ["rustls"], optional = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "socks-proxy"], optional = true }
 uuid = { version = "1.26.1", features = ["v4"] }
 zstd = "0.13"
 

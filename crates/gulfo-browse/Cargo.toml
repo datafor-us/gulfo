@@ -1,0 +1,13 @@
+[package]
+name = "gulfo-browse"
+description = "Selection logic for interfaces that browse Gulfo libraries, collections, files and analyses"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+gulfo = { workspace = true, features = ["analysis"] }
+serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }

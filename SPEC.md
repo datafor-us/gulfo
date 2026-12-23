@@ -438,6 +438,9 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 | `valid_min`, `valid_max` | the range of meaningful values |
 | `categories` | for categorical arrays, the legend: a list of `{"value", "label"}` objects, optionally with `description` and `color` (`"#rrggbb"`), in display order |
 | `vertical_crs` | for heights, depths and stages: the vertical CRS or datum of the values, in the form of `crs` (§3) |
+| `dimensions` | for selection interfaces: the catalog columns and axes in the order a user chooses them, with display names and value labels (§2.8) |
+| `default` | for selection interfaces: the selection shown first, an object from catalog column and axis names to values (§2.8) |
+| `style` | default symbology for continuous values (§2.8) |
 
 *Axis* (the `attrs` of an entry in an array's `axes`, §2.4):
 
@@ -449,7 +452,34 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 
 A time axis on a calendar that `date32` and timestamps can't represent (models often use `noleap` or `360_day`) stores integer offsets with `units` in CF form (`"days since 2000-01-01"`) and a `calendar`.
 
-*Table column* (the `attrs` of a column in a table header, §2.5, such as a catalog column): `description` and `units`.
+*Table column* (the `attrs` of a column in a table header, §2.5, such as a catalog column): `description`, `units` and `long_name` (a short display name).
+
+*File* `attrs` MAY also have `facets`, which classify the file among the datasets of a library (§8.3).
+
+### 2.8 Display metadata
+
+These array `attrs` let a client present an array as a series of choices, one per catalog column and axis, and draw the selected map with a default legend. Readers needn't interpret them, and they never change what is read.
+
+**Dimensions.** `dimensions` is a list with one item per catalog column or axis that a client asks for, in the order it asks. An item is the column's or axis's name, or an object with `name` and optionally:
+
+- `long_name`: the display name. Without one, a client uses the `long_name` in the axis's or catalog column's `attrs`, else the name;
+- `description`: longer help text;
+- `labels`: a list of `{"value", "label"}` objects, optionally with `description` and `group`, in display order. `group` is a heading a client MAY show the value under, with the other values of that group; groups are shown in the order they first occur, and values without one come first. `value` is written as catalog values are in a library (§8.3): numbers for numeric and boolean values, strings for strings, and ISO 8601 strings for dates and timestamps. A client shows `label` in place of the value. Values without a label are shown as themselves, after the labelled ones, and labels of values that don't occur are ignored.
+
+A client asks for each item in turn, offering the values that occur in the catalog rows matching the choices made so far (for catalog columns), or that the chosen entry has data for at the positions chosen so far (for axes, from its coverage, §2.4). A column or axis left out is not asked for when the choices made so far determine it (a run id that follows from a scenario, say); one left out that still has several possible values is asked for after the listed ones, columns before axes. Without `dimensions`, a client asks for every catalog column in catalog order, then every axis in array order, skipping those with only one possible value.
+
+The display metadata lives in the array's `attrs`, not in the catalog, because the catalog is append-only (§1.3): labels for values added later, such as new scenarios, are added by updating `dimensions`.
+
+**Default.** `default` is an object from catalog column and axis names to values (written as label values are), giving the selection a client shows first. A client uses as much of it as matches the data, then takes the first available value of each remaining choice.
+
+**Style.** `style` describes a default legend for continuous values; categorical arrays use `categories` (§2.7) instead. It is an object with a `type`:
+
+- `"ramp"`: `"stops"`, a list of at least two `[value, "#rrggbb"]` pairs in increasing order of value, between which colors are interpolated linearly. Values outside the stops take the nearest end color unless `"clip": true`, which leaves them transparent.
+- `"classes"`: `"breaks"`, a list of `n + 1` increasing values, and `"colors"`, a list of `n` `"#rrggbb"` colors: class `i` holds the values `v` with `breaks[i] ≤ v < breaks[i+1]`, the last class also holding `breaks[n]`. An optional `"labels"` gives `n` legend labels. Values outside every class are transparent.
+
+- `"stretch"`: `"colors"`, a list of at least two colors spread evenly from `"min"` to `"max"`. A client takes a bound that isn't given from the data: at `"percentiles"`, `[low, high]` with 0 ≤ low < high ≤ 100, of its valid values, or its smallest and largest values without them. Percentiles such as `[2, 98]` keep a few extreme values from compressing the colors of the rest. A client uses its own ramp without `colors`. With `"center"`, the range is widened to be symmetric about that value, as for differences. Values outside the range take the nearest end color.
+
+All MAY have `"opacity"` (from 0 to 1, default 1). Colors MAY be `"#rrggbbaa"`. Missing values are never drawn.
 
 ---
 
@@ -937,8 +967,10 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
                     "catalog": [["run_id", "int64"], ["scenario_id", "int64"]],
                     "axes": [["calendar_year", "int16", true]]},
       "levels": 7, "overview": "mean",
-      "axes": [{"name": "calendar_year", "sorted": true, "values": {"offset": 64, "length": 600}}],
-      "catalog": {"offset": 680, "length": 2400}   // table (§2.5): the union catalog + __member, __entry
+      "axes": [{"name": "calendar_year", "sorted": true, "values": {"offset": 64, "length": 600},
+                "attrs": {"long_name": "Year"}}],
+      "catalog": {"offset": 680, "length": 2400},  // table (§2.5): the union catalog + __member, __entry
+      "attrs": {"units": "m"}
     }
   }
 }
@@ -946,7 +978,8 @@ A **collection index** is an optional Gulfo file (suggested extension `.gulfoc`)
 
 - `signature` is what members must share (§8.1): the array's dtype, its `fill_value` as in the manifest (§2.4), the catalog's column names and table types (§2.5), and each axis as `[name, dtype, sorted]`. Two fill values match when they are the same value of the dtype (`NaN` matches `NaN`, and a decimal-string `int64` fill matches the number it spells), or both are `null`.
 - `catalog` is the union catalog in collection entry order. It has two extra columns: `__member` (index into `members`) and `__entry` (the entry index within that member).
-- `axes` holds the collection's axis values (the longest member's, for sorted axes).
+- `axes` holds the collection's axis values (the longest member's, for sorted axes), with the first member's axis `attrs` if it has any.
+- `attrs` is the array's `attrs` (§2.7) in the last member that has the array, so a client can present it (§2.8) from the index alone.
 - `levels` is the overview depth every member has, and `overview` the members' overview method when they all have the same one, else `null`.
 - `footer` records each member's committed footer pointer and crc (from its header) when the index was written, and `uuid` and `generation` its manifest's (§2.4).
 - `grid` references the members' grid by fingerprint (§3.7). A reader finds it as for any reference, or uses a member that embeds it.
@@ -966,6 +999,10 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
   "gulfo_library": 1,                        // layout version
   "title": "Model outputs", "description": "...",   // optional
   "updated": "2026-12-14T10:00:00Z",
+  "facets": [                                // optional: how datasets are browsed (below)
+    {"name": "variable", "long_name": "Variable", "labels": [{"value": "stage", "label": "Water level"}]},
+    {"name": "period", "long_name": "Time step"}
+  ],
   "grids": [
     {"href": "grids/cells.gulfo", "fingerprint": "gulfo1-sha256:...", "type": "regular",
      "proj:code": "EPSG:26915",                      // or "proj:projjson": {...}
@@ -984,9 +1021,10 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
        "stage": {"dtype": "float32", "fill_value": "NaN", "dims": ["entry", "year", "y", "x"],
                  "entries": 5, "entries_with_data": 5, "levels": 6, "attrs": {"units": "m"},
                  "catalog": {"columns": [["run", "int64"], ["scenario", "string"]],
-                             "values": {"scenario": ["high", "low"]}},
+                             "values": {"scenario": ["high", "low"]},
+                             "attrs": {"scenario": {"long_name": "Scenario"}}},
                  "axes": [{"name": "year", "dtype": "int64", "sorted": true, "count": 55,
-                           "first": 2025, "last": 2079,
+                           "first": 2025, "last": 2079, "attrs": {"units": "a"},
                            "data": {"count": 52, "first": 2025, "last": 2079, "values": [...]}}]}
      },
      "size": 987654321, "footer": {"offset": 987650000, "length": 4100}, "updated": "...",
@@ -1005,11 +1043,13 @@ A **library** is a JSON file named `gulfo-library.json` at a directory or URL pr
 - `href`s are relative to the library file and use `/`. Readers check them as §6.3 says.
 - **Grids.** One record per grid fingerprint found below the prefix. A grid file (a grid and no arrays) is the preferred `href`; otherwise it is any file that embeds the grid. The CRS and box use the names of STAC and its [projection extension](https://github.com/stac-extensions/projection): `proj:code` holds a string `crs` and `proj:projjson` a PROJJSON one (§3), and `proj:bbox` is the grid's box in its CRS (a regular grid's transform corners, or an irregular grid's `bbox`). `bbox` is that box transformed to WGS 84 longitude and latitude, as STAC requires, or null if the CRS can't be transformed. These names contain `:`, an exception to the naming rule of §2.6.
 - **Datasets.** One record per data file and per collection index. Members of a listed collection index appear in its `members` list instead of as datasets of their own. `subset_cells` gives the cell count of a file on a cell subset (§1.5). For each array:
-  - `catalog.values` lists the distinct values of each catalog column that has at most 64 of them (a writer MAY choose another limit);
+  - `catalog.values` lists the distinct values of each catalog column that has at most 64 of them (a writer MAY choose another limit), and `catalog.attrs` the `attrs` of each catalog column that has any, keyed by column name;
+  - each axis record has the axis's `attrs`, if it has any, and the array record has the array's `attrs`, so a client can present choices (§2.8) from the library alone;
   - for each axis, `first` and `last` are its first and last values;
   - `data` summarizes coverage (§2.4) across entries: the number of positions holding data in any entry, the first and last of them, and, when some positions hold no data and at most 64 do, their values. `entries_with_data` counts entries with any coverage. Collection records have no `data` and no `entries_with_data`, since they come from the index alone.
 - **Dataset ids.** `id` names a dataset independently of where it is stored, so analyses (below) and clients can refer to it. It is the string `id` in the manifest `attrs`, if present, and otherwise the `href` without its extension (`.gulfo`, `.gulfoc`, or `.gulfo-analysis.yaml`). Ids are unique within a library: a writer MUST NOT write two records with the same `id`, and lists the later file under `skipped`. A client looking up an id searches the library's datasets, then its children in order, and takes the first match.
 - **Analyses.** A record with `"kind": "analysis"` describes a derived dataset defined by an analysis file (`*.gulfo-analysis.yaml`) below the prefix: a pipeline of operations over other datasets, evaluated when read. The analysis format, and what each key of its record means, are specified in `ANALYSIS.md`. The record has `href` (the analysis file), `id`, `title` and `description`, and `grid` and `arrays` as for files, holding the schema inferred from the pipeline without evaluating it. It adds `pipeline` (the hash of the pipeline's canonical form), `inputs` (the `href`, `uuid` and `generation` of each input when the record was written), and optionally `params`, `for_each` and `materialized` (a file holding the evaluated result). An analysis applied to every matching dataset (`for_each`) has one record per match, each with its own `id`. Clients that don't support analyses skip these records (§2.6).
+- **Facets.** A file, collection index or analysis MAY classify itself with `facets` in its `attrs`: an object from facet names to string, number or boolean values, such as `{"variable": "stage", "period": "annual"}`. The record's `attrs` carry them. The library's `facets` list declares the facets in the order a client asks for them, each with a `name` and optionally `long_name`, `description` and `labels` (as in `dimensions`, §2.8). A client browsing datasets asks for each facet in turn, offering the values of the datasets that match the choices made so far, then for the dataset itself if several still match. Datasets that lack a facet match only the choice "none". A writer keeps the `facets` list of the library it replaces unless given another, and appends, by name only, the facet names its datasets use that the list doesn't declare, in order of first use. A client merges the `facets` of child libraries into their parent's: names the parent declares keep the parent's declaration and position, and the child's other facets follow.
 - **Crosswalks.** One record per crosswalk file (§3.8). `source` and `target` are fingerprints. Each file serves both directions.
 - **Freshness.** `size`, `footer` (the committed footer pointer from the header, §2.1) and `updated` (modification time, UTC) let a client detect a stale record. If the header's footer pointer differs from the recorded one, the file was appended to or compacted since the library was written. `uuid` and `generation` are the file's (§2.4). A client that has read the file's manifest compares them too: a different `uuid` means the `href` now holds another file, and a different `generation` that the file has changed. They are also stable keys for caching what a client read from the file.
 - **Children.** A subdirectory that holds its own `gulfo-library.json` is linked as a child instead of being listed, so a large tree is indexed level by level and each level can be rewritten on its own. A child record lists every grid fingerprint reachable through it, so a client resolving a grid knows which child to fetch.
@@ -1022,6 +1062,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 
 ### Done since the last draft
 
+- Display metadata (§2.8): array `dimensions` (choice order, display names and value labels), `default` and `style`, and catalog column `long_name`, for selection interfaces and default legends; library `facets` (§8.3) for browsing datasets, with catalog column and axis `attrs` in library records.
 - Row groups in tables (§2.5) and a spatial index of group bounding boxes for irregular grids (§3.2), now kept as column statistics in the table header.
 - `decimal` with a mask for NaN and -0.0 (`"mask": true`, §5).
 - Collections and the collection index (§8.1, §8.2).

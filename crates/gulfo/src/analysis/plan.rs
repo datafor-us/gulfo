@@ -1,21 +1,22 @@
 //! Building an analysis (ANALYSIS §2–§5, §7): datasets and their schemas, the step graph,
 //! alignment, and output schemas. Building reads no chunks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
 use crate::array::Axis;
-use crate::collection::Collection;
+use crate::collection::{Collection, ReadOptions};
 use crate::crosswalk::Crosswalk;
 use crate::data::{DType, NdArray, Scalar};
-use crate::error::Result;
+use crate::error::{Result, value_err};
 use crate::file::{File, Grids};
 use crate::grid::Grid;
 use crate::library::Library;
 use crate::overview::Method;
+use crate::remote::{HttpOptions, read_all_with};
 use crate::table::{Column, Table};
 
 use super::doc::{self, Align, Calc, CastSpec, Document, InputSpec, Op, ProjectSpec, SelVal, SelectSpec};
@@ -139,7 +140,7 @@ impl Dataset for Collection {
             axes: a.axes.clone(),
             levels: a.levels,
             chunks,
-            attrs: Value::Object(Map::new()),
+            attrs: a.attrs.clone(),
             overview: a.overview.clone(),
         })
     }
@@ -205,6 +206,8 @@ pub struct Paths {
     pub base: PathBuf,
     pub grids: Arc<Grids>,
     pub library: Option<Arc<Library>>,
+    /// How inputs and analysis files at URLs are read.
+    pub http: HttpOptions,
     /// Analysis files being built, outermost first, to reject cycles.
     pub opening: Vec<PathBuf>,
 }
@@ -216,16 +219,23 @@ pub fn is_analysis(p: &str) -> bool {
 
 impl Paths {
     pub fn new(base: PathBuf, grids: Arc<Grids>, library: Option<Arc<Library>>) -> Paths {
-        Paths { base, grids, library, opening: vec![] }
+        Paths { base, grids, library, http: HttpOptions::default(), opening: vec![] }
+    }
+
+    /// These paths, reading URLs with `http`.
+    pub fn with_http(mut self, http: HttpOptions) -> Paths {
+        self.http = http;
+        self
     }
 
     fn open(&self, p: &Path, params: &Map<String, Value>) -> Result<Arc<dyn Dataset>> {
         if is_analysis(&p.to_string_lossy()) {
             Ok(Arc::new(self.analysis(p, params)?))
         } else if p.extension().is_some_and(|e| e == "gulfoc") {
-            Ok(Arc::new(Collection::open(p, self.grids.clone())?))
+            let opts = ReadOptions { http: self.http.clone(), ..ReadOptions::default() };
+            Ok(Arc::new(Collection::open_with(p, self.grids.clone(), opts)?))
         } else {
-            Ok(Arc::new(File::open(p, &self.grids)?))
+            Ok(Arc::new(File::open_with(p, &self.grids, &self.http)?))
         }
     }
 
@@ -235,7 +245,9 @@ impl Paths {
         if self.opening.contains(&key) {
             return Err(err(format!("{}: the analysis is its own input (a cycle)", path.display())));
         }
-        let text = std::fs::read_to_string(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
+        let text = read_all_with(path, &self.http)
+            .and_then(|b| String::from_utf8(b).map_err(|_| value_err("not UTF-8")))
+            .map_err(|e| err(format!("{}: {e}", path.display())))?;
         let doc = doc::parse(&text, path.to_string_lossy().ends_with(".json")).map_err(|e| err(format!("{}: {e}", path.display())))?;
         let mut opening = self.opening.clone();
         opening.push(key);
@@ -243,6 +255,7 @@ impl Paths {
             base: path.parent().map_or_else(|| self.base.clone(), Path::to_path_buf),
             grids: self.grids.clone(),
             library: self.library.clone(),
+            http: self.http.clone(),
             opening,
         };
         build(doc, &inner, params).map_err(|e| err(format!("{}: {e}", path.display())))
@@ -617,13 +630,16 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
                     .or(input_method)
                     .unwrap_or(Method::Nearest),
             };
+            let display = (!passthrough || o.attrs.is_some()).then(|| display_attrs(&b.nodes, n));
             let s = &mut b.nodes[n].schema;
             s.overview = Some(method.name().to_string());
             s.levels = if fast > 0 { fast } else { s.grid.default_levels() };
-            match &o.attrs {
-                Some(a) => s.attrs = Value::Object(a.clone()),
-                None if !passthrough => s.attrs = Value::Object(Map::new()),
-                None => {}
+            if let Some(display) = display {
+                let mut a = o.attrs.clone().unwrap_or_default();
+                for (k, v) in display {
+                    a.entry(k).or_insert(v);
+                }
+                s.attrs = Value::Object(a);
             }
             if let Some(c) = &o.chunks {
                 if c.len() != s.ndim() || c.contains(&0) {
@@ -670,6 +686,52 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
     })
 }
 
+/// The display metadata an output inherits (ANALYSIS §7): its inputs' `dimensions` items
+/// and `default` values for the catalog columns and axes it keeps, the first input (in
+/// operand order) giving each name.
+fn display_attrs(nodes: &[Node], out: usize) -> Map<String, Value> {
+    let schema = &nodes[out].schema;
+    let kept = |name: &str| schema.catalog.column(name).is_some() || schema.axis(name).is_some();
+    let (mut inputs, mut seen, mut stack) = (vec![], HashSet::new(), vec![out]);
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        match &nodes[n].op {
+            NodeOp::Input { .. } => inputs.push(n),
+            NodeOp::Select { src, .. } | NodeOp::Cast { src, .. } | NodeOp::Reduce { src, .. } | NodeOp::Project { src, .. } => {
+                stack.push(*src)
+            }
+            NodeOp::Calc { operands, .. } => stack.extend(operands.iter().rev().map(|o| o.node)),
+        }
+    }
+    let (mut dims, mut named, mut default) = (vec![], HashSet::new(), Map::new());
+    for n in inputs {
+        let attrs = &nodes[n].schema.attrs;
+        for item in attrs.get("dimensions").and_then(Value::as_array).into_iter().flatten() {
+            let name = item.as_str().or_else(|| item.get("name").and_then(Value::as_str));
+            if let Some(name) = name.filter(|x| kept(x))
+                && named.insert(name.to_string())
+            {
+                dims.push(item.clone());
+            }
+        }
+        for (k, v) in attrs.get("default").and_then(Value::as_object).into_iter().flatten() {
+            if kept(k) && !default.contains_key(k) {
+                default.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut m = Map::new();
+    if !dims.is_empty() {
+        m.insert("dimensions".into(), Value::Array(dims));
+    }
+    if !default.is_empty() {
+        m.insert("default".into(), Value::Object(default));
+    }
+    m
+}
+
 /// The value at a template path (ANALYSIS §8.2): a parameter, or a key of a dataset
 /// parameter's record (`data.id`, `data.attrs.a.b`). A dataset parameter alone is its id.
 pub(super) fn lookup(params: &Map<String, Value>, path: &[String]) -> Result<Value> {
@@ -708,6 +770,32 @@ pub fn matches(m: &Value, rec: &Value) -> bool {
     }
     let Value::Object(m) = m else { return false };
     m.iter().all(|(k, x)| matches!(k.as_str(), "id" | "kind" | "attrs") && rec.get(k).is_some_and(|y| subset(x, y)))
+}
+
+/// The catalog columns that column `k` determines and that vary with it: those with one value
+/// for each value of `k`, and more than one value in all (ANALYSIS §4.1). A scalar selection
+/// on `k` drops them with it, since they describe the value it removes.
+fn dependents(catalog: &crate::table::Table, k: &str) -> Vec<String> {
+    use crate::library::cell_json;
+    let Some(key) = catalog.column(k) else { return vec![] };
+    let keys: Vec<String> = (0..catalog.rows).map(|i| cell_json(key, i).to_string()).collect();
+    let mut out = Vec::new();
+    for c in catalog.columns.iter().filter(|c| c.name != k) {
+        let (mut seen, mut first): (HashMap<&str, String>, Option<String>) = (HashMap::new(), None);
+        let (mut functional, mut varies) = (true, false);
+        for (i, kv) in keys.iter().enumerate() {
+            let v = cell_json(c, i).to_string();
+            varies |= first.get_or_insert_with(|| v.clone()) != &v;
+            if seen.entry(kv).or_insert_with(|| v.clone()) != &v {
+                functional = false;
+                break;
+            }
+        }
+        if functional && varies {
+            out.push(c.name.clone());
+        }
+    }
+    out
 }
 
 /// Prefix an error with where in the document it comes from.
@@ -786,6 +874,10 @@ impl Scope for Columns<'_> {
         param(self.params, path)
     }
 
+    fn param_items(&self, path: &[String]) -> Result<Vec<Lit>> {
+        param_items(self.params, path)
+    }
+
     fn function(&mut self, name: &str, args: &[Expr]) -> Result<Option<Leaf>> {
         let Some(k) = self.functions.iter().position(|(f, a, _)| f == name && matches!(args, [Expr::Name(n, _)] if n == a)) else {
             return Ok(None);
@@ -805,12 +897,44 @@ impl Scope for Columns<'_> {
 }
 
 pub(super) fn param(params: &Map<String, Value>, path: &[String]) -> Result<Lit> {
-    Ok(match lookup(params, path)? {
+    let v = lookup(params, path)?;
+    if v.is_array() {
+        return Err(err(format!("${} is a list of values: use it after \"in\"", path.join("."))));
+    }
+    json_to_lit(v).ok_or_else(|| err(format!("${{{}}} is not a literal", path.join("."))))
+}
+
+/// A parameter's values for an `in` list: each value of a list (`values`), else its one value.
+pub(super) fn param_items(params: &Map<String, Value>, path: &[String]) -> Result<Vec<Lit>> {
+    match lookup(params, path)? {
+        Value::Array(xs) => xs
+            .into_iter()
+            .map(|x| json_to_lit(x).ok_or_else(|| err(format!("${} holds a value that is not a literal", path.join(".")))))
+            .collect(),
+        _ => Ok(vec![param(params, path)?]),
+    }
+}
+
+/// Whether value `a` comes after `b` (ANALYSIS §8.1): numbers by value; strings, including
+/// ISO 8601 dates and timestamps, in character order. Values of other types never do.
+pub fn value_after(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
+            (Some(x), Some(y)) => x > y,
+            _ => x.as_f64() > y.as_f64(),
+        },
+        (Value::String(x), Value::String(y)) => x > y,
+        _ => false,
+    }
+}
+
+fn json_to_lit(v: Value) -> Option<Lit> {
+    Some(match v {
         Value::Bool(b) => Lit::Bool(b),
         Value::Number(n) => n.as_i64().map_or_else(|| Lit::Float(n.as_f64().unwrap_or(f64::NAN)), Lit::Int),
         Value::String(s) => Lit::Str(s),
         Value::Null => Lit::Null,
-        _ => return Err(err(format!("${{{}}} is not a literal", path.join(".")))),
+        _ => return None,
     })
 }
 
@@ -918,7 +1042,7 @@ impl Builder<'_> {
         };
         self.inputs.push(InputRef { name: name.to_string(), dataset, href });
         let array = match &spec.array {
-            Some(a) => a.clone(),
+            Some(a) => self.text(a)?,
             None => {
                 let names = ds.array_names();
                 if names.len() != 1 {
@@ -961,19 +1085,35 @@ impl Builder<'_> {
         for (k, v) in &mut out.keys {
             *k = self.name_param(k)?;
             *v = match v {
-                SelVal::Scalar(x) => SelVal::Scalar(val(x)?),
-                SelVal::List(xs) => SelVal::List(xs.iter().map(val).collect::<Result<_>>()?),
+                // a `values` parameter selects its list
+                SelVal::Scalar(x) => match val(x)? {
+                    Value::Array(xs) => SelVal::List(xs),
+                    x => SelVal::Scalar(x),
+                },
+                SelVal::List(xs) => {
+                    let mut out = Vec::new();
+                    for x in xs.iter() {
+                        match val(x)? {
+                            Value::Array(ys) => out.extend(ys),
+                            y => out.push(y),
+                        }
+                    }
+                    SelVal::List(out)
+                }
                 SelVal::Range(a, b) => SelVal::Range(a.as_ref().map(val).transpose()?, b.as_ref().map(val).transpose()?),
             };
         }
         Ok(out)
     }
 
-    /// Check a `value` or `dimension` parameter against its input (ANALYSIS §8.1).
+    /// Check a `value`, `values`, `dimension` or `array` parameter against its input, and a
+    /// value's `after` (ANALYSIS §8.1).
     fn check_param(&self, k: &str, decl: &doc::ParamDecl, inputs: &[(String, InputSpec)]) -> Result<()> {
         let Some(of) = &decl.of else { return Ok(()) };
         let (inp, dim) = match decl.ty {
-            doc::ParamType::Value => of.split_once('.').ok_or_else(|| err(format!("\"of\" is <input>.<column or axis>, not {of:?}")))?,
+            doc::ParamType::Value | doc::ParamType::Values => {
+                of.split_once('.').ok_or_else(|| err(format!("\"of\" is <input>.<column or axis>, not {of:?}")))?
+            }
             _ => (of.as_str(), ""),
         };
         // the input may be named by a dataset parameter, and the column by a dimension one
@@ -987,10 +1127,25 @@ impl Builder<'_> {
         };
         let sch = &self.nodes[self.raw[&inp]].schema;
         let dim = match self.params.get(dim) {
-            Some(Value::String(d)) if decl.ty == doc::ParamType::Value => d.clone(),
+            Some(Value::String(d)) if matches!(decl.ty, doc::ParamType::Value | doc::ParamType::Values) => d.clone(),
             _ => dim.to_string(),
         };
         let v = &self.params[k];
+        if decl.ty == doc::ParamType::Array {
+            let NodeOp::Input { ds, .. } = &self.nodes[self.raw[&inp]].op else { unreachable!() };
+            let (a, names) = (v.as_str().unwrap_or_default(), ds.array_names());
+            if !names.iter().any(|n| n == a) {
+                return Err(err(format!("{a:?} is not an array of input {inp:?} ({})", names.join(", "))));
+            }
+            if let Some(want) = decl.categorical {
+                let has = ds.schema(a)?.attrs.get("categories").is_some_and(|c| !c.is_null());
+                if has != want {
+                    let what = if want { "categorical (with \"categories\")" } else { "a quantity (without \"categories\")" };
+                    return Err(err(format!("parameter {k:?}: array {a:?} of input {inp:?} is not {what}")));
+                }
+            }
+            return Ok(());
+        }
         if decl.ty == doc::ParamType::Dimension {
             let d = v.as_str().unwrap_or_default();
             if sch.catalog.column(d).is_none() && sch.axis(d).is_none() {
@@ -998,17 +1153,29 @@ impl Builder<'_> {
             }
             return Ok(());
         }
-        let test = format!("{} = {}", quote(&dim), json_lit(v)?);
-        let found = if sch.catalog.column(&dim).is_some() {
-            matching(&test, catalog_cols(&sch.catalog)?, sch.catalog.rows, &self.params)?
-        } else if let Some(i) = sch.axis(&dim) {
-            let a = &sch.axes[i];
-            matching(&test, vec![(dim.clone(), Col::from_column(&a.values)?)], a.len(), &self.params)?
-        } else {
-            return Err(err(format!("{dim:?} is neither a catalog column nor an axis of input {inp:?}")));
+        let each = match v {
+            Value::Array(xs) => xs.clone(),
+            v => vec![v.clone()],
         };
-        if found.is_empty() {
-            return Err(err(format!("{v} is not a value of {dim:?} in input {inp:?}")));
+        for v in &each {
+            let test = format!("{} = {}", quote(&dim), json_lit(v)?);
+            let found = if sch.catalog.column(&dim).is_some() {
+                matching(&test, catalog_cols(&sch.catalog)?, sch.catalog.rows, &self.params)?
+            } else if let Some(i) = sch.axis(&dim) {
+                let a = &sch.axes[i];
+                matching(&test, vec![(dim.clone(), Col::from_column(&a.values)?)], a.len(), &self.params)?
+            } else {
+                return Err(err(format!("{dim:?} is neither a catalog column nor an axis of input {inp:?}")));
+            };
+            if found.is_empty() {
+                return Err(err(format!("{v} is not a value of {dim:?} in input {inp:?}")));
+            }
+        }
+        if let Some(b) = &decl.after {
+            let w = &self.params[b];
+            if !value_after(v, w) {
+                return Err(err(format!("{v} must come after {w}, the value of {b:?}")));
+            }
         }
         Ok(())
     }
@@ -1044,6 +1211,22 @@ impl Builder<'_> {
                 names(&mut r.over)?;
                 names(&mut r.by)?;
                 r.axis = r.axis.as_deref().map(|a| self.name_param(a)).transpose()?;
+                // `dimension`: a catalog column (reduced over) or an axis (reduced along)
+                if let Some(dim) = r.dimension.take() {
+                    let dim = self.name_param(&dim)?;
+                    let sch = &self.nodes[src].schema;
+                    if sch.catalog.column(&dim).is_some() {
+                        // the columns that describe its values go with it, or each group
+                        // would hold one entry
+                        let mut over = dependents(&sch.catalog, &dim);
+                        over.insert(0, dim);
+                        r.over = Some(over);
+                    } else if sch.axis(&dim).is_some() {
+                        r.axis = Some(dim);
+                    } else {
+                        return Err(err(format!("{dim:?} is neither a catalog column nor an axis")));
+                    }
+                }
                 let r = &r;
                 let (how, agg, weights, schema) = super::reduce::build(&self.nodes[src].schema, r, &self.params)?;
                 let min_count = r.min_count.unwrap_or(0);
@@ -1104,6 +1287,7 @@ impl Builder<'_> {
                             return Err(err(format!("no entry has {k} = {x}")));
                         }
                         drop_cols.push(k.clone());
+                        drop_cols.extend(dependents(&sch.catalog, k));
                     }
                 }
                 (false, Some(i)) => {
@@ -1298,7 +1482,16 @@ impl Builder<'_> {
             };
             let v = match &s.cond {
                 SelCond::Eq(e) => SelVal::Scalar(self.sel_value(e)?),
-                SelCond::In(v) => SelVal::List(v.iter().map(|e| self.sel_value(e)).collect::<Result<_>>()?),
+                SelCond::In(v) => {
+                    let mut xs = Vec::new();
+                    for e in v {
+                        match e {
+                            Expr::Param(p, _) => xs.extend(param_items(&self.params, p)?.iter().map(lit_json)),
+                            _ => xs.push(self.sel_value(e)?),
+                        }
+                    }
+                    SelVal::List(xs)
+                }
                 SelCond::Between(a, b) => SelVal::Range(Some(self.sel_value(a)?), Some(self.sel_value(b)?)),
             };
             spec.keys.push((name, v));
@@ -1408,6 +1601,10 @@ impl Scope for CalcScope<'_, '_> {
 
     fn param(&self, path: &[String]) -> Result<Lit> {
         param(&self.b.params, path)
+    }
+
+    fn param_items(&self, path: &[String]) -> Result<Vec<Lit>> {
+        param_items(&self.b.params, path)
     }
 }
 

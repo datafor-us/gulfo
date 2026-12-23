@@ -14,7 +14,7 @@ use crate::data::Data;
 use crate::error::{Result, bail, format_err, value_err};
 use crate::file::GridSource;
 use crate::grid::Grid;
-use crate::remote::{is_url, open_source, read_all, resolve};
+use crate::remote::{HttpOptions, is_url, open_source, read_all_with, resolve};
 use crate::table::{self, ColType, Column, Table, Values};
 
 pub const LIBRARY_NAME: &str = "gulfo-library.json";
@@ -23,6 +23,8 @@ pub const VERSION: u64 = 1;
 pub struct Library {
     pub location: PathBuf,
     pub data: Value,
+    /// How the library and its children are read at URLs.
+    pub http: HttpOptions,
     kids: Mutex<HashMap<String, Arc<Library>>>,
 }
 
@@ -30,6 +32,11 @@ impl Library {
     /// Read a library: a `gulfo-library.json` path or URL, or a directory or URL prefix
     /// (ending in `/`) that holds one.
     pub fn open(location: impl AsRef<Path>) -> Result<Library> {
+        Library::open_with(location, &HttpOptions::default())
+    }
+
+    /// `open`, reading the library and its children at URLs with `http`.
+    pub fn open_with(location: impl AsRef<Path>, http: &HttpOptions) -> Result<Library> {
         let mut loc = location.as_ref().to_path_buf();
         if is_url(&loc) {
             if let Some(s) = loc.to_str().filter(|s| s.ends_with('/')) {
@@ -38,16 +45,16 @@ impl Library {
         } else if loc.is_dir() {
             loc.push(LIBRARY_NAME);
         }
-        let data: Value = serde_json::from_slice(&read_all(&loc)?)?;
+        let data: Value = serde_json::from_slice(&read_all_with(&loc, http)?)?;
         if data.get("gulfo_library").and_then(Value::as_u64) != Some(VERSION) {
             bail!("{}: not a Gulfo library (version {})", loc.display(), data.get("gulfo_library").unwrap_or(&Value::Null));
         }
-        Ok(Library { location: loc, data, kids: Mutex::new(HashMap::new()) })
+        Ok(Library { location: loc, data, http: http.clone(), kids: Mutex::new(HashMap::new()) })
     }
 
     /// A library from its record, as if read from `location`.
     pub fn from_value(location: PathBuf, data: Value) -> Library {
-        Library { location, data, kids: Mutex::new(HashMap::new()) }
+        Library { location, data, http: HttpOptions::default(), kids: Mutex::new(HashMap::new()) }
     }
 
     fn list(&self, key: &str) -> &[Value] {
@@ -64,7 +71,7 @@ impl Library {
         if let Some(k) = kids.get(href) {
             return Ok(k.clone());
         }
-        let k = Arc::new(Library::open(self.href(href)?)?);
+        let k = Arc::new(Library::open_with(self.href(href)?, &self.http)?);
         kids.insert(href.to_string(), k.clone());
         Ok(k)
     }
@@ -243,13 +250,15 @@ pub struct LibraryOptions {
     pub description: Option<String>,
     pub attrs: Option<Map<String, Value>>,
     pub max_distinct: usize,
+    /// Facet declarations (SPEC §8.3); `None` keeps those of the library being replaced.
+    pub facets: Option<Vec<Value>>,
     /// Without one, grid records' `bbox` is null (`proj:bbox` is always written).
     pub bbox_wgs84: Option<BboxFn>,
 }
 
 impl Default for LibraryOptions {
     fn default() -> Self {
-        LibraryOptions { title: None, description: None, attrs: None, max_distinct: MAX_DISTINCT, bbox_wgs84: None }
+        LibraryOptions { title: None, description: None, attrs: None, max_distinct: MAX_DISTINCT, facets: None, bbox_wgs84: None }
     }
 }
 
@@ -338,7 +347,8 @@ fn value_json(ty: &ColType, tz: bool, v: &Values, i: usize) -> Value {
     }
 }
 
-fn cell_json(c: &Column, i: usize) -> Value {
+/// Cell `i` of `c` as JSON, as library records write catalog and axis values (SPEC §8.3).
+pub fn cell_json(c: &Column, i: usize) -> Value {
     if !c.is_valid(i) { Value::Null } else { value_json(&c.ty, c.tz.is_some(), &c.values, i) }
 }
 
@@ -357,7 +367,7 @@ fn distinct_key(c: &Column, i: usize) -> String {
 }
 
 /// Python's ordering of JSON scalars of one type, with nulls last.
-fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
+pub fn cmp_json(a: &Value, b: &Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
         (Value::Null, Value::Null) => Ordering::Equal,
@@ -396,7 +406,13 @@ fn catalog_record(cat: Option<&Table>, max_distinct: usize) -> Value {
         }
     }
     let columns: Vec<Value> = cat.columns.iter().map(|c| json!([c.name, c.ty.name()])).collect();
-    json!({"columns": columns, "values": values})
+    let mut rec = json!({"columns": columns, "values": values});
+    let attrs: Map<String, Value> =
+        cat.columns.iter().filter(|c| !c.attrs.is_empty()).map(|c| (c.name.clone(), Value::Object(c.attrs.clone()))).collect();
+    if !attrs.is_empty() {
+        rec["attrs"] = Value::Object(attrs);
+    }
+    rec
 }
 
 fn axis_record(def: &Value, vals: &Column, has: Option<&[bool]>, max_distinct: usize) -> Value {
@@ -405,6 +421,9 @@ fn axis_record(def: &Value, vals: &Column, has: Option<&[bool]>, max_distinct: u
     if n > 0 {
         rec["first"] = cell_json(vals, 0);
         rec["last"] = cell_json(vals, n - 1);
+    }
+    if let Some(a) = truthy(def.get("attrs")) {
+        rec["attrs"] = a.clone();
     }
     if let Some(has) = has {
         let pos: Vec<usize> = (0..n).filter(|&i| has[i]).collect();
@@ -492,6 +511,9 @@ fn collection_arrays(src: &dyn Source, coll: &Value, max_distinct: usize) -> Res
         });
         if !defs.is_empty() {
             rec["axes"] = defs.iter().map(|a| Ok(axis_record(a, &axis_column(src, a)?, None, MAX_DISTINCT))).collect::<Result<Value>>()?;
+        }
+        if let Some(a) = truthy(d.get("attrs")) {
+            rec["attrs"] = a.clone();
         }
         out.insert(name.clone(), rec);
     }
@@ -785,10 +807,49 @@ pub fn build_library(root: impl AsRef<Path>, opts: &LibraryOptions) -> Result<Va
     analysis_records(root, &mut lib, &analyses, opts, &mut skipped)?;
     #[cfg(not(feature = "analysis"))]
     skipped.extend(analyses.iter().map(|h| json!({"href": h, "error": "analyses are not supported by this build"})));
+    let facets = facet_list(root, opts, &lib)?;
+    if !facets.is_empty() {
+        // after the descriptive keys, as in SPEC §8.3
+        if let Value::Object(m) = &mut lib {
+            let at = m.keys().position(|k| k == "grids").unwrap_or(m.len());
+            m.shift_insert(at, "facets".into(), Value::Array(facets));
+        }
+    }
     if !skipped.is_empty() {
         lib["skipped"] = Value::Array(skipped);
     }
     Ok(lib)
+}
+
+/// The library's facet declarations (SPEC §8.3): those given, else those of the library being
+/// replaced, followed by the undeclared facet names the datasets use, in order of first use.
+fn facet_list(root: &Path, opts: &LibraryOptions, lib: &Value) -> Result<Vec<Value>> {
+    let mut list = match &opts.facets {
+        Some(f) => f.clone(),
+        None => match std::fs::read(root.join(LIBRARY_NAME)) {
+            Ok(b) => serde_json::from_slice::<Value>(&b)
+                .ok()
+                .and_then(|v| v.get("facets").and_then(Value::as_array).cloned())
+                .unwrap_or_default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        },
+    };
+    let mut names: HashSet<String> = HashSet::new();
+    for f in &list {
+        let name = f.get("name").and_then(Value::as_str).ok_or_else(|| value_err("a facet declaration has no name"))?;
+        if !names.insert(name.to_string()) {
+            return Err(value_err(format!("facet {name:?} is declared twice")));
+        }
+    }
+    for d in lib["datasets"].as_array().into_iter().flatten() {
+        for k in d.get("attrs").and_then(|a| a.get("facets")).and_then(Value::as_object).into_iter().flat_map(|m| m.keys()) {
+            if names.insert(k.clone()) {
+                list.push(json!({"name": k}));
+            }
+        }
+    }
+    Ok(list)
 }
 
 /// One analysis record to write: an analysis file, or one `for_each` instance of it.
@@ -905,8 +966,14 @@ fn analysis_record(
     let decls = |only: &[&(String, doc::ParamDecl)]| -> Value {
         let mut m = Map::new();
         let canon = d.canonical(&|_| None);
-        for (k, _) in only {
-            m.insert(k.clone(), canon["params"][k].clone());
+        for (k, p) in only {
+            let mut decl = canon["params"][k].clone();
+            for (key, v) in [("title", &p.title), ("description", &p.description)] {
+                if let Some(v) = v {
+                    decl[key] = json!(v);
+                }
+            }
+            m.insert(k.clone(), decl);
         }
         Value::Object(m)
     };
@@ -914,7 +981,7 @@ fn analysis_record(
         // a template: listed once with its declarations, without a schema
         let attrs = Value::Object(d.attrs.clone());
         rec["id"] = json!(dataset_id(&attrs, &job.href));
-        for (k, v) in [("title", &d.title), ("description", &d.description)] {
+        for (k, v) in [("title", &d.title), ("description", &d.description), ("label", &d.label)] {
             if let Some(v) = v {
                 rec[k] = json!(v);
             }
@@ -1011,8 +1078,11 @@ fn schema_record(s: &crate::analysis::plan::Schema, max_distinct: usize) -> Valu
         "catalog": catalog_record(Some(&s.catalog), max_distinct),
     });
     if !s.axes.is_empty() {
-        rec["axes"] =
-            s.axes.iter().map(|a| axis_record(&json!({"name": a.name, "sorted": a.sorted}), &a.values, None, max_distinct)).collect();
+        rec["axes"] = s
+            .axes
+            .iter()
+            .map(|a| axis_record(&json!({"name": a.name, "sorted": a.sorted, "attrs": a.attrs}), &a.values, None, max_distinct))
+            .collect();
     }
     if let Some(m) = &s.overview {
         rec["overview"] = json!({"method": m});

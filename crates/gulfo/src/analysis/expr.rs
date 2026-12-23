@@ -438,7 +438,13 @@ impl P<'_> {
         Ok(l)
     }
 
+    /// `(a, b, …)`, or `$name` alone for a parameter whose value is a list.
     fn literal_list(&mut self) -> Result<Vec<Expr>> {
+        let p = self.pos();
+        if let Tok::Param(v) = self.peek().clone() {
+            self.i += 1;
+            return Ok(vec![Expr::Param(v, p)]);
+        }
         self.expect_sym("(")?;
         let mut v = vec![self.literal()?];
         while self.sym(",") {

@@ -31,6 +31,11 @@ pub trait Scope {
     }
     /// The value of a parameter: `$name` or `${a.b}`.
     fn param(&self, path: &[String]) -> Result<Lit>;
+    /// The values of a parameter used in an `in` list: a list parameter gives each of its
+    /// values, any other parameter its one value.
+    fn param_items(&self, path: &[String]) -> Result<Vec<Lit>> {
+        Ok(vec![self.param(path)?])
+    }
     /// A function this scope defines (such as `duration(axis)`), as a leaf.
     fn function(&mut self, _name: &str, _args: &[Expr]) -> Result<Option<Leaf>> {
         Ok(None)
@@ -266,7 +271,18 @@ impl Binder<'_> {
             Expr::IsNull(x, neg, _) => typed(Node::IsNull(Box::new(self.bind(x)?), *neg), Ty::Bool, pos),
             Expr::In(x, items, neg, _) => {
                 let x = self.bind(x)?;
-                let lits = items.iter().map(|it| self.constant(it).map(|c| lit_col(&c))).collect::<Result<Vec<Col>>>()?;
+                let mut consts = Vec::new();
+                for it in items {
+                    match it {
+                        Expr::Param(p, ppos) => {
+                            for l in self.scope.param_items(p).map_err(|m| self.fail(*ppos, m))? {
+                                consts.push((l, *ppos));
+                            }
+                        }
+                        _ => consts.push((self.constant(it)?, it.pos())),
+                    }
+                }
+                let lits: Vec<Col> = consts.iter().map(|(c, _)| lit_col(c)).collect();
                 let set = match x.ty {
                     Ty::Int => lits
                         .iter()
@@ -280,13 +296,12 @@ impl Binder<'_> {
                         .map(Arr::Float),
                     _ => None,
                 };
-                if let Some(set) = set.filter(|_| !items.is_empty()) {
+                if let Some(set) = set.filter(|_| !consts.is_empty()) {
                     return Ok(typed(Node::In(Box::new(x), Col::new(set, None), *neg), Ty::Bool, pos));
                 }
                 let mut acc: Option<Typed> = None;
-                for it in items {
-                    let c = self.constant(it)?;
-                    let l = typed(Node::Lit(lit_col(&c)), lit_col(&c).arr.ty(), it.pos());
+                for (c, cpos) in &consts {
+                    let l = typed(Node::Lit(lit_col(c)), lit_col(c).arr.ty(), *cpos);
                     let eq = self.binary(BinOp::Eq, x.clone(), l, pos)?;
                     acc = Some(match acc {
                         None => eq,

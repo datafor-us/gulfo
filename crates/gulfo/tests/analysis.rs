@@ -37,8 +37,14 @@ fn write(p: &Path) {
     let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 30.0, 0.0, -10.0], (H, W), None, None).unwrap();
     let mut f = File::create(p, NewGrid::Regular(g), json!({}), false).unwrap();
     let n = H * W;
-    f.create_array("stage", ArraySpec::new(DType::Float32, &[1, 3, H, W]).axis("year", ints("year", &[2020, 2021, 2022]), Some(true)))
-        .unwrap();
+    let mut spec = ArraySpec::new(DType::Float32, &[1, 3, H, W]).axis("year", ints("year", &[2020, 2021, 2022]), Some(true));
+    spec.attrs = json!({
+        "units": "m",
+        "dimensions": [{"name": "scenario", "labels": [{"value": "low", "label": "Low"}]}, "year", "run"],
+        "default": {"scenario": "low", "year": 2021},
+        "style": {"type": "ramp", "stops": [[0, "#000000"], [1, "#ffffff"]]},
+    });
+    f.create_array("stage", spec).unwrap();
     let mut v = Vec::new();
     for e in 0..2 {
         for y in 0..3 {
@@ -55,11 +61,11 @@ fn write(p: &Path) {
         .unwrap()
         .append(&Table { rows: 1, columns: vec![] }, Some(&NdArray::new(vec![1, H, W], Data::Int16(v)).unwrap()))
         .unwrap();
-    f.create_array(
-        "cover",
-        ArraySpec::new(DType::Int8, &[1, 3, H, W]).fill(Scalar::Int(-1)).axis("year", ints("year", &[2021, 2022, 2023]), Some(true)),
-    )
-    .unwrap();
+    let mut spec =
+        ArraySpec::new(DType::Int8, &[1, 3, H, W]).fill(Scalar::Int(-1)).axis("year", ints("year", &[2021, 2022, 2023]), Some(true));
+    spec.attrs =
+        json!({"dimensions": [{"name": "scenario", "long_name": "Cover scenario"}], "default": {"scenario": "high", "year": 2023}});
+    f.create_array("cover", spec).unwrap();
     let mut v = Vec::new();
     for e in 0..2 {
         for y in 0..3 {
@@ -239,6 +245,41 @@ outputs:
 }
 
 #[test]
+fn outputs_inherit_display_attrs() {
+    let dir = setup("display");
+    let a = build(
+        &dir,
+        "gulfo_analysis: 1
+inputs:
+  stage: {href: d.gulfo, array: stage}
+  cover: {href: d.gulfo, array: cover}
+steps:
+  - calculate: stage * cover
+    as: sc
+  - calculate: cover * stage
+    as: cs
+  - reduce: {axis: year, aggregate: max}
+outputs:
+  sc: {from: sc}
+  cs: {from: cs}
+  peak: {attrs: {units: m, default: {run: 7}}}
+  same: {from: stage}",
+    )
+    .unwrap();
+    let attrs = |o: &str| a.schema(o).unwrap().attrs.clone();
+    let low = json!({"name": "scenario", "labels": [{"value": "low", "label": "Low"}]});
+    let cover = json!({"name": "scenario", "long_name": "Cover scenario"});
+    // the first operand gives each name; style and units don't carry over
+    assert_eq!(attrs("sc"), json!({"dimensions": [low, "year", "run"], "default": {"scenario": "low", "year": 2021}}));
+    assert_eq!(attrs("cs"), json!({"dimensions": [cover, "year", "run"], "default": {"scenario": "high", "year": 2023}}));
+    // only kept names; the output's own keys win
+    assert_eq!(attrs("peak"), json!({"units": "m", "dimensions": [cover, "run"], "default": {"run": 7}}));
+    // a passed-through input keeps its attrs
+    assert_eq!(attrs("same")["style"]["type"], json!("ramp"));
+    assert_eq!(attrs("same")["units"], json!("m"));
+}
+
+#[test]
 fn errors() {
     let dir = setup("errors");
     let cases = [
@@ -364,6 +405,44 @@ fn reduce_axis() {
 }
 
 #[test]
+fn reduce_spread() {
+    let dir = setup("reduce-spread");
+    let n = H * W;
+    // a dimension that is an axis
+    let a = reduce(&dir, "stage", "{dimension: year, aggregate: range}").unwrap();
+    let s = a.schema("r").unwrap();
+    assert_eq!((s.dtype, s.shape(0)), (DType::Float64, vec![2, H, W]));
+    assert!(f64s(&a.read("r", 0).unwrap()).iter().all(|&v| v == 5.0));
+    let b = reduce(&dir, "stage", "{dimension: year, aggregate: std}").unwrap();
+    let want = (12.5f64 / 3.0).sqrt();
+    assert!(f64s(&b.read("r", 0).unwrap()).iter().all(|&v| (v - want).abs() < 1e-12));
+    // a dimension that is a catalog column
+    let c = reduce(&dir, "stage", "{dimension: scenario, aggregate: range}").unwrap();
+    let s = c.schema("r").unwrap();
+    assert_eq!((s.dtype, s.shape(0)), (DType::Float64, vec![1, 3, H, W]));
+    assert_eq!(s.catalog.names(), vec!["run"]);
+    assert!(f64s(&c.read("r", 0).unwrap()).iter().all(|&v| v == 25.0));
+    // weighted population std: weights 1 and 3, 25 apart
+    let d = reduce(&dir, "stage", "{dimension: scenario, aggregate: std, weight: {scenario: {low: 1, high: 3}}}").unwrap();
+    let want = 117.1875f64.sqrt();
+    assert!(f64s(&d.read("r", 0).unwrap()).iter().all(|&v| (v - want).abs() < 1e-12));
+    // integer ranges stay integers and skip missing values; one value gives 0
+    let e = reduce(&dir, "cover", "{dimension: year, aggregate: range}").unwrap();
+    assert_eq!(e.schema("r").unwrap().dtype, DType::Int64);
+    let got = i64s(&e.read("r", 0).unwrap());
+    for k in 0..2 {
+        for i in 0..n {
+            let v: Vec<i64> = (0..3).filter(|&y| (k, y, i) != (1, 0, 5)).map(|y| cover(k, y, i)).collect();
+            assert_eq!(got[k * n + i], v.iter().max().unwrap() - v.iter().min().unwrap());
+        }
+    }
+    let f = reduce(&dir, "cover", "{by: [], aggregate: std}").unwrap();
+    let got = f64s(&f.read("r", 0).unwrap());
+    assert_eq!(got[5], 0.0);
+    assert_eq!(got[n + 5], (cover(0, 1, 5) - cover(1, 1, 5)).abs() as f64 / 2.0);
+}
+
+#[test]
 fn reduce_errors() {
     let dir = setup("reduce-errors");
     for (step, msg) in [
@@ -371,6 +450,9 @@ fn reduce_errors() {
         ("{by: [], aggregate: argmin}", "give \"axis\""),
         ("{axis: depth, aggregate: sum}", "no axis"),
         ("{by: [], aggregate: median}", "median"),
+        ("{dimension: depth, aggregate: std}", "neither a catalog column nor an axis"),
+        ("{dimension: year, axis: year, aggregate: std}", "exactly one"),
+        ("{by: [], aggregate: range, weight: run}", "ignores weights"),
     ] {
         let e = reduce(&dir, "stage", step).err().unwrap_or_else(|| panic!("{step} built")).to_string();
         assert!(e.contains(msg), "{step}: {e}");
@@ -494,4 +576,75 @@ outputs:
     assert_eq!(whole, direct_reads(&[vec![2, 3], vec![0, 1], all.clone(), all]));
     assert!(window * 4 < whole, "{window} reads for a window, {whole} for all");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn with_params(dir: &Path, params: &str, body: &str, values: serde_json::Value) -> gulfo::Result<plan::Analysis> {
+    let text =
+        format!("gulfo_analysis: 1\nparams:\n{params}\ninputs:\n  x: {{href: d.gulfo, array: stage}}\nsteps:\n{body}\noutputs:\n  r: {{}}");
+    let d = doc::parse(&text, false)?;
+    let r = plan::Paths::new(dir.to_path_buf(), Arc::new(Grids::none()), None);
+    plan::build(d, &r, values.as_object().unwrap())
+}
+
+#[test]
+fn values_parameters() {
+    let dir = setup("values");
+    let n = H * W;
+    let ys = "  ys: {type: values, of: x.year}";
+    // in a selector, in a select step, and through a dimension parameter
+    for (params, body) in [
+        (ys.to_string(), "  - calculate: \"x[year in $ys]\""),
+        (ys.to_string(), "  - select: {year: $ys}"),
+        (format!("{ys}\n  d: {{type: dimension, of: x, default: year}}"), "  - calculate: \"x[$d in $ys]\""),
+    ] {
+        let a = with_params(&dir, &params, body, json!({"ys": [2020, 2022]})).unwrap();
+        let s = a.schema("r").unwrap();
+        assert_eq!((s.shape(0), s.axes[0].len()), (vec![2, 2, H, W], 2), "{body}");
+        // entry 1 (high), year 2022
+        let got = f64s(&a.read("r", 0).unwrap());
+        assert_eq!(got[3 * n + 4], stage(1, 2, 4), "{body}");
+    }
+    // on a catalog column, then a mean over the chosen values
+    let a = with_params(
+        &dir,
+        "  ss: {type: values, of: x.scenario}",
+        "  - select: {where: \"scenario in $ss\"}\n  - reduce: {dimension: scenario, aggregate: mean}",
+        json!({"ss": ["high"]}),
+    )
+    .unwrap();
+    assert_eq!(f64s(&a.read("r", 0).unwrap())[0], stage(1, 0, 0));
+    // the values are checked
+    for (body, v, msg) in [
+        ("  - select: {year: $ys}", json!({"ys": []}), "at least one value"),
+        ("  - select: {year: $ys}", json!({"ys": [2020, 2020]}), "listed twice"),
+        ("  - select: {year: $ys}", json!({"ys": [2019]}), "2019 is not a value of \"year\""),
+        ("  - select: {year: $ys}", json!({"ys": 2020}), "expected a list"),
+        ("  - calculate: \"x[year = $ys]\"", json!({"ys": [2020]}), "use it after \"in\""),
+    ] {
+        let e = with_params(&dir, ys, body, v.clone()).err().unwrap_or_else(|| panic!("{v} built")).to_string();
+        assert!(e.contains(msg), "{v}: {e}");
+    }
+}
+
+#[test]
+fn after_parameters() {
+    let dir = setup("after");
+    let params = "  a: {type: value, of: x.year, after: b}\n  b: {type: value, of: x.year}";
+    let body = "  - calculate: \"x[year = $a] - x[year = $b]\"";
+    let a = with_params(&dir, params, body, json!({"a": 2022, "b": 2020})).unwrap();
+    assert!(f64s(&a.read("r", 0).unwrap()).iter().all(|&v| v == 5.0));
+    for v in [json!({"a": 2020, "b": 2022}), json!({"a": 2021, "b": 2021})] {
+        let e = with_params(&dir, params, body, v.clone()).err().unwrap().to_string();
+        assert!(e.contains("must come after") && e.contains("\"b\""), "{v}: {e}");
+    }
+    // `after` names another value parameter of the same column or axis
+    for (params, msg) in [
+        ("  a: {type: value, of: x.year, after: c}\n  b: {type: value, of: x.year}", "no parameter \"c\""),
+        ("  a: {type: value, of: x.year, after: b}\n  b: {type: value, of: x.scenario}", "same \"of\""),
+        ("  a: {type: value, of: x.year, after: a}", "another value parameter"),
+        ("  a: {type: int, after: b}\n  b: {type: int}", "only value parameters"),
+    ] {
+        let e = with_params(&dir, params, body, json!({})).err().unwrap().to_string();
+        assert!(e.contains(msg), "{params}: {e}");
+    }
 }

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 
 from . import CollectionError, FormatError, GridNotFound, open_library, write_library
@@ -16,7 +17,11 @@ def _safe(s) -> str:
 
 
 def _library(args) -> int:
-    path = write_library(args.dir, title=args.title, description=args.description)
+    facets = None
+    if args.facets:
+        with open(args.facets, encoding="utf-8") as f:
+            facets = json.load(f)
+    path = write_library(args.dir, title=args.title, description=args.description, facets=facets)
     lib = open_library(path)
     print(f"{path}: {len(lib.datasets)} datasets, {len(lib.grids)} grids, "
           f"{len(lib.crosswalks)} crosswalks, {len(lib.children)} children")
@@ -39,6 +44,7 @@ def main(argv=None) -> int:
     lp.add_argument("dir")
     lp.add_argument("--title")
     lp.add_argument("--description")
+    lp.add_argument("--facets", help="JSON file with the list of facet declarations (default: keep the existing ones)")
     lp.set_defaults(func=_library)
     sp = sub.add_parser("stale", help="list the files changed since a library was written (exit 1 if any)")
     sp.add_argument("library", help="a gulfo-library.json, or the directory or URL prefix holding one")

@@ -33,6 +33,10 @@ pub enum Agg {
     Count,
     ArgMin,
     ArgMax,
+    /// The largest value minus the smallest.
+    Range,
+    /// The (weighted) population standard deviation.
+    Std,
 }
 
 impl Agg {
@@ -48,13 +52,15 @@ impl Agg {
             "count" => Agg::Count,
             "argmin" => Agg::ArgMin,
             "argmax" => Agg::ArgMax,
+            "range" => Agg::Range,
+            "std" => Agg::Std,
             "count_by_value" | "quantile" => return Err(err(format!("aggregate {s:?} is reserved for a later version"))),
             _ => return Err(err(format!("unknown aggregate {s:?}"))),
         })
     }
 
     fn takes_weights(self) -> bool {
-        matches!(self, Agg::Sum | Agg::Mean | Agg::Mode)
+        matches!(self, Agg::Sum | Agg::Mean | Agg::Mode | Agg::Std)
     }
 }
 
@@ -117,8 +123,10 @@ pub(super) fn build(sch: &Schema, r: &ReduceSpec, params: &Map<String, Value>) -
     let weighted = weights.is_some();
     let dtype = match agg {
         Agg::Sum if !weighted && !sch.dtype.is_float() => DType::Int64,
-        Agg::Sum | Agg::Mean => DType::Float64,
+        Agg::Sum | Agg::Mean | Agg::Std => DType::Float64,
         Agg::Count => DType::Int64,
+        Agg::Range if !sch.dtype.is_float() => DType::Int64,
+        Agg::Range => DType::Float64,
         Agg::Min | Agg::Max | Agg::First | Agg::Last | Agg::Mode => sch.dtype,
         Agg::ArgMin | Agg::ArgMax => {
             let a = arg_axis.unwrap();
@@ -423,23 +431,31 @@ pub(super) struct Acc {
     fbest: Vec<f64>,
     pos: Vec<usize>,
     modes: Vec<Vec<(u64, f64)>>,
+    /// `range`: the smallest values (`ibest`/`fbest` hold the largest).
+    iworst: Vec<i64>,
+    fworst: Vec<f64>,
+    /// `std`: the sum of weighted squared deviations from the running mean (in `fsum`).
+    m2: Vec<f64>,
 }
 
 impl Acc {
     pub(super) fn new(agg: Agg, float: bool, int_sum: bool, n: usize) -> Acc {
         let v = |b: bool| if b { n } else { 0 };
-        let best = matches!(agg, Agg::Min | Agg::Max | Agg::First | Agg::Last | Agg::ArgMin | Agg::ArgMax);
+        let best = matches!(agg, Agg::Min | Agg::Max | Agg::First | Agg::Last | Agg::ArgMin | Agg::ArgMax | Agg::Range);
         Acc {
             agg,
             float,
             count: vec![0; n],
             isum: vec![0; v(agg == Agg::Sum && int_sum)],
-            fsum: vec![0.0; v(matches!(agg, Agg::Mean) || (agg == Agg::Sum && !int_sum))],
-            wsum: vec![0.0; v(agg == Agg::Mean)],
+            fsum: vec![0.0; v(matches!(agg, Agg::Mean | Agg::Std) || (agg == Agg::Sum && !int_sum))],
+            wsum: vec![0.0; v(matches!(agg, Agg::Mean | Agg::Std))],
             ibest: vec![0; v(best && !float)],
             fbest: vec![0.0; v(best && float)],
             pos: vec![0; v(matches!(agg, Agg::ArgMin | Agg::ArgMax))],
             modes: vec![Vec::new(); v(agg == Agg::Mode)],
+            iworst: vec![0; v(agg == Agg::Range && !float)],
+            fworst: vec![0.0; v(agg == Agg::Range && float)],
+            m2: vec![0.0; v(agg == Agg::Std)],
         }
     }
 
@@ -464,6 +480,33 @@ impl Acc {
             Agg::Mean => {
                 self.fsum[o] += w * fv;
                 self.wsum[o] += w;
+            }
+            Agg::Std => {
+                // weighted Welford (West, 1979), folded in a fixed order
+                let ws = self.wsum[o] + w;
+                if ws > 0.0 {
+                    let delta = fv - self.fsum[o];
+                    self.fsum[o] += delta * (w / ws);
+                    self.m2[o] += w * delta * (fv - self.fsum[o]);
+                }
+                self.wsum[o] = ws;
+            }
+            Agg::Range => {
+                if self.float {
+                    if first || fv > self.fbest[o] {
+                        self.fbest[o] = fv;
+                    }
+                    if first || fv < self.fworst[o] {
+                        self.fworst[o] = fv;
+                    }
+                } else {
+                    if first || iv > self.ibest[o] {
+                        self.ibest[o] = iv;
+                    }
+                    if first || iv < self.iworst[o] {
+                        self.iworst[o] = iv;
+                    }
+                }
             }
             Agg::Mode => {
                 let bits = if self.float { (if fv == 0.0 { 0.0 } else { fv }).to_bits() } else { iv as u64 };
@@ -609,6 +652,20 @@ impl Acc {
                 }
                 Arr::Float(self.fsum.iter().zip(&self.wsum).map(|(s, w)| if *w > 0.0 { s / w } else { 0.0 }).collect())
             }
+            Agg::Std => {
+                for (ok, w) in valid.iter_mut().zip(&self.wsum) {
+                    *ok &= *w > 0.0;
+                }
+                Arr::Float(self.m2.iter().zip(&self.wsum).map(|(m, w)| if *w > 0.0 { (m.max(0.0) / w).sqrt() } else { 0.0 }).collect())
+            }
+            Agg::Range if self.float => Arr::Float(self.fbest.iter().zip(&self.fworst).map(|(hi, lo)| hi - lo).collect()),
+            Agg::Range => Arr::Int(
+                self.ibest
+                    .iter()
+                    .zip(&self.iworst)
+                    .map(|(hi, lo)| hi.checked_sub(*lo).ok_or_else(|| err("a range overflows int64")))
+                    .collect::<Result<_>>()?,
+            ),
             Agg::ArgMin | Agg::ArgMax => {
                 let c = Col::from_column(&axis.unwrap().values)?.take(&self.pos);
                 for (k, ok) in valid.iter_mut().enumerate() {

@@ -24,7 +24,10 @@ pub enum ParamType {
     String,
     Bool,
     Value,
+    /// Several distinct values of a catalog column or axis, as a list.
+    Values,
     Dimension,
+    Array,
     Dataset,
 }
 
@@ -36,7 +39,9 @@ impl ParamType {
             ParamType::String => "string",
             ParamType::Bool => "bool",
             ParamType::Value => "value",
+            ParamType::Values => "values",
             ParamType::Dimension => "dimension",
+            ParamType::Array => "array",
             ParamType::Dataset => "dataset",
         }
     }
@@ -51,6 +56,15 @@ pub struct ParamDecl {
     pub choices: Option<Vec<Value>>,
     pub of: Option<String>,
     pub match_: Option<Value>,
+    /// For `array` parameters: whether the array must have (`true`) or lack (`false`)
+    /// `categories`, i.e. be categorical or hold quantities.
+    pub categorical: Option<bool>,
+    /// For `value` parameters: another `value` parameter of the same column or axis that
+    /// this one's value must be greater than (ANALYSIS §8.1).
+    pub after: Option<String>,
+    /// A label and an explanation for clients; not part of the canonical form.
+    pub title: Option<String>,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -128,6 +142,8 @@ pub struct ReduceSpec {
     pub over: Option<Vec<String>>,
     pub by: Option<Vec<String>>,
     pub axis: Option<String>,
+    /// A catalog column or an axis, whichever it names: `over: [it]` or `axis: it`.
+    pub dimension: Option<String>,
     pub to: Vec<Bin>,
     pub aggregate: String,
     pub weight: Option<Weight>,
@@ -189,6 +205,8 @@ pub struct Document {
     pub version: u64,
     pub title: Option<String>,
     pub description: Option<String>,
+    /// A dimension tool's longer name for clients, e.g. `Difference: A − B` (ANALYSIS §8.4).
+    pub label: Option<String>,
     pub attrs: Map<String, Value>,
     pub listed: bool,
     pub params: Vec<(String, ParamDecl)>,
@@ -332,6 +350,7 @@ fn decode(v: &Value, pos: Positions) -> Result<Document> {
     }
     let title = o.get("title").map(|(v, p)| d.string(v, &p)).transpose()?;
     let description = o.get("description").map(|(v, p)| d.string(v, &p)).transpose()?;
+    let label = o.get("label").map(|(v, p)| d.string(v, &p)).transpose()?;
     let attrs = match o.get("attrs") {
         Some((Value::Object(m), _)) => m.clone(),
         Some((v, p)) => return Err(d.fail(&p, format!("expected an object, not {}", kind(v)))),
@@ -345,6 +364,16 @@ fn decode(v: &Value, pos: Positions) -> Result<Document> {
             let pp = format!("{p}/{}", escape(k));
             check_name(k, "parameter").map_err(|m| d.fail(&pp, m))?;
             params.push((k.clone(), param_decl(&d, v, &pp)?));
+        }
+        // `after` names another value parameter of the same column or axis
+        for (k, decl) in &params {
+            let Some(a) = &decl.after else { continue };
+            let at = format!("{p}/{}/after", escape(k));
+            match params.iter().find(|(n, _)| n == a) {
+                Some((_, b)) if b.ty == ParamType::Value && b.of == decl.of && a != k => {}
+                Some(_) => return Err(d.fail(&at, format!("{a:?} is not another value parameter with the same \"of\""))),
+                None => return Err(d.fail(&at, format!("no parameter {a:?}"))),
+            }
         }
     }
     let mut for_each = Vec::new();
@@ -370,7 +399,19 @@ fn decode(v: &Value, pos: Positions) -> Result<Document> {
                 Some(_) => {}
                 None => params.push((
                     k.clone(),
-                    ParamDecl { ty: ParamType::Dataset, default: None, min: None, max: None, choices: None, of: None, match_: None },
+                    ParamDecl {
+                        ty: ParamType::Dataset,
+                        default: None,
+                        min: None,
+                        max: None,
+                        choices: None,
+                        of: None,
+                        match_: None,
+                        categorical: None,
+                        after: None,
+                        title: None,
+                        description: None,
+                    },
                 )),
             }
             for_each.push((k.clone(), m));
@@ -431,7 +472,7 @@ fn decode(v: &Value, pos: Positions) -> Result<Document> {
     if unnamed > 1 {
         return Err(err("only one output may leave out \"from\""));
     }
-    Ok(Document { version, title, description, attrs, listed, params, for_each, id, inputs, steps, outputs, positions: pos })
+    Ok(Document { version, title, description, label, attrs, listed, params, for_each, id, inputs, steps, outputs, positions: pos })
 }
 
 fn param_decl(d: &D, v: &Value, path: &str) -> Result<ParamDecl> {
@@ -443,7 +484,9 @@ fn param_decl(d: &D, v: &Value, path: &str) -> Result<ParamDecl> {
             "string" => ParamType::String,
             "bool" => ParamType::Bool,
             "value" => ParamType::Value,
+            "values" => ParamType::Values,
             "dimension" => ParamType::Dimension,
+            "array" => ParamType::Array,
             "dataset" => ParamType::Dataset,
             t => return Err(d.fail(&p, format!("unknown parameter type {t:?}"))),
         },
@@ -451,7 +494,7 @@ fn param_decl(d: &D, v: &Value, path: &str) -> Result<ParamDecl> {
     };
     let literal = matches!(ty, ParamType::Int | ParamType::Float | ParamType::String | ParamType::Bool);
     let default = o.get("default").map(|(v, _)| v.clone());
-    let (min, max, choices) = if literal || ty == ParamType::Value {
+    let (min, max, choices) = if literal || matches!(ty, ParamType::Value | ParamType::Values) {
         let min = o.get("min").map(|(v, _)| v.clone());
         let max = o.get("max").map(|(v, _)| v.clone());
         let choices = match o.get("choices") {
@@ -463,7 +506,7 @@ fn param_decl(d: &D, v: &Value, path: &str) -> Result<ParamDecl> {
     } else {
         (None, None, None)
     };
-    let of = if matches!(ty, ParamType::Value | ParamType::Dimension) {
+    let of = if matches!(ty, ParamType::Value | ParamType::Values | ParamType::Dimension | ParamType::Array) {
         match o.get("of") {
             Some((v, p)) => Some(d.string(v, &p)?),
             None => return Err(d.fail(path, format!("a {} parameter needs \"of\"", ty.name()))),
@@ -480,22 +523,51 @@ fn param_decl(d: &D, v: &Value, path: &str) -> Result<ParamDecl> {
     } else {
         None
     };
+    let categorical = match o.get("categorical") {
+        Some((Value::Bool(b), _)) if ty == ParamType::Array => Some(*b),
+        Some((v, p)) if ty == ParamType::Array => return Err(d.fail(&p, format!("expected true or false, not {}", kind(v)))),
+        Some((_, p)) => return Err(d.fail(&p, "only array parameters have \"categorical\"")),
+        None => None,
+    };
+    let after = match o.get("after") {
+        Some((v, p)) if ty == ParamType::Value => Some(d.string(v, &p)?),
+        Some((_, p)) => return Err(d.fail(&p, "only value parameters have \"after\"")),
+        None => None,
+    };
+    let title = o.get("title").map(|(v, p)| d.string(v, &p)).transpose()?;
+    let description = o.get("description").map(|(v, p)| d.string(v, &p)).transpose()?;
     d.done(o)?;
-    let decl = ParamDecl { ty, default, min, max, choices, of, match_ };
+    let decl = ParamDecl { ty, default, min, max, choices, of, match_, categorical, after, title, description };
     if let Some(v) = &decl.default {
         check_literal(&decl, v).map_err(|m| d.fail(&format!("{path}/default"), m))?;
     }
     Ok(decl)
 }
 
-/// Check a parameter value against its declaration (types, `min`, `max`, `choices`).
+/// Check a parameter value against its declaration (types, `min`, `max`, `choices`; for
+/// `values`, of each value).
 pub fn check_literal(decl: &ParamDecl, v: &Value) -> std::result::Result<(), String> {
+    if decl.ty == ParamType::Values {
+        let Value::Array(xs) = v else { return Err(format!("expected a list of values, not {}", kind(v))) };
+        if xs.is_empty() {
+            return Err("expected at least one value".into());
+        }
+        let one = ParamDecl { ty: ParamType::Value, ..decl.clone() };
+        for (i, x) in xs.iter().enumerate() {
+            check_literal(&one, x)?;
+            if xs[..i].contains(x) {
+                return Err(format!("{x} is listed twice"));
+            }
+        }
+        return Ok(());
+    }
     let ok = match decl.ty {
         ParamType::Int => v.is_i64() || v.is_u64(),
         ParamType::Float => v.is_number(),
-        ParamType::String | ParamType::Dimension | ParamType::Dataset => v.is_string(),
+        ParamType::String | ParamType::Dimension | ParamType::Array | ParamType::Dataset => v.is_string(),
         ParamType::Bool => v.is_boolean(),
         ParamType::Value => v.is_string() || v.is_number() || v.is_boolean(),
+        ParamType::Values => unreachable!(),
     };
     if !ok {
         return Err(format!("expected a {} value, not {}", decl.ty.name(), kind(v)));
@@ -731,9 +803,10 @@ fn reduce(d: &D, v: &Value, p: &str) -> Result<ReduceSpec> {
     let over = o.get("over").map(|(v, pp)| d.strings(v, &pp)).transpose()?;
     let by = o.get("by").map(|(v, pp)| d.strings(v, &pp)).transpose()?;
     let axis = o.get("axis").map(|(v, pp)| d.string(v, &pp)).transpose()?;
-    let n = over.is_some() as u8 + by.is_some() as u8 + axis.is_some() as u8;
+    let dimension = o.get("dimension").map(|(v, pp)| d.string(v, &pp)).transpose()?;
+    let n = over.is_some() as u8 + by.is_some() as u8 + axis.is_some() as u8 + dimension.is_some() as u8;
     if n != 1 {
-        return Err(d.fail(p, "reduce needs exactly one of \"over\", \"by\" and \"axis\""));
+        return Err(d.fail(p, "reduce needs exactly one of \"over\", \"by\", \"axis\" and \"dimension\""));
     }
     let mut to = Vec::new();
     if let Some((tv, tp)) = o.get("to") {
@@ -790,7 +863,7 @@ fn reduce(d: &D, v: &Value, p: &str) -> Result<ReduceSpec> {
     };
     let min_count = o.get("min_count").map(|(v, pp)| d.uint(v, &pp)).transpose()?;
     d.done(o)?;
-    Ok(ReduceSpec { of, over, by, axis, to, aggregate, weight, min_count })
+    Ok(ReduceSpec { of, over, by, axis, dimension, to, aggregate, weight, min_count })
 }
 
 fn output(d: &D, v: &Value, p: &str) -> Result<OutputSpec> {
@@ -891,6 +964,8 @@ impl Document {
                 opt(&mut m, "choices", p.choices.clone().map(Value::Array));
                 opt(&mut m, "of", p.of.clone().map(Value::from));
                 opt(&mut m, "match", p.match_.clone());
+                opt(&mut m, "categorical", p.categorical.map(Value::from));
+                opt(&mut m, "after", p.after.clone().map(Value::from));
                 pm.insert(k.clone(), Value::Object(m));
             }
             top.insert("params".into(), Value::Object(pm));
@@ -929,6 +1004,7 @@ impl Document {
                     opt(&mut m, "over", r.over.as_ref().map(|v| json!(v)));
                     opt(&mut m, "by", r.by.as_ref().map(|v| json!(v)));
                     opt(&mut m, "axis", r.axis.clone().map(Value::from));
+                    opt(&mut m, "dimension", r.dimension.clone().map(Value::from));
                     if !r.to.is_empty() {
                         m.insert(
                             "to".into(),
@@ -1051,13 +1127,26 @@ outputs:
         assert_eq!(c["steps"][2], json!({"cast": {"dtype": "float32", "saturate": false}}));
         assert!(c.get("title").is_none());
         // the same pipeline written differently hashes the same
-        let other = r#"{"gulfo_analysis": 1, "title": "x", "inputs": {"cover": {"dataset": "landcover/annual", "array": "class"}},
+        let other = r#"{"gulfo_analysis": 1, "title": "x", "label": "X: y", "inputs": {"cover": {"dataset": "landcover/annual", "array": "class"}},
           "steps": [{"calculate": {"expr": "case when cover in (1, 2) then 1.0 when cover = 3 then 0.0 end"}},
                     {"reduce": {"over": ["member"], "aggregate": "mean"}}, {"cast": {"dtype": "float32"}}],
           "outputs": {"probability": {"attrs": {"units": "1"}}}}"#;
         let o = parse(other, true).unwrap();
+        assert_eq!(o.label.as_deref(), Some("X: y"));
         assert_eq!(hash(&c).unwrap(), hash(&o.canonical(&|_| None)).unwrap());
         assert!(hash(&c).unwrap().starts_with("sha256:"));
+        // parameter labels don't change the hash
+        let p = |extra: &str| {
+            let t = format!(
+                r#"{{"gulfo_analysis": 1, "params": {{"t": {{"type": "float"{extra}}}}}, "inputs": {{"x": {{"href": "x.gulfo"}}}},
+              "steps": [{{"calculate": "x + $t"}}], "outputs": {{"o": {{}}}}}}"#
+            );
+            let d = parse(&t, true).unwrap();
+            (hash(&d.canonical(&|_| None)).unwrap(), d.params[0].1.title.clone())
+        };
+        let (h1, _) = p("");
+        let (h2, t) = p(r#", "title": "Threshold", "description": "Above it, land""#);
+        assert_eq!((h1, t.as_deref()), (h2, Some("Threshold")));
     }
 
     #[test]

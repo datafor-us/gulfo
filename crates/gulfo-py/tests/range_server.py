@@ -1,5 +1,6 @@
 """A static file server that honours single HTTP Range requests (http.server doesn't),
-with optional added latency per request to imitate a remote object store.
+with optional added latency per request to imitate a remote object store, and an HTTP proxy
+for tests.
 
     uv run --project crates/gulfo-py python crates/gulfo-py/tests/range_server.py DIR [--port 8765] [--latency-ms 20]
 """
@@ -9,6 +10,9 @@ import functools
 import http.server
 import os
 import re
+import select
+import socket
+import socketserver
 import threading
 import time
 
@@ -84,6 +88,60 @@ def serve(directory, port=0, latency_ms=0.0, log=None, mb_per_s=0.0):
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}/"
+
+
+class ProxyHandler(socketserver.StreamRequestHandler):
+    """An HTTP proxy that tunnels (CONNECT host:port) and forwards GETs of http:// URLs, one
+    per connection; other requests get 501."""
+
+    log = None  # list to append the targets (host:port) to
+
+    def handle(self):
+        line = self.rfile.readline(65537).decode("latin-1").split()
+        headers = []
+        while (h := self.rfile.readline(65537)) not in (b"\r\n", b"\n", b""):
+            headers.append(h)
+        if len(line) == 3 and line[0] == "GET" and line[1].startswith("http://"):
+            self.forward(line[1], headers)
+            return
+        if len(line) < 2 or line[0] != "CONNECT":
+            self.wfile.write(b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n")
+            return
+        if self.log is not None:
+            self.log.append(line[1])
+        host, port = line[1].rsplit(":", 1)
+        with socket.create_connection((host, int(port))) as up:
+            self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            self.wfile.flush()
+            down = self.connection  # the client sends nothing more before the reply
+            while True:
+                ready, _, _ = select.select([down, up], [], [])
+                for s in ready:
+                    data = s.recv(1 << 16)
+                    if not data:
+                        return
+                    (up if s is down else down).sendall(data)
+
+
+    def forward(self, url, headers):
+        target, _, path = url.removeprefix("http://").partition("/")
+        if self.log is not None:
+            self.log.append(target if ":" in target else target + ":80")
+        host, _, port = target.partition(":")
+        keep = [h for h in headers if not h.lower().startswith((b"connection:", b"proxy-", b"keep-alive:"))]
+        with socket.create_connection((host, int(port or 80))) as up:
+            up.sendall(f"GET /{path} HTTP/1.1\r\n".encode() + b"".join(keep) + b"Connection: close\r\n\r\n")
+            while data := up.recv(1 << 16):
+                self.wfile.write(data)
+
+
+def proxy(log=None):
+    """Start a tunnelling proxy in the background; returns (server, proxy_url)."""
+    handler = type("P", (ProxyHandler,), {"log": log})
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
 if __name__ == "__main__":

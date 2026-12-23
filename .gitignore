@@ -37,3 +37,7 @@ dist/
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/Cargo.lock
+
+# QGIS plugin: vendored gulfo package and built zips
+/qgis-plugin/gulfo_qgis/ext/
+/qgis-plugin/dist/

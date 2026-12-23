@@ -1,0 +1,243 @@
+"""Raster and vector layers: reading, overviews, identify, export, symbology."""
+
+import numpy as np
+import pytest
+from gulfo_qgis import layers, source
+from make_data import depth_value, landcover, stage_value
+from osgeo import gdal, ogr
+from qgis.core import (
+    Qgis,
+    QgsCategorizedSymbolRenderer,
+    QgsCoordinateReferenceSystem,
+    QgsFeatureRequest,
+    QgsGraduatedSymbolRenderer,
+    QgsMapRendererSequentialJob,
+    QgsMapSettings,
+    QgsPalettedRasterRenderer,
+    QgsPointXY,
+    QgsProject,
+    QgsRasterBlock,
+    QgsRasterFileWriter,
+    QgsRasterPipe,
+    QgsRectangle,
+    QgsSingleBandPseudoColorRenderer,
+    QgsVectorFileWriter,
+)
+from qgis.PyQt.QtCore import QSize
+from qgis.PyQt.QtGui import QColor
+
+gdal.UseExceptions()
+
+
+def block_array(blk: QgsRasterBlock, dtype):
+    return np.frombuffer(bytes(blk.data()), dtype).reshape(blk.height(), blk.width())
+
+
+def render(layer, extent, size=(120, 80), crs=None):
+    ms = QgsMapSettings()
+    ms.setLayers([layer])
+    ms.setDestinationCrs(crs or layer.crs())
+    ms.setOutputSize(QSize(*size))
+    ms.setBackgroundColor(QColor(0, 0, 0, 0))
+    ms.setExtent(extent)
+    job = QgsMapRendererSequentialJob(ms)
+    job.start()
+    job.waitForFinished()
+    return job.renderedImage()
+
+
+def test_raster_reads(data):
+    layer = layers.create({"source": str(data / "stage.gulfo"), "selection": {"array": "stage"}})
+    assert layer.isValid() and layer.providerType() == source.RASTER
+    assert layer.name() == "Stage – Stage (m): Low, 2030"
+    p = layer.dataProvider()
+    assert (p.xSize(), p.ySize()) == (60, 40)
+    assert layer.crs() == QgsCoordinateReferenceSystem("EPSG:26915")
+    ext = layer.extent()
+    assert (ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum()) == (500000, 3296000, 506000, 3300000)
+    full = block_array(p.block(1, ext, 60, 40), np.float32)
+    np.testing.assert_array_equal(full, stage_value(0, 0))
+    # a window, at native resolution
+    w = QgsRectangle(500000 + 1000, 3300000 - 500, 500000 + 3000, 3300000 - 200)
+    np.testing.assert_array_equal(block_array(p.block(1, w, 20, 3), np.float32), stage_value(0, 0)[2:5, 10:30])
+    # zoomed out: the 2x overview (a mean of 2x2 cells)
+    half = block_array(p.block(1, ext, 30, 20), np.float32)
+    want = stage_value(0, 0).reshape(20, 2, 30, 2).mean(axis=(1, 3))
+    np.testing.assert_allclose(half, want, rtol=1e-6)
+    assert p.level_for(400) == 2 and p.level_for(150) == 0
+    # beyond the grid: no data
+    out = p.block(1, QgsRectangle(499000, 3296000, 501000, 3297000), 4, 2)
+    assert out.isNoData(0, 0) and not out.isNoData(0, 3)
+    # identify
+    r = p.identify(QgsPointXY(500050 + 100 * 7, 3300000 - 50 - 100 * 3), Qgis.RasterIdentifyFormat.Value).results()
+    assert r[1] == pytest.approx(stage_value(0, 0)[3, 7])
+
+
+def test_raster_selection_and_export(data, tmp_path):
+    layer = layers.create({"source": str(data / "stage.gulfo"), "selection": {"array": "stage"}})
+    QgsProject.instance().addMapLayer(layer)
+    spec = source.select(layers.spec_of(layer), "dims", "scenario", "high")
+    spec = source.select(spec, "dims", "year", 2040)
+    assert layers.apply(layer, spec) is layer
+    assert layer.name() == "Stage – Stage (m): High, 2040"
+    p = layer.dataProvider()
+    np.testing.assert_array_equal(block_array(p.block(1, layer.extent(), 60, 40), np.float32), stage_value(1, 1))
+    assert isinstance(layer.renderer(), QgsSingleBandPseudoColorRenderer)
+    items = layer.renderer().shader().rasterShaderFunction().colorRampItemList()
+    assert [i.value for i in items] == [0, 30] and items[1].color == QColor("#ffffff")
+    # export at the native resolution
+    pipe = QgsRasterPipe()
+    pipe.set(p.clone())
+    out = str(tmp_path / "stage.tif")
+    w = QgsRasterFileWriter(out)
+    assert w.writeRaster(pipe, 60, 40, layer.extent(), layer.crs(), QgsProject.instance().transformContext()) == 0
+    ds = gdal.Open(out)
+    np.testing.assert_array_equal(ds.ReadAsArray(), stage_value(1, 1))
+    assert ds.GetGeoTransform() == (500000, 100, 0, 3300000, 0, -100)
+    # a renamed layer keeps its name; switching the array changes the style
+    layer.setName("mine")
+    spec = source.select(layers.spec_of(layer), "array", "array", "landcover")
+    layers.apply(layer, spec)
+    assert layer.name() == "mine"
+    assert isinstance(layer.renderer(), QgsPalettedRasterRenderer)
+    QgsProject.instance().removeMapLayer(layer.id())
+
+
+def test_raster_categories_and_nodata(data):
+    layer = layers.create({"source": str(data / "stage.gulfo"), "selection": {"array": "landcover"}})
+    p = layer.dataProvider()
+    assert p.dataType(1) == Qgis.DataType.Byte and p.sourceHasNoDataValue(1) and p.sourceNoDataValue(1) == 0
+    blk = p.block(1, layer.extent(), 60, 40)
+    np.testing.assert_array_equal(block_array(blk, np.uint8), landcover())
+    assert blk.isNoData(0, 0) and not blk.isNoData(0, 20)
+    r = layer.renderer()
+    assert isinstance(r, QgsPalettedRasterRenderer)
+    assert [(c.value, c.label) for c in r.classes()] == [(1, "Water"), (2, "Marsh"), (3, "Upland")]
+    img = render(layer, layer.extent(), (60, 40))
+    assert QColor(img.pixel(25, 2)) == QColor("#0000ff")  # class 1
+    assert img.pixelColor(5, 2).alpha() == 0  # no data
+
+
+def test_raster_reprojected_render(data):
+    layer = layers.create({"source": str(data / "stage.gulfo"), "selection": {"array": "stage"}})
+    crs = QgsCoordinateReferenceSystem("EPSG:4326")
+    from qgis.core import QgsCoordinateTransform
+
+    ext = QgsCoordinateTransform(layer.crs(), crs, QgsProject.instance()).transformBoundingBox(layer.extent())
+    img = render(layer, ext, (100, 100), crs)
+    assert img.pixelColor(50, 50).alpha() == 255
+
+
+def test_vector_features(data, tmp_path):
+    layer = layers.create({"source": str(data / "cells.gulfo")})
+    assert layer.isValid() and layer.providerType() == source.VECTOR
+    assert layer.featureCount() == 96 and layer.wkbType() == Qgis.WkbType.MultiPolygon
+    assert [f.name() for f in layer.fields()] == ["cell", "value"]
+    ext = layer.extent()
+    assert (ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum()) == (500000, 3290000, 503000, 3292000)
+    feats = {f.id(): f for f in layer.getFeatures()}
+    assert len(feats) == 96
+    want = depth_value(0)
+    assert all(feats[i]["value"] == pytest.approx(want[i]) for i in range(96))
+    # a rectangle: only the cells there
+    rect = QgsRectangle(500010, 3290010, 500490, 3290240)
+    got = sorted(f.id() for f in layer.getFeatures(QgsFeatureRequest().setFilterRect(rect)))
+    assert got and all(feats[i].geometry().intersects(rect) for i in got) and len(got) < 96
+    exact = sorted(
+        f.id() for f in layer.getFeatures(QgsFeatureRequest().setFilterRect(rect).setFlags(QgsFeatureRequest.Flag.ExactIntersect))
+    )
+    assert exact == [i for i in range(96) if feats[i].geometry().intersects(rect)]
+    # by id and by expression
+    assert [f["value"] for f in layer.getFeatures(QgsFeatureRequest(5))] == [pytest.approx(want[5])]
+    hi = [f.id() for f in layer.getFeatures(QgsFeatureRequest().setFilterExpression('"value" > 4.5'))]
+    assert hi == [i for i in range(96) if want[i] > 4.5]
+    # classes style -> graduated renderer
+    r = layer.renderer()
+    assert isinstance(r, QgsGraduatedSymbolRenderer) and [x.label() for x in r.ranges()] == ["shallow", "medium", "deep"]
+    img = render(layer, layer.extent(), (120, 80))
+    assert img.pixelColor(2, 77) == QColor("#ff0000")  # cell 0, value 0: shallow
+    # export
+    out = str(tmp_path / "cells.gpkg")
+    opts = QgsVectorFileWriter.SaveVectorOptions()
+    opts.driverName = "GPKG"
+    res = QgsVectorFileWriter.writeAsVectorFormatV3(layer, out, QgsProject.instance().transformContext(), opts)
+    assert res[0] == QgsVectorFileWriter.WriterError.NoError, res
+    ds = ogr.Open(out)
+    lyr = ds.GetLayer(0)
+    assert lyr.GetFeatureCount() == 96
+    vals = sorted(f.GetField("value") for f in lyr)
+    np.testing.assert_allclose(vals, np.sort(want))
+
+
+def test_vector_selection_and_levels(data):
+    layer = layers.create({"source": str(data / "cells.gulfo")})
+    QgsProject.instance().addMapLayer(layer)
+    spec = source.select(layers.spec_of(layer), "dims", "case", "b")
+    layers.apply(layer, spec)
+    assert layer.name() == "Cells: b"
+    vals = [f["value"] for f in layer.getFeatures()]
+    np.testing.assert_allclose(vals, depth_value(1))
+    assert layers.level_for(layer, 10) == 0
+    lvl = layers.level_for(layer, 400)
+    assert lvl > 0
+    renderer = type(layer.renderer())
+    assert layers.set_level(layer, lvl)
+    assert layer.featureCount() < 96 and isinstance(layer.renderer(), renderer)
+    assert not layers.set_level(layer, lvl)
+    QgsProject.instance().removeMapLayer(layer.id())
+
+
+def test_categorized_vector(data):
+    from gulfo_qgis import symbology
+
+    layer = layers.create({"source": str(data / "cells.gulfo")})
+    symbology.apply(layer, {"kind": "categories", "classes": [{"value": 0.0, "label": "zero", "color": [1, 2, 3, 255]}]})
+    assert isinstance(layer.renderer(), QgsCategorizedSymbolRenderer)
+    symbology.apply(layer, {"kind": "stretch"})
+    r = layer.renderer()
+    assert isinstance(r, QgsGraduatedSymbolRenderer)
+    assert r.ranges()[0].lowerValue() < 0.01 and r.ranges()[-1].upperValue() > 4.7
+
+
+def test_raster_stretch(data):
+    from gulfo_qgis import symbology
+
+    layer = layers.create({"source": str(data / "stage.gulfo"), "selection": {"array": "landcover"}})
+    symbology.apply(layer, {"kind": "stretch"})
+    items = layer.renderer().shader().rasterShaderFunction().colorRampItemList()
+    assert (items[0].value, items[-1].value) == (1, 3)  # the fill value 0 is no data
+
+
+def test_create_for_view_and_adopt(data):
+    def view(layer, upp):
+        ms = QgsMapSettings()
+        ms.setLayers([layer])
+        ms.setDestinationCrs(layer.crs())
+        ext = layer.extent()
+        ms.setOutputSize(QSize(max(1, round(ext.width() / upp)), max(1, round(ext.height() / upp))))
+        ms.setExtent(ext)
+        return ms
+
+    # a vector layer gets the level for the view it will be drawn in
+    base = layers.create({"source": str(data / "cells.gulfo")})
+    QgsProject.instance().addMapLayer(base)
+    lvl = layers.level_for(base, 400)
+    new = layers.create(layers.spec_of(base), view=view(base, 400))
+    assert layers.spec_of(new)["level"] == lvl
+    # adopting takes the new source and style, and keeps a style the user chose
+    spec = source.select(layers.spec_of(base), "dims", "case", "b")
+    assert layers.adopt(base, layers.create(spec, view=view(base, 10))) is base
+    assert base.name() == "Cells: b" and layers.spec_of(base)["selection"]["dims"]["case"] == "b"
+    np.testing.assert_allclose([f["value"] for f in base.getFeatures()], depth_value(1))
+    layers.set_update_symbology(base, False)
+    mine = base.renderer().clone()
+    mine.setUsingSymbolLevels(True)
+    base.setRenderer(mine)
+    layers.adopt(base, layers.create(source.select(spec, "dims", "case", "a")))
+    assert base.renderer().usingSymbolLevels() and base.name() == "Cells: a"
+    # a raster, read ahead for its view; another provider replaces the layer
+    r = layers.create({"source": str(data / "stage.gulfo"), "selection": {"array": "stage"}}, view=view(base, 100))
+    assert r.isValid()
+    bid = base.id()
+    assert layers.adopt(base, r) is r and QgsProject.instance().mapLayer(bid) is None
+    QgsProject.instance().removeAllMapLayers()

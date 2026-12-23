@@ -6,7 +6,9 @@ Gulfo is a single-file format for many attribute sets (simulation runs, scenario
 - [ANALYSIS.md](ANALYSIS.md): analysis files, pipelines that derive arrays from Gulfo datasets, draft 0.1, implemented by the Rust crate (feature `analysis`), the Python module and the C API
 - [crates/gulfo](crates/gulfo): the Rust implementation (reader and writer)
 - [crates/gulfo-py](crates/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
+- [crates/gulfo-browse](crates/gulfo-browse): selection logic for interfaces that browse Gulfo data (dataset facets, catalog and axis choices, default symbology, overview level for a map scale), shared by the QGIS plugin and future web clients
 - [crates/gulfo-c](crates/gulfo-c): its C ABI ([gulfo.h](crates/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](crates/gulfo-c/fortran/gulfo.f90))
+- [qgis-plugin](qgis-plugin): a QGIS plugin (3.44 LTR and 4.x) for browsing and displaying Gulfo files, collections, libraries and analyses
 - [reference](reference): `gulfo_reference`, an independent Python reader and checker written from the spec alone, which the Rust implementation's files are checked against
 - [conformance](conformance): files a reader must decode or reject, for checking implementations
 - [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
@@ -209,6 +211,9 @@ f = gulfo.open("https://example.org/depth/depth_000.gulfo",
 - Chunk reads whose ranges are less than `gap` apart are merged into requests of up to `max_request` bytes, and up to `workers` requests run in parallel. The cap spreads a large read (a whole map at full resolution) over the connections instead of sending it as one long response.
 - Chunk ranges read are kept in an LRU cache of up to `cache` bytes. A chunk spans several positions of the named axes, so stepping along them (the next year of the same window) usually needs no requests.
 - `open_collection` takes the same `reader_options`, for the index and every member.
+- Requests go through the proxy that `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` names, except for `NO_PROXY` hosts. `reader_options={"proxy": url}` sets another (`http`, `https`, `socks4`, `socks4a` or `socks5`), and `"proxy": ""` connects directly.
+- `reader_options={"fetch": f}` hands the requests to another HTTP client, such as a host application's (for its proxies, authentication and certificates). `f` takes a list of `(url, range)` pairs (`range` is a `Range` header value, or None for the whole resource) and returns, in order, a `(status, content_range, body)` tuple or an exception for each. Gulfo still checks the statuses and ranges, merges, splits and caches. One call carries all the ranges a read needs, so `f` should make them concurrently. In Rust, the same is a `Transport` in `HttpOptions`; without the `http` feature, a transport is the only way to read URLs.
+- Grid sources at URLs take their own options: `gulfo.Grids(url, reader_options=...)`.
 - `f.io_stats` reports the ranges asked for, the requests issued and the bytes they returned; a collection's `io_stats` sums them over the members opened so far.
 
 Remote files are read-only. Don't compact a file in place while it is being served (§6.1 in SPEC.md); compact it to a new name and swap.

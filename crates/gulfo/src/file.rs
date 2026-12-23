@@ -15,7 +15,7 @@ use crate::data::{DType, Data};
 use crate::error::{Error, Result, bail, format_err, value_err};
 use crate::grid::{Grid, NewIrregular, RegularGrid, i32_blob};
 use crate::library::Library;
-use crate::remote::{HttpOptions, is_url, open_source, open_source_with};
+use crate::remote::{HttpOptions, is_url, open_source_with};
 use crate::table::{self, ColType, Column, Table, Values};
 
 /// Where a map or lookup source says a grid is.
@@ -72,11 +72,19 @@ pub struct Grids {
     found: Mutex<HashMap<String, Arc<Grid>>>,
     dirs: Mutex<HashMap<PathBuf, HashMap<String, PathBuf>>>,
     libs: Mutex<HashMap<PathBuf, Arc<Library>>>,
+    /// How grid files and libraries at URLs are read.
+    pub http: HttpOptions,
 }
 
 impl Grids {
     pub fn new(sources: Vec<GridSource>) -> Grids {
         Grids { sources, ..Default::default() }
+    }
+
+    /// These sources, reading grid files and libraries at URLs with `http`.
+    pub fn with_http(mut self, http: HttpOptions) -> Grids {
+        self.http = http;
+        self
     }
 
     pub fn none() -> Grids {
@@ -117,9 +125,9 @@ impl Grids {
     fn try_source(&self, s: &GridSource, fp: &str) -> Result<Option<Arc<Grid>>> {
         match s {
             GridSource::Grid(g) => Ok((full_grid(g).fingerprint() == Some(fp)).then(|| full_grid(g).clone())),
-            GridSource::Path(p) => open_grid(p, fp, false),
-            GridSource::Map(m) => m.get(fp).map(|t| open_target(t, fp)).transpose(),
-            GridSource::Lookup(f) => f(fp)?.map(|t| open_target(&t, fp)).transpose(),
+            GridSource::Path(p) => open_grid(p, fp, false, &self.http),
+            GridSource::Map(m) => m.get(fp).map(|t| open_target(t, fp, &self.http)).transpose(),
+            GridSource::Lookup(f) => f(fp)?.map(|t| open_target(&t, fp, &self.http)).transpose(),
             GridSource::Dir(d) => {
                 let target = {
                     let mut dirs = self.dirs.lock().unwrap();
@@ -129,7 +137,7 @@ impl Grids {
                     dirs[d].get(fp).cloned()
                 };
                 match target {
-                    Some(p) => open_grid(&p, fp, true),
+                    Some(p) => open_grid(&p, fp, true, &self.http),
                     None => Ok(None),
                 }
             }
@@ -139,14 +147,14 @@ impl Grids {
                     match libs.get(p) {
                         Some(l) => l.clone(),
                         None => {
-                            let l = Arc::new(Library::open(p)?);
+                            let l = Arc::new(Library::open_with(p, &self.http)?);
                             libs.insert(p.clone(), l.clone());
                             l
                         }
                     }
                 };
                 match lib.grid_href(fp)? {
-                    Some(t) => open_grid(&t, fp, true),
+                    Some(t) => open_grid(&t, fp, true, &self.http),
                     None => Ok(None),
                 }
             }
@@ -155,9 +163,9 @@ impl Grids {
 }
 
 /// The grid at a map or lookup target, which must have fingerprint `fp`.
-fn open_target(t: &GridTarget, fp: &str) -> Result<Arc<Grid>> {
+fn open_target(t: &GridTarget, fp: &str, http: &HttpOptions) -> Result<Arc<Grid>> {
     match t {
-        GridTarget::Path(p) => Ok(open_grid(p, fp, true)?.expect("strict")),
+        GridTarget::Path(p) => Ok(open_grid(p, fp, true, http)?.expect("strict")),
         GridTarget::Grid(g) => match full_grid(g) {
             g if g.fingerprint() == Some(fp) => Ok(g.clone()),
             g => bail!("grid for {fp} has fingerprint {}", g.fingerprint().unwrap_or("(none)")),
@@ -195,10 +203,10 @@ fn scan_dir(d: &Path) -> Result<HashMap<String, PathBuf>> {
     Ok(data)
 }
 
-/// The grid embedded in file `p` (a path or URL), if its fingerprint is `fp`; otherwise an
-/// error (`strict`) or None.
-pub fn open_grid(p: &Path, fp: &str, strict: bool) -> Result<Option<Arc<Grid>>> {
-    let src = open_source(p)?;
+/// The grid embedded in file `p` (a path or URL, read with `http`), if its fingerprint is
+/// `fp`; otherwise an error (`strict`) or None.
+pub fn open_grid(p: &Path, fp: &str, strict: bool, http: &HttpOptions) -> Result<Option<Arc<Grid>>> {
+    let src = open_source_with(p, http)?;
     let (man, _) = read_manifest(&*src)?;
     let g = &man["grid"];
     if g.get("type").is_none() || g.get("fingerprint").and_then(Value::as_str) != Some(fp) {

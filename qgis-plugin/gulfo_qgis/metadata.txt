@@ -1,0 +1,18 @@
+[general]
+name=Gulfo
+qgisMinimumVersion=3.44
+qgisMaximumVersion=4.99
+supportsQt6=True
+description=Browse and display Gulfo libraries, collections, files and analyses.
+about=Opens Gulfo data (local or over HTTP) as map layers and lets you pick datasets, arrays, scenarios and axis values from cascading dropdowns in a data pane. Overview levels follow the map scale, symbology comes from the data's metadata, and layers export through the usual Save As. Includes the gulfo Python package.
+version=0.1.0
+author=Gulfo contributors
+email=noreply@example.com
+homepage=https://github.com/datafor-us/gulfo
+repository=https://github.com/datafor-us/gulfo
+tracker=https://github.com/datafor-us/gulfo/issues
+category=Raster
+tags=gulfo,raster,mesh,scenarios,analysis
+experimental=True
+deprecated=False
+hasProcessingProvider=no

@@ -479,6 +479,38 @@ def test_library_ids(tmp_path):
     assert lib.find("nope") is None
 
 
+def test_library_display_metadata(tmp_path):
+    """Library records carry array and axis attrs (SPEC §2.8) and the facets that classify
+    datasets (§8.3): declared ones first, undeclared names appended, kept on rewrite."""
+    for name, facets in [("a", {"variable": "stage", "period": "annual"}), ("b", {"variable": "salinity", "model": "x"}), ("c", None)]:
+        _build_regular(tmp_path / f"{name}.gulfo")
+        with gulfo.open(tmp_path / f"{name}.gulfo", "a") as f:
+            if facets:
+                f.attrs["facets"] = facets
+            dims = [{"name": "run", "long_name": "Run", "labels": [{"value": 2, "label": "Two"}]}, "year"]
+            f["depth"].attrs = {**f["depth"].attrs, "dimensions": dims, "style": {"type": "ramp", "stops": [[0, "#000000"], [10, "#ffffff"]]}}
+        with gulfo.open(tmp_path / f"{name}.gulfo") as f:
+            assert f["depth"].attrs["dimensions"] == dims and f["depth"].attrs["units"] == "m"
+    declared = [{"name": "variable", "long_name": "Variable", "labels": [{"value": "stage", "label": "Water level"}]}]
+    gulfo.write_library(tmp_path, facets=declared)
+    lib = gulfo.open_library(tmp_path)
+    assert lib.data["facets"] == [*declared, {"name": "period"}, {"name": "model"}]
+    assert list(lib.data).index("facets") < list(lib.data).index("grids")
+    rec = lib.dataset("a.gulfo")
+    assert rec["attrs"]["facets"] == {"variable": "stage", "period": "annual"}
+    depth = rec["arrays"]["depth"]
+    assert depth["attrs"]["dimensions"][0]["long_name"] == "Run" and depth["attrs"]["style"]["type"] == "ramp"
+    assert "attrs" not in depth["axes"][0]
+    gulfo.write_library(tmp_path)  # keeps the declarations of the library it replaces
+    assert gulfo.open_library(tmp_path).data["facets"][0] == declared[0]
+    (tmp_path / "a.gulfo").unlink()
+    (tmp_path / "b.gulfo").unlink()
+    gulfo.write_library(tmp_path, facets=[])
+    assert "facets" not in gulfo.open_library(tmp_path).data
+    with pytest.raises(ValueError, match="declared twice"):
+        gulfo.build_library(tmp_path, facets=[{"name": "x"}, {"name": "x"}])
+
+
 def test_cell_lookups_read_few_columns(tmp_path, grid_file):
     """Reads by cell ids or bbox decode only the cells-table columns they need, and agree
     with whole reads and with the whole table."""
@@ -730,6 +762,80 @@ def test_http(http_dir, grid_file):
             assert member_requests(c) < small
     with pytest.raises(ValueError):
         gulfo.open_collection(url + "c.gulfoc", reader_options={"tial": 1})
+
+
+def _urllib_fetch(calls):
+    """A ``fetch`` reader option on urllib, making each batch's requests concurrently."""
+    import concurrent.futures
+    import urllib.error
+    import urllib.request
+
+    def one(req):
+        url, rng = req
+        r = urllib.request.Request(url, headers={"Range": rng} if rng else {})
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, resp.headers.get("Content-Range"), resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, None, b""
+        except OSError as e:
+            return e
+
+    def fetch(batch):
+        calls.append(batch)
+        with concurrent.futures.ThreadPoolExecutor(8) as ex:
+            return list(ex.map(one, batch))
+
+    return fetch
+
+
+def test_http_fetch(http_dir, grid_file):
+    """``fetch`` hands requests to another client: files, grids and libraries read the same."""
+    d, url, log = http_dir
+    _build_regular(d / "r.gulfo")
+    calls = []
+    fetch = _urllib_fetch(calls)
+    opts = {"fetch": fetch, "tail": 64, "gap": 0, "cache": 0}
+    with gulfo_reference.open(d / "r.gulfo") as fa, gulfo.open(url + "r.gulfo", reader_options=opts) as fb:
+        _compare_ref(fa, fb)
+    assert calls[0] == [(url + "r.gulfo", "bytes=-64")]
+    assert any(len(b) > 1 for b in calls)  # a read's ranges come in one batch
+    assert sum(map(len, calls)) == len(log)  # every request went through fetch
+    with pytest.raises(FileNotFoundError):
+        gulfo.open(url + "missing.gulfo", reader_options=opts)
+
+    # grids and libraries at URLs take reader options of their own
+    (d / "lib").mkdir()
+    shutil.copy(grid_file, d / "lib" / "g.gulfo")
+    fp = gulfo.open(grid_file).grid.fingerprint
+    (d / "lib" / "gulfo-library.json").write_text(json.dumps({"gulfo_library": 1, "grids": [{"fingerprint": fp, "href": "g.gulfo"}]}), encoding="utf-8")
+    _build_irregular(d / "m0.gulfo", grid_file, "reference")
+    calls.clear()
+    grids = gulfo.Grids(url + "lib/", reader_options={"fetch": fetch})
+    with gulfo.open(url + "m0.gulfo", grids=grids, reader_options={"fetch": fetch}) as f:
+        _same(f["v"].read().data, _ref_read(d / "m0.gulfo", "v", grid_file))
+    urls = {u for b in calls for u, _ in b}
+    assert {url + "lib/gulfo-library.json", url + "lib/g.gulfo", url + "m0.gulfo"} <= urls
+
+    # errors: returned per request, raised for the batch, or a malformed answer
+    class Down(Exception):
+        pass
+
+    def returns(batch):
+        return [Down("no route") for _ in batch]
+
+    def raises(batch):
+        raise Down("unplugged")
+
+    for f in (returns, raises):
+        with pytest.raises(Down):
+            gulfo.open(url + "r.gulfo", reader_options={"fetch": f})
+    with pytest.raises(ValueError, match="0 responses to 1 requests"):
+        gulfo.open(url + "r.gulfo", reader_options={"fetch": lambda b: []})
+    with pytest.raises(TypeError, match="content_range"):
+        gulfo.open(url + "r.gulfo", reader_options={"fetch": lambda b: [(206, None, "text")]})
+    with pytest.raises(TypeError, match="callable"):
+        gulfo.open(url + "r.gulfo", reader_options={"fetch": 1})
 
 
 def test_io_stats_local(tmp_path):
