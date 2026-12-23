@@ -441,6 +441,7 @@ def test_project_broadcast_overviews(tmp_path):
     gulfo.write_crosswalk(d / "zxo.gulfo", d / "p.gulfo", d / "zones.gulfo", chunks=(128, 128))
     zv = RNG.random((2, 4)) * 10
     zv[1, 2] = np.nan
+    zv[0, 1] = -0.0
     with gulfo.open(d / "zones.gulfo") as zf, gulfo.create(d / "z.gulfo", grid_file=zf) as f:
         f.create_array("zv", "float64", chunks=(1, 4), fill_value=float("nan")).append({"s": ["a", "b"]}, zv)
     gulfo.write_library(d)
@@ -464,6 +465,15 @@ outputs:
                 # masked pixels are missing in the analysis
                 np.testing.assert_allclose(full[:, mask], xw.project(zv, method, reverse=True)[:, mask], rtol=1e-12,
                                            equal_nan=True, err_msg=method)
+                # each pixel folds one value, so the bits are those of a one-pair fold
+                zone = xw.project(np.arange(4.0), "max", reverse=True)
+                has = mask & ~np.isnan(zone)
+                v = zv[:, zone[has].astype(int)]
+                pixels = np.bincount(zone[has].astype(int), minlength=4)
+                want = {"mean": (0.0 + 100.0 * v) / 100.0, "sum": 0.0 + (1.0 / pixels[zone[has].astype(int)]) * v,
+                        "mode": np.where(v == 0, 0.0, v)}.get(method)
+                if want is not None:
+                    assert full[:, has].tobytes() == want.tobytes(), method
                 assert r.is_exact(2, prefer="speed")
                 reads[xwf] = [full]
                 for level in (1, 2):

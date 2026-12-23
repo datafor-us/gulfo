@@ -648,7 +648,7 @@ impl Acc {
     }
 }
 
-fn int_or_bool(v: Vec<i64>, dtype: DType) -> Arr {
+pub(super) fn int_or_bool(v: Vec<i64>, dtype: DType) -> Arr {
     if dtype == DType::Bool { Arr::Bool(v.into_iter().map(|x| x != 0).collect()) } else { Arr::Int(v) }
 }
 

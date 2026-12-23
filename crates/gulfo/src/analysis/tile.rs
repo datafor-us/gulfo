@@ -27,6 +27,8 @@ pub(super) enum Prep<'a> {
     },
     /// Values computed for the whole region.
     Whole(Col),
+    /// A broadcast, spread from its zones a tile at a time.
+    Spread(super::project::Spread),
     /// The source's values, missing where `keep` (a flag per spatial position) is false.
     Masked {
         src: Box<Prep<'a>>,
@@ -152,6 +154,7 @@ impl Prep<'_> {
                 })
             }
             Prep::Whole(c) => Ok(c.slice(r)),
+            Prep::Spread(s) => Ok(s.range(r)),
             Prep::Masked { src, keep } => {
                 let s = r.start;
                 Ok(mask(src.tile(r)?, keep, s))

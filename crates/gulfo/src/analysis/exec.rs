@@ -217,7 +217,10 @@ impl Analysis {
                 label: &node.label,
             },
             NodeOp::Reduce { .. } => Prep::Whole(super::reduce::eval(self, n, r, level)?.col),
-            NodeOp::Project { .. } => Prep::Whole(super::project::eval(self, n, r, level)?.col),
+            NodeOp::Project { .. } => match super::project::prepare(self, n, r, level)? {
+                Some(s) => Prep::Spread(s),
+                None => Prep::Whole(super::project::eval(self, n, r, level)?.col),
+            },
         })
     }
 
