@@ -1,5 +1,6 @@
 //! Evaluating a block tile by tile (ANALYSIS §9.1). A node is first *prepared* for a block's
-//! region: inputs are read and decoded, reductions and projections computed. Its values are
+//! region: inputs are read and decoded, reductions and projections computed (a broadcast
+//! keeps one value per zone and spreads it onto each tile). Its values are
 //! then produced a tile (a run of a few thousand elements in row-major order) at a time, each
 //! from its sources' tiles, so the intermediate values of a calculation stay in a core's
 //! cache instead of crossing memory once per operation.

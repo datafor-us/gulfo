@@ -220,12 +220,12 @@ Remote files are read-only. Don't compact a file in place while it is being serv
 | Operation | Local | HTTP (requests) |
 |---|---|---|
 | raster: write, with overviews | 1.5 s | |
-| raster: write one year per session, then compact | 1.5 + 1.2 s | |
+| raster: write one year per session, then compact | 1.3 + 1.2 s | |
 | raster: read the whole array | 0.10 s | 0.21 s (4) |
 | raster: read one year | 0.03 s | 0.13 s (4) |
 | raster: 256×256 window, all years | 0.01 s | 0.05 s (2) |
-| daily: build and write the grid | 6.4 s | |
-| daily: write, with overviews | 3.4 s | |
+| daily: build and write the grid | 5.6 s | |
+| daily: write, with overviews | 2.8 s | |
 | daily: cell geometries, level 0 | 0.08 s | 0.14 s (2) |
 | daily: one cell, all runs and days | 0.01 s | 0.10 s (20) |
 | daily: one day, all cells and runs | 0.01 s | 0.08 s (2) |
