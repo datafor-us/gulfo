@@ -641,6 +641,7 @@ impl<'a> SharedOut<'a> {
     ///
     /// # Safety
     /// No other thread may write any of the positions `dpos` while the output is shared.
+    #[cfg(feature = "analysis")]
     pub(crate) unsafe fn write_run(&self, src: &Data, box_shape: &[usize], start: usize, dpos: &[Vec<usize>]) -> Result<()> {
         if src.dtype() != self.dtype {
             return Err(value_err("dtype mismatch"));
@@ -661,6 +662,7 @@ impl<'a> SharedOut<'a> {
 ///
 /// # Safety
 /// `dst` holds `dst_shape` elements and no other thread writes the positions `dpos`.
+#[cfg(feature = "analysis")]
 unsafe fn write_run_raw<T: Copy>(src: &[T], box_shape: &[usize], start: usize, dst: *mut T, dst_shape: &[usize], dpos: &[Vec<usize>]) {
     let nd = box_shape.len();
     if src.is_empty() {
@@ -1240,6 +1242,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "analysis")]
     fn runs_written_to_a_box() {
         // a 2x3 box at rows [3, 1] and columns [0, 2, 3] (not a run) of a 4x4 array, and at
         // columns [1, 2, 3] (a run); written in two parts that split a row

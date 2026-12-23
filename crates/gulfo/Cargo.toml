@@ -39,3 +39,11 @@ required-features = ["analysis"]
 [[test]]
 name = "analysis_memory"
 required-features = ["analysis"]
+
+[[test]]
+name = "analysis_profile"
+required-features = ["analysis"]
+
+[[test]]
+name = "analysis_tiles"
+required-features = ["analysis"]
