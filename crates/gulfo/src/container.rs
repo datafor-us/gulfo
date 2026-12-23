@@ -384,7 +384,21 @@ pub fn zstd_decompress_max(b: &[u8], max: usize) -> Result<Vec<u8>> {
         Ok(Some(n)) => n as usize,
         _ => 0,
     };
-    let mut out = Vec::with_capacity(hint);
+    if hint > 0 {
+        // the frame gives its size: decode it in one call into the output, with this
+        // thread's context
+        thread_local! {
+            static DCTX: std::cell::RefCell<zstd::zstd_safe::DCtx<'static>> = std::cell::RefCell::new(zstd::zstd_safe::DCtx::create());
+        }
+        let mut out = Vec::with_capacity(hint);
+        DCTX.with(|d| d.borrow_mut().decompress(&mut out, b))
+            .map_err(|e| format_err(format!("zstd: {}", zstd::zstd_safe::get_error_name(e))))?;
+        if out.len() != hint {
+            bail!("zstd frame holds {} bytes, expected {hint}", out.len());
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::new();
     let dec = zstd::stream::read::Decoder::with_buffer(b).map_err(|e| format_err(format!("zstd: {e}")))?.single_frame();
     dec.take(max as u64 + 1).read_to_end(&mut out).map_err(|e| format_err(format!("zstd: {e}")))?;
     if out.len() > max {
