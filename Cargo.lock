@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "pco",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-browse"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gulfo",
  "serde_json",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-c"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gulfo",
  "serde_json",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-py"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gulfo",
  "gulfo-browse",

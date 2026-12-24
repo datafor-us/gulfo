@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.0](https://github.com/datafor-us/gulfo/compare/v0.2.0...v0.3.0) (2026-12-24)
+
+
+### Features
+
+* add gulfo-browse, selection logic for browsing interfaces (display metadata, library facets, choices, default symbology, overview levels) ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+* add the Gulfo QGIS plugin ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+* analysis outputs inherit their inputs' labels and defaults ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+* dimension tools, library templates offered along a dimension of any dataset, named by a template label ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+* proxies for HTTP reads, a swappable HTTP transport (the fetch reader option), and dataset listings for browsing ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+* spread aggregates, reduce along a dimension, values and after parameters ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+* stretch percentiles, parameter titles and descriptions, and categorical array parameters ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+
+
+### Bug Fixes
+
+* bump gulfo-browse in Cargo.lock to 0.2.0 ([e179da2](https://github.com/datafor-us/gulfo/commit/e179da2b7db7894e3081a9a5847c3cdffc60975f))
+* library records of collections carry their arrays' attrs ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+* open files smaller than the tail read from servers that refuse long suffixes ([b8dba6a](https://github.com/datafor-us/gulfo/commit/b8dba6ab7baf2029326f2edb0c3ec1bbcadde317))
+* read and write text files as UTF-8 on every platform ([0429e2b](https://github.com/datafor-us/gulfo/commit/0429e2b6f79d508836252778b1b4fc34bc361da9))
+
 ## [0.2.0](https://github.com/datafor-us/gulfo/compare/v0.1.1...v0.2.0) (2026-12-23)
 
 
