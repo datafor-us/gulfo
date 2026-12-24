@@ -11,7 +11,7 @@ pub fn cell_sizes(grid: &Grid, levels: usize) -> gulfo::Result<Vec<f64>> {
             let w = (t[0] * t[0] + t[3] * t[3]).sqrt().max((t[1] * t[1] + t[4] * t[4]).sqrt());
             Ok((0..=levels).map(|k| w * f64::from(1u32 << k.min(31))).collect())
         }
-        Grid::Irregular(g) => (0..=levels.min(g.levels().saturating_sub(1)))
+        Grid::Irregular(g) => (0..=levels.min(g.levels()))
             .map(|k| {
                 let a = g.area(k)?;
                 let n = a.iter().filter(|x| **x > 0.0).count().max(1);
@@ -41,5 +41,15 @@ mod tests {
         assert_eq!(level_for(&s, 39.0, 1.0), 1);
         assert_eq!(level_for(&s, 1000.0, 1.0), 3);
         assert_eq!(level_for(&s, 10.0, 4.0), 2);
+    }
+
+    #[test]
+    fn sizes_cover_every_level() {
+        let topo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../conformance/files/topo.grid.gulfo");
+        let g = gulfo::File::open(topo, &gulfo::Grids::none()).unwrap().grid.clone();
+        assert!(g.levels() > 0);
+        let s = cell_sizes(&g, g.levels()).unwrap();
+        assert_eq!(s.len(), g.levels() + 1);
+        assert!(s.windows(2).all(|w| w[0] < w[1]), "{s:?}");
     }
 }

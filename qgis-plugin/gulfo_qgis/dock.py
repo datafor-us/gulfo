@@ -26,6 +26,7 @@ try:  # Qt 6
 except ImportError:  # Qt 5 (QGIS LTR)
     from qgis.PyQt.QtWidgets import QActionGroup
 from qgis.PyQt.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -49,6 +50,10 @@ from . import layers, loader, source
 
 DEBOUNCE_MS = 150
 SLIDER_MIN_OPTIONS = 6
+
+
+# what "Copy Map URL" offers, with their keys in a state's ``maps``
+MAP_URLS = [("WMS", "wms"), ("XYZ Tiles", "xyz"), ("TileJSON", "tilejson"), ("Image (PNG)", "image")]
 
 
 class DataPane(QgsDockWidget):
@@ -96,6 +101,14 @@ class DataPane(QgsDockWidget):
         self.analysis_button.setToolTip("Write an analysis of this source, or edit this layer's")
         self.analysis_button.clicked.connect(self.edit_analysis)
         buttons.addWidget(self.analysis_button)
+        self.url_button = QToolButton()
+        self.url_button.setText("Copy Map URL")
+        self.url_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.url_button)
+        for name, key in MAP_URLS:
+            menu.addAction(name).triggered.connect(lambda _on, k=key: self.copy_url(k))
+        self.url_button.setMenu(menu)
+        buttons.addWidget(self.url_button)
         outer.addLayout(buttons)
         outer.addStretch(1)
 
@@ -145,6 +158,7 @@ class DataPane(QgsDockWidget):
             enabled = self.layer is not None
             for w in (self.symbology, self.add_button):
                 w.setEnabled(enabled)
+            self._offer_urls(None)
             self.badge.clear()
             if not enabled:
                 self._clear()
@@ -166,6 +180,7 @@ class DataPane(QgsDockWidget):
                 self._signature = sig
             self.symbology.setChecked(layers.update_symbology(self.layer))
             self._update_badge(spec, st)
+            self._offer_urls(st)
             if st.get("error"):
                 self.show_error(st["error"])
         except Exception as e:  # noqa: BLE001 - shown to the user
@@ -386,7 +401,8 @@ class DataPane(QgsDockWidget):
         if on:
             from . import symbology
 
-            symbology.apply(self.layer, layers.state_of(self.layer)["style"])
+            st = layers.state_of(self.layer)
+            symbology.apply(self.layer, st["style"], st["display"])
 
     def _loading(self, layer):
         """The spec being loaded for ``layer``, if a load is in flight."""
@@ -483,6 +499,23 @@ class DataPane(QgsDockWidget):
                 self.set_layer(layer)
 
         loader.load(f"Loading {self.layer.name()}", self._base(), done, layers.update_symbology(self.layer), self._view())
+
+    def _offer_urls(self, st):
+        """Offer the URLs of maps of the state ``st``, if a Gulfo server draws them."""
+        self._urls = (st or {}).get("maps") or {}
+        self.url_button.setEnabled(bool(self._urls))
+        self.url_button.setToolTip(
+            "Copy a URL that shows this selection in other map software, drawn by the Gulfo server"
+            if self._urls
+            else "Only for library data that a Gulfo server serves"
+        )
+
+    def copy_url(self, kind):
+        """Copy the URL of ``kind`` (``MAP_URLS``) of the selection shown."""
+        self.apply_pending()
+        url = self._urls.get(kind)
+        if url:
+            QApplication.clipboard().setText(url)
 
     def edit_analysis(self):
         from .analysis import AnalysisDialog

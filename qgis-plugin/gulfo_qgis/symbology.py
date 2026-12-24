@@ -16,6 +16,7 @@ import numpy as np
 from qgis.core import (
     Qgis,
     QgsCategorizedSymbolRenderer,
+    QgsColorRampLegendNodeSettings,
     QgsColorRampShader,
     QgsFeatureRequest,
     QgsFillSymbol,
@@ -65,8 +66,21 @@ def _ramp_color(stops, v):
     return stops[-1][1]
 
 
-def _fmt(v) -> str:
+def _fmt(v, display=None) -> str:
+    """A stored value as text, in the units ``display`` shows it in."""
+    d = display or {}
+    scale, decimals = d.get("scale", 1), d.get("decimals")
+    if scale != 1:
+        v = float(v) * scale
+    if decimals is not None:
+        return f"{v:.{decimals}f}"
     return f"{v:g}" if isinstance(v, float) else str(v)
+
+
+def _suffix(display) -> str:
+    """The units after a label, where they aren't those of the layer's values."""
+    d = display or {}
+    return f" {d['units']}" if d.get("scale", 1) != 1 and d.get("units") else ""
 
 
 def _viridis():
@@ -124,8 +138,9 @@ def _finite(v, default):
     return v if math.isfinite(v) else default
 
 
-def apply(layer, style: dict) -> None:
-    """Give ``layer`` (a Gulfo raster or vector layer) the renderer for ``style``."""
+def apply(layer, style: dict, display: dict | None = None) -> None:
+    """Give ``layer`` (a Gulfo raster or vector layer) the renderer for ``style``, its labels
+    in the units of ``display`` (the state's: ``units``, ``scale``, ``decimals``)."""
     if style.get("warning"):
         QgsMessageLog.logMessage(f"{layer.name()}: {style['warning']}", "Gulfo", Qgis.MessageLevel.Warning)
     kind = style.get("kind")
@@ -144,13 +159,13 @@ def apply(layer, style: dict) -> None:
         style = {"kind": "ramp", "stops": stops, "clip": False, "opacity": style.get("opacity", 1.0)}
         kind = "ramp"
     if isinstance(layer, QgsRasterLayer):
-        _raster(layer, kind, style)
+        _raster(layer, kind, style, display)
     else:
-        _vector(layer, kind, style)
+        _vector(layer, kind, style, display)
     layer.triggerRepaint()
 
 
-def _raster(layer, kind, style):
+def _raster(layer, kind, style, display):
     p = layer.dataProvider()
     if kind == "categories":
         classes = [QgsPalettedRasterRenderer.Class(float(c["value"]), _color(c["color"]), c["label"]) for c in style["classes"]]
@@ -160,7 +175,12 @@ def _raster(layer, kind, style):
         if kind == "ramp":
             stops = style["stops"]
             shader.setColorRampType(QgsColorRampShader.Type.Interpolated)
-            items = [QgsColorRampShader.ColorRampItem(float(v), _color(c), _fmt(v)) for v, c in stops]
+            items = [QgsColorRampShader.ColorRampItem(float(v), _color(c), _fmt(v, display) + _suffix(display)) for v, c in stops]
+            if (display or {}).get("scale", 1) != 1:
+                # a continuous legend shows the values stored, not the items' labels
+                legend = QgsColorRampLegendNodeSettings(shader.legendSettings())
+                legend.setUseContinuousLegend(False)
+                shader.setLegendSettings(legend)
             shader.setClip(bool(style.get("clip")))
             lo, hi = stops[0][0], stops[-1][0]
         else:
@@ -191,7 +211,7 @@ def _symbol(rgba):
     return s
 
 
-def _vector(layer, kind, style):
+def _vector(layer, kind, style, display):
     if kind == "categories":
         cats = [QgsRendererCategory(c["value"], _symbol(c["color"]), c["label"]) for c in style["classes"]]
         r = QgsCategorizedSymbolRenderer(FIELD, cats)
@@ -205,7 +225,8 @@ def _vector(layer, kind, style):
             a, b = edges[i], edges[i + 1]
             ra = -1.7976931348623157e308 if i == 0 and not style.get("clip") else a
             rb = 1.7976931348623157e308 if i == n - 1 and not style.get("clip") else b
-            ranges.append(QgsRendererRange(ra, rb, _symbol(_ramp_color(stops, (a + b) / 2)), f"{_fmt(a)} – {_fmt(b)}"))
+            label = f"{_fmt(a, display)} – {_fmt(b, display)}{_suffix(display)}"
+            ranges.append(QgsRendererRange(ra, rb, _symbol(_ramp_color(stops, (a + b) / 2)), label))
         r = QgsGraduatedSymbolRenderer(FIELD, ranges)
     else:
         b, cols, labels = style["breaks"], style["colors"], style["labels"]

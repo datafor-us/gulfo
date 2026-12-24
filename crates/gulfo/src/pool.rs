@@ -39,6 +39,11 @@ pub fn with_deadline<R>(deadline: Option<Instant>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The deadline of `with_deadline`, for threads of a caller's own to take on.
+pub fn deadline() -> Option<Instant> {
+    DEADLINE.get()
+}
+
 /// `Error::Timeout` once the deadline of `with_deadline` has passed.
 pub fn check_deadline() -> Result<()> {
     match DEADLINE.get() {
@@ -76,7 +81,7 @@ pub(crate) fn ordered<T: Send, R: Send>(
             sink(f(item)?)
         });
     }
-    let deadline = DEADLINE.get();
+    let (deadline, keeps) = (DEADLINE.get(), crate::cache::keeps());
     let ahead = ahead.max(1);
     let (tx_job, rx_job) = mpsc::channel::<(usize, T)>();
     let rx_job = Mutex::new(rx_job);
@@ -87,6 +92,7 @@ pub(crate) fn ordered<T: Send, R: Send>(
             s.spawn(move || {
                 IN_POOL.set(true);
                 DEADLINE.set(deadline);
+                crate::cache::set_keeps(keeps);
                 loop {
                     let job = rx_job.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((i, item)) = job else { return };

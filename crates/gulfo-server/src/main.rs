@@ -35,6 +35,9 @@ enum Command {
         /// The most elements one read may select.
         #[arg(long, default_value_t = 1 << 24)]
         max_elements: usize,
+        /// The most values one download (CSV, GeoTIFF and so on) may hold.
+        #[arg(long, default_value_t = 1 << 27)]
+        max_download: usize,
         /// The largest request body, in bytes.
         #[arg(long, default_value_t = 1 << 20)]
         max_body: usize,
@@ -50,6 +53,23 @@ enum Command {
         /// Bytes of decoded chunks kept for later reads (0: none).
         #[arg(long, default_value_t = 1 << 30)]
         chunk_cache: u64,
+        /// Bytes of images, grid geometry and so on kept to draw maps with.
+        #[arg(long, default_value_t = 512 << 20)]
+        map_cache: u64,
+        /// Bytes of downloads made as files (GeoTIFF, Parquet, Gulfo) kept on disk.
+        #[arg(long, default_value_t = 10 << 30)]
+        download_cache: u64,
+        /// Seconds such a file is kept after it was last asked for.
+        #[arg(long, default_value_t = 3600.0)]
+        download_keep: f64,
+        /// The directory for temporary files, downloads among them (default: the system's,
+        /// which on some systems is in memory).
+        #[arg(long)]
+        temp_dir: Option<std::path::PathBuf>,
+        /// The URL clients reach the server at, such as https://example.org/gulfo/, for the
+        /// map service documents that hold URLs (default: taken from each request).
+        #[arg(long)]
+        public_url: Option<String>,
         /// Seconds between looks for changed files (0: never; SIGHUP still reloads on
         /// Unix). Default: 5 for a directory, 60 for a URL root.
         #[arg(long)]
@@ -70,11 +90,17 @@ async fn main() {
         no_files,
         cors_origins,
         max_elements,
+        max_download,
         max_body,
         timeout,
         concurrency,
         analysis_cache,
         chunk_cache,
+        map_cache,
+        download_cache,
+        download_keep,
+        temp_dir,
+        public_url,
         watch,
         max_age,
     } = Cli::parse().command;
@@ -84,12 +110,18 @@ async fn main() {
     cfg.files = !no_files;
     cfg.cors_origins = cors_origins;
     cfg.max_elements = max_elements;
+    cfg.max_download = max_download;
     cfg.max_body = max_body;
     cfg.timeout = Duration::from_secs_f64(timeout.max(0.001));
     cfg.analysis_cache = analysis_cache;
     let watch = watch.unwrap_or(if gulfo::is_url(&cfg.root) { 60.0 } else { 5.0 });
     cfg.watch = Duration::from_secs_f64(watch.max(0.0));
     cfg.max_age = max_age;
+    cfg.map_cache = map_cache;
+    cfg.download_cache = download_cache;
+    cfg.download_keep = Duration::from_secs_f64(download_keep.max(0.0));
+    cfg.temp_dir = temp_dir;
+    cfg.public_url = public_url;
     if let Some(c) = concurrency {
         cfg.concurrency = c;
     }

@@ -112,6 +112,13 @@ impl Default for Pipeline {
 }
 
 impl Pipeline {
+    /// Whether a part of what it stores is decoded in much less time and memory than all of it
+    /// (`decode_running_pcodec`).
+    pub(crate) fn streams(&self) -> bool {
+        let one = matches!(self.filters.as_slice(), [Step::Delta { .. } | Step::Xor { .. }]);
+        one && matches!(self.serializer, Step::Pcodec { .. }) && self.compressors.is_empty()
+    }
+
     pub fn from_json(v: &Value) -> Result<Pipeline> {
         let steps = v.as_array().ok_or_else(|| format_err(format!("bad pipeline {v}")))?;
         let steps: Vec<Step> = steps.iter().map(Step::from_json).collect::<Result<_>>()?;
@@ -272,9 +279,7 @@ const STAGE: usize = 16 * 1024;
 /// the filter's axis is kept, and only the region's values are written out. Decoding stops
 /// after the last value the region needs. None for other pipelines.
 fn decode_running_pcodec(b: &[u8], p: &Pipeline, dtype: DType, shape: &[usize], region: &[(usize, usize)]) -> Result<Option<Data>> {
-    let ([Step::Delta { axis } | Step::Xor { axis }], Step::Pcodec { .. }, []) =
-        (p.filters.as_slice(), &p.serializer, p.compressors.as_slice())
-    else {
+    let ([Step::Delta { axis } | Step::Xor { axis }], true) = (p.filters.as_slice(), p.streams()) else {
         return Ok(None);
     };
     check_axis(*axis, shape)?;

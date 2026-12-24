@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
-use crate::array::Axis;
+use crate::array::{Axis, Decimals};
 use crate::container::{IoStats, VERSION, Writer, dumps, read_manifest, read_record};
 use crate::data::{DType, Data, NdArray, Scalar};
 use crate::error::{Error, Result, format_err, value_err};
@@ -399,6 +399,12 @@ impl Collection {
         let f = Arc::new(f);
         *slot = Some(f.clone());
         Ok(f)
+    }
+
+    /// How the overviews of array `name` are rounded, in the member of its first entry.
+    pub fn overview_decimals(&self, name: &str) -> Result<Decimals> {
+        let Some(&m) = self.array(name).and_then(|a| a.member.first()) else { return Ok(Decimals::Auto) };
+        Ok(self.member_file(m)?.array(name).map_or(Decimals::Auto, |a| a.overview_decimals()))
     }
 
     /// Read the cross product of positions `idx` (entries, named axes, spatial) of array

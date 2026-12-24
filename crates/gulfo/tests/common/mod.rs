@@ -97,7 +97,7 @@ pub fn table(columns: Vec<Column>) -> Table {
 // --- writing, as in the Python script ------------------------------------------------------------
 
 pub fn write_regular(p: &Path, stream: bool) {
-    let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, 3000.0, 0.0, -10.0], (300, 200), Some(mask()), None).unwrap();
+    let g = RegularGrid::new("EPSG:32615", [10.0, 0.0, 0.0, 0.0, -10.0, 3000.0], (300, 200), Some(mask()), None).unwrap();
     let mut f = File::create(p, NewGrid::Regular(g), json!({"title": "t"}), stream).unwrap();
     f.create_array(
         "v",

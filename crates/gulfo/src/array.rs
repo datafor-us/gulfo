@@ -1517,23 +1517,53 @@ impl Array {
             return Err(value_err("wrong number of chunk coordinates"));
         }
         let (base, slices, constant) = self.records(coords, level)?;
-        if let Some(k) = self.cache_key(coords, level, base, &slices) {
-            return Ok((*cache::cached(k, || self.whole_fetched(coords, level, base, &slices))?).clone());
+        if let Some(k) = self.cache_key(coords, level, base, &slices)
+            && let Some(a) = self.kept(k, false, coords, level, base, &slices)?
+        {
+            return Ok((*a).clone());
         }
         self.assemble(coords, level, base, &slices, constant)
     }
 
     /// The chunk's key in the decoded-chunk cache, when the cache is on and the chunk has
-    /// records; None when it isn't to be cached.
+    /// records; None when it isn't to be cached, as when it's too large to be.
     fn cache_key(&self, coords: &[usize], level: usize, base: Option<Ref>, slices: &[SliceRef]) -> Option<cache::Key> {
         let file = self.cache_tag.filter(|_| self.writer.is_none() && (base.is_some() || !slices.is_empty()))?;
-        cache::enabled().then(|| cache::Key {
+        let bytes = self.chunk_shape(coords, level).iter().product::<usize>() * self.dtype.size();
+        cache::fits(bytes as u64).then(|| cache::Key {
             file,
             array: self.id,
             level,
             coords: coords.to_vec(),
             records: item_refs(base, slices).collect(),
         })
+    }
+
+    /// The whole chunk from the cache, which keeps it if it wasn't there; None when the part
+    /// that's needed is to be read alone.
+    fn kept(
+        &self,
+        k: cache::Key,
+        small: bool,
+        coords: &[usize],
+        level: usize,
+        base: Option<Ref>,
+        slices: &[SliceRef],
+    ) -> Result<Option<Arc<NdArray>>> {
+        Ok(match cache::way(k, small) {
+            cache::Way::Hit(a) => Some(a),
+            cache::Way::Whole(k) => Some(cache::share(k, || self.whole_fetched(coords, level, base, slices))?),
+            cache::Way::Part => None,
+        })
+    }
+
+    /// Whether `region` of a chunk takes much less work to decode than all of it: it's small,
+    /// and the array's chunks are of the kind that is decoded in part. That's told by the first
+    /// pipeline, which most have, as finding out a chunk's own means reading it.
+    fn small(&self, coords: &[usize], level: usize, region: &[(usize, usize)]) -> bool {
+        let n: usize = self.chunk_shape(coords, level).iter().product();
+        let part: usize = region.iter().map(|r| r.1 - r.0).product();
+        part.saturating_mul(8) < n && self.pipelines.as_ref().and_then(|p| p.first()).is_some_and(Pipeline::streams)
     }
 
     /// The whole chunk, assembled from its records in `src`.
@@ -1695,8 +1725,9 @@ impl Array {
             region.push((lo % c, hi % c + 1));
         }
         let (base, slices, constant) = self.records(&coords, level)?;
-        if let Some(k) = self.cache_key(&coords, level, base, &slices) {
-            let a = cache::cached(k, || self.whole_fetched(&coords, level, base, &slices))?;
+        if let Some(k) = self.cache_key(&coords, level, base, &slices)
+            && let Some(a) = self.kept(k, self.small(&coords, level, &region), &coords, level, base, &slices)?
+        {
             let start: Vec<usize> = region.iter().map(|r| r.0).collect();
             let shape: Vec<usize> = region.iter().map(|r| r.1 - r.0).collect();
             return Ok(Some(if shape == a.shape { (*a).clone() } else { a.extract(&start, &shape)? }));
@@ -1791,12 +1822,10 @@ impl Array {
             at: Vec<usize>,
             /// Records read ahead (remote sources): the chunk's, then its slices'.
             pre: Option<Vec<Vec<u8>>>,
-            /// With the decoded-chunk cache on: the chunk's key, and the chunk if it was there.
-            key: Option<cache::Key>,
-            hit: Option<Arc<NdArray>>,
+            way: cache::Way,
         }
         let decode = |it: Item| {
-            let Item { coords, base, slices, constant, at, pre, key, hit } = it;
+            let Item { coords, base, slices, constant, at, pre, way } = it;
             let region: Vec<(usize, usize)> = (0..nd).map(|a| per_axis[a][at[a]].3).collect();
             let outpos: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].1.clone()).collect();
             let fetched = pre.map(|got| Fetched { got: item_refs(base, &slices).zip(got).collect(), inner: &*self.src });
@@ -1804,16 +1833,13 @@ impl Array {
                 Some(f) => f,
                 None => &*self.src,
             };
-            if hit.is_some() || key.is_some() {
-                // the whole chunk, kept; positions are relative to it rather than the box
-                let whole = match (hit, key) {
-                    (Some(a), _) => a,
-                    (None, k) => {
-                        let a = Arc::new(self.whole(src, &coords, level, base, &slices)?);
-                        cache::put(k.unwrap(), a.clone());
-                        a
-                    }
-                };
+            let whole = match way {
+                cache::Way::Hit(a) => Some(a),
+                cache::Way::Whole(k) => Some(cache::share(k, || self.whole(src, &coords, level, base, &slices))?),
+                cache::Way::Part => None,
+            };
+            if let Some(whole) = whole {
+                // positions are relative to the chunk rather than the box
                 let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].2.iter().map(|p| p + region[a].0).collect()).collect();
                 // SAFETY: each chunk is one item, and chunks' positions in `out` are disjoint
                 return unsafe { shared.scatter(&whole, &local, &outpos) };
@@ -1850,11 +1876,15 @@ impl Array {
                     let coords: Vec<usize> = (0..nd).map(|a| per_axis[a][odo[a]].0).collect();
                     let (base, slices, constant) = self.records(&coords, level)?;
                     let empty = base.is_none() && slices.is_empty();
-                    let key = self.cache_key(&coords, level, base, &slices);
-                    let hit = key.as_ref().and_then(cache::get);
-                    let key = if hit.is_some() { None } else { key };
-                    let item = Item { coords, base, slices, constant, at: odo.clone(), pre: None, key, hit };
-                    if remote && !empty && item.hit.is_none() {
+                    let way = match self.cache_key(&coords, level, base, &slices) {
+                        Some(k) => {
+                            let region: Vec<(usize, usize)> = (0..nd).map(|a| per_axis[a][odo[a]].3).collect();
+                            cache::way(k, self.small(&coords, level, &region))
+                        }
+                        None => cache::Way::Part,
+                    };
+                    let item = Item { coords, base, slices, constant, at: odo.clone(), pre: None, way };
+                    if remote && !empty && !matches!(item.way, cache::Way::Hit(_)) {
                         bytes += item_refs(base, &item.slices).map(|r| r.length).sum::<u64>();
                         batch.push(item);
                         if bytes >= cap {
@@ -1930,8 +1960,8 @@ impl Array {
     }
 
     /// Write a region at level 0. `axis_starts` gives the first position along named axes
-    /// (default 0); `window_origin` the first (row, col) of a regular grid (irregular grids
-    /// are written whole).
+    /// (default 0); `window_origin` the first (row, col) of a regular grid, or (cell, 0) of an
+    /// irregular one.
     pub fn write(&mut self, data: &NdArray, entry: usize, axis_starts: &[(&str, usize)], window_origin: (usize, usize)) -> Result<()> {
         self.write_view(data.view(), entry, axis_starts, window_origin)
     }
@@ -1963,7 +1993,7 @@ impl Array {
         start.extend(&a0);
         match &*self.grid {
             Grid::Regular(_) => start.extend([window_origin.0, window_origin.1]),
-            _ => start.push(0),
+            _ => start.push(window_origin.0),
         }
         let shape = self.shape(0);
         if start.iter().zip(data.shape).zip(&shape).any(|((s, n), m)| s + n > *m) {
@@ -2333,6 +2363,14 @@ impl Array {
             }
         }
         Ok(false)
+    }
+
+    /// How its overviews are rounded, to give another array the same.
+    pub fn overview_decimals(&self) -> Decimals {
+        match self.overview.get("decimals") {
+            None => Decimals::Auto,
+            Some(_) => self.decimals().map_or(Decimals::None, Decimals::Places),
+        }
     }
 
     fn decimals(&self) -> Option<i32> {

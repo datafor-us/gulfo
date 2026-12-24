@@ -33,7 +33,7 @@ program regular
     end do
   end do
 
-  call gulfo_create_regular(f, trim(path), 'EPSG:32615', [0d0, 10d0, 0d0, 3000d0, 0d0, -10d0], H, W, &
+  call gulfo_create_regular(f, trim(path), 'EPSG:32615', [10d0, 0d0, 0d0, 0d0, -10d0, 3000d0], H, W, &
                            mask=mask, attrs='{"title": "t"}', stream=stream)
   call gulfo_create_array(f, 'v', '{"dtype": "float32", "chunks": [1, 2, 64, 64], "overview": "mean",' // &
                          ' "axes": [{"name": "year", "values": [2020, 2030, 2040]}]}')

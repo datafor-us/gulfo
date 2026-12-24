@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     uint8_t *mask = malloc(H * W);
     for (long r = 0; r < H; r++)
         for (long c = 0; c < W; c++) mask[r * W + c] = !(r >= 250 && c >= 150) && (r * 3 + c) % 11 != 0;
-    double t[6] = {0, 10, 0, 3000, 0, -10};
+    double t[6] = {10, 0, 0, 0, -10, 3000};
     gulfo_file *f;
     check(gulfo_create_regular(path, "EPSG:32615", t, H, W, mask, -1, "{\"title\": \"t\"}", stream, &f), "create");
     check(gulfo_create_array(f, "v",

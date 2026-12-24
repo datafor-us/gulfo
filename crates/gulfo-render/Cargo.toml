@@ -1,0 +1,17 @@
+[package]
+name = "gulfo-render"
+description = "Draws Gulfo data as map images: styles, coordinate transforms, regular and irregular grids"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# without the defaults, so that it builds for browsers
+gulfo = { path = "../gulfo", default-features = false }
+serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
+proj4rs = { version = "0.3.1", default-features = false }
+crs-definitions = { version = "0.6", default-features = false, features = ["proj4"] }
+png = "0.18"

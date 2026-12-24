@@ -9,8 +9,8 @@ use gulfo::library::{cell_json, cmp_json};
 use gulfo::table::{ColType, Column, Table, Values};
 use serde_json::{Map, Value, json};
 
-/// What a cascade chose: the choices to show, the full selection (shown and determined
-/// values), the entry, and one position per axis.
+/// What a cascade chose: the choices to show (none from [`choose`]), the full selection
+/// (shown and determined values), the entry, and one position per axis.
 #[derive(Clone, Debug, Default)]
 pub struct Dims {
     pub choices: Vec<Value>,
@@ -173,6 +173,16 @@ fn columns(catalog: &Table, n_entries: usize) -> Vec<Column> {
     cols
 }
 
+/// The items of an array's `dimensions` attribute.
+fn listed(attrs: &Value) -> Vec<Item> {
+    attrs.get("dimensions").and_then(Value::as_array).map(|d| d.iter().filter_map(Item::parse).collect()).unwrap_or_default()
+}
+
+/// The label an array's attributes `attrs` give to value `v` of the dimension `name`.
+pub fn label(attrs: &Value, name: &str, v: &Value) -> Option<String> {
+    listed(attrs).iter().find(|i| i.name == name)?.label(v)?.get("label")?.as_str().map(String::from)
+}
+
 /// Run the cascade of SPEC §2.8 over an array with `catalog`, `axes` and `n_entries`
 /// entries. `coverage` holds the array's coverage rows (`[e0, e1, a0, a1, ...]`), when known.
 /// `attrs` are the array's, and `requested` the values asked for so far.
@@ -184,9 +194,33 @@ pub fn cascade(
     attrs: &Value,
     requested: &Map<String, Value>,
 ) -> Dims {
+    run(catalog, axes, n_entries, coverage, attrs, requested, true)
+}
+
+/// The same without the `choices`, which take most of the time when a dimension has
+/// thousands of values.
+pub fn choose(
+    catalog: &Table,
+    axes: &[Axis],
+    n_entries: usize,
+    coverage: Option<&[Vec<i64>]>,
+    attrs: &Value,
+    requested: &Map<String, Value>,
+) -> Dims {
+    run(catalog, axes, n_entries, coverage, attrs, requested, false)
+}
+
+fn run(
+    catalog: &Table,
+    axes: &[Axis],
+    n_entries: usize,
+    coverage: Option<&[Vec<i64>]>,
+    attrs: &Value,
+    requested: &Map<String, Value>,
+    show: bool,
+) -> Dims {
     let cols = columns(catalog, n_entries);
-    let listed: Vec<Item> =
-        attrs.get("dimensions").and_then(Value::as_array).map(|d| d.iter().filter_map(Item::parse).collect()).unwrap_or_default();
+    let listed = listed(attrs);
     let known = |n: &str| cols.iter().any(|c| c.name == n) || axes.iter().any(|a| a.name == n);
     let mut order: Vec<(Item, bool)> = Vec::new();
     for it in listed {
@@ -217,7 +251,7 @@ pub fn cascade(
             for (r, x) in rows.iter_mut().zip(&vals) {
                 *r = *r && same(x, &v);
             }
-            if *is_listed || here.len() > 1 {
+            if show && (*is_listed || here.len() > 1) {
                 let options = opts.iter().zip(&avail).map(|(o, &a)| option(item, o, a)).collect();
                 out.choices.push(choice(item, "column", &c.attrs, options, Some(&v)));
             }
@@ -247,7 +281,7 @@ pub fn cascade(
                     rows = keep;
                 }
             }
-            if *is_listed || avail.iter().filter(|&&a| a).count() > 1 {
+            if show && (*is_listed || avail.iter().filter(|&&a| a).count() > 1) {
                 let options = vals.iter().zip(&avail).map(|(o, &a)| option(item, o, a)).collect();
                 let mut c = choice(item, "axis", &ax.attrs, options, Some(&vals[p]));
                 c["sorted"] = ax.sorted.into();
@@ -330,6 +364,9 @@ mod tests {
         let d = cascade(&cat, &axes, 3, Some(&cov), &json!({"dimensions": ["scenario", "year"]}), &sel(json!({"scenario": 3})));
         assert_eq!(keys(&d), ["scenario", "year"]);
         assert_eq!(d.positions, [Some(0)]);
+        // the same choice without what there is to choose from
+        let c = choose(&cat, &axes, 3, Some(&cov), &json!({"dimensions": ["scenario", "year"]}), &sel(json!({"scenario": 3})));
+        assert!(c.choices.is_empty() && c.selection == d.selection && c.entry == d.entry && c.positions == d.positions);
         let year = &d.choices[1]["options"];
         assert_eq!(year.as_array().unwrap().iter().filter(|o| o["available"] == true).count(), 3);
     }
@@ -343,6 +380,8 @@ mod tests {
                            "year"],
             "default": {"scenario": 3, "year": 6},
         });
+        assert_eq!(label(&attrs, "scenario", &json!(3)).as_deref(), Some("High"));
+        assert!(label(&attrs, "scenario", &json!(2)).is_none() && label(&attrs, "year", &json!(5)).is_none());
         let d = cascade(&cat, &[], 4, None, &attrs, &Map::new());
         let opts: Vec<&str> = d.choices[0]["options"].as_array().unwrap().iter().map(|o| o["label"].as_str().unwrap()).collect();
         assert_eq!(opts, ["High", "Low", "2"]);

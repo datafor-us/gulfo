@@ -6,6 +6,10 @@
 //! requests) keep working; the library record it serves names the API, which Gulfo clients
 //! use instead.
 
+#[cfg(feature = "ows")]
+mod ows;
+mod scratch;
+
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -30,6 +34,7 @@ use gulfo::protocol::{self, CONTENT_TYPE, Encoding, PROTOCOL, error_kind};
 use gulfo::remote::Request as HttpRequest;
 use gulfo::{Grid, GridSource, Grids, HttpOptions, Library, LibraryOptions, is_url};
 use gulfo_browse::{Browser, Target};
+use scratch::Scratch;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -50,6 +55,8 @@ pub struct Config {
     pub cors_origins: Vec<String>,
     /// The most elements one read may select.
     pub max_elements: usize,
+    /// The most values one download may hold (SERVER.md §8.7).
+    pub max_download: usize,
     /// The largest request body, in bytes.
     pub max_body: usize,
     /// How long one request may work.
@@ -65,6 +72,21 @@ pub struct Config {
     /// How long clients and caches may reuse GET answers without asking (None: they ask,
     /// and get 304 Not Modified while the files are unchanged).
     pub max_age: Option<u64>,
+    /// Bytes of images, grid geometry and so on kept to draw maps with (SERVER.md §8).
+    pub map_cache: u64,
+    /// The values a download reads at a time, about; one of more isn't read through the cache
+    /// of decoded chunks.
+    pub download_block: usize,
+    /// Bytes of downloads made as files (GeoTIFF, Parquet, Gulfo) kept on disk, and how long
+    /// after they were last asked for (SERVER.md §8.7).
+    pub download_cache: u64,
+    pub download_keep: Duration,
+    /// Where the server's directory for temporary files goes; None for the system's place for
+    /// them.
+    pub temp_dir: Option<PathBuf>,
+    /// The URL clients reach the server at, for the documents that hold URLs; None to take
+    /// it from each request.
+    pub public_url: Option<String>,
 }
 
 impl Config {
@@ -75,6 +97,7 @@ impl Config {
             files: true,
             cors_origins: vec![],
             max_elements: 1 << 24,
+            max_download: 1 << 27,
             max_body: 1 << 20,
             timeout: Duration::from_secs(60),
             concurrency: gulfo::default_workers().max(2),
@@ -82,6 +105,12 @@ impl Config {
             http: HttpOptions::default(),
             watch: Duration::ZERO,
             max_age: None,
+            map_cache: 512 << 20,
+            download_block: 1 << 21,
+            download_cache: 10 << 30,
+            download_keep: Duration::from_secs(3600),
+            temp_dir: None,
+            public_url: None,
         }
     }
 }
@@ -102,10 +131,21 @@ impl ApiError {
     fn bad(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, "value", message)
     }
+
+    /// A read that selects too much.
+    fn limit(n: usize, limit: usize) -> ApiError {
+        let m = format!("the read selects {n} elements; the limit is {limit}: split it");
+        ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "limit", m)
+    }
 }
 
 impl From<gulfo::Error> for ApiError {
     fn from(e: gulfo::Error) -> ApiError {
+        if let gulfo::Error::Io(e) = &e
+            && matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded)
+        {
+            return ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "io", "the server's disk for temporary files is full");
+        }
         let kind = error_kind(&e);
         let status = match kind {
             "value" | "analysis" => StatusCode::BAD_REQUEST,
@@ -159,8 +199,14 @@ struct Base {
     /// The local root, canonical; None for a URL root.
     dir: Option<PathBuf>,
     http: HttpOptions,
-    /// Where grids that aren't files of their own are written, made when first needed.
-    cache_dir: PathBuf,
+    /// Where grids that aren't files of their own are written, and downloads.
+    scratch: Scratch,
+    /// Permits to work: one for each request at work.
+    jobs: Semaphore,
+    #[cfg(feature = "ows")]
+    maps: ows::Cache,
+    #[cfg(feature = "ows")]
+    files: ows::Store,
 }
 
 /// What a server knows of its files, rebuilt when they change (SERVER.md §6): requests use
@@ -178,6 +224,11 @@ struct Snapshot {
     handles: Mutex<Handles>,
     grid_files: Mutex<HashMap<String, Arc<Grid>>>,
     grid_locations: Mutex<HashMap<String, GridFile>>,
+    #[cfg(feature = "ows")]
+    views: ows::Views,
+    /// The STAC catalog, once it's asked for.
+    #[cfg(feature = "ows")]
+    stac: std::sync::OnceLock<Arc<ows::stac::Index>>,
 }
 
 /// A server's state, shared by its handlers.
@@ -187,7 +238,6 @@ pub struct Server {
     /// The signature of the files the current snapshot was built from, and of the last
     /// ones a rebuild failed on (not tried again until they change).
     signatures: Mutex<(String, Option<String>)>,
-    jobs: Semaphore,
 }
 
 /// Where a grid file is: a local file, or upstream.
@@ -199,7 +249,7 @@ enum GridFile {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.base.cache_dir);
+        self.base.scratch.remove();
     }
 }
 
@@ -210,20 +260,20 @@ impl Server {
         // a server reads an upstream server's files, not its API
         let http = HttpOptions { direct: true, ..cfg.http.clone() };
         let dir = if is_url(&cfg.root) { None } else { Some(Path::new(&cfg.root).canonicalize()?) };
-        let cache_dir = {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            std::env::temp_dir().join(format!("gulfo-server-{}-{n}", std::process::id()))
-        };
-        let base = Arc::new(Base { cfg, dir, http, cache_dir });
+        let base = Arc::new(Base {
+            #[cfg(feature = "ows")]
+            maps: ows::Cache::new(cfg.map_cache),
+            #[cfg(feature = "ows")]
+            files: ows::Store::new(cfg.download_cache, cfg.download_keep),
+            scratch: Scratch::new(cfg.temp_dir.as_deref()),
+            jobs: Semaphore::new(cfg.concurrency.max(1)),
+            cfg,
+            dir,
+            http,
+        });
         let sig = base.signature()?;
         let snap = Snapshot::build(&base, &sig)?;
-        Ok(Server {
-            jobs: Semaphore::new(base.cfg.concurrency.max(1)),
-            snap: RwLock::new(Arc::new(snap)),
-            signatures: Mutex::new((sig, None)),
-            base,
-        })
+        Ok(Server { snap: RwLock::new(Arc::new(snap)), signatures: Mutex::new((sig, None)), base })
     }
 
     fn current(&self) -> Arc<Snapshot> {
@@ -259,6 +309,8 @@ impl Server {
             Ok(snap) => {
                 *self.snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snap);
                 *self.signatures.lock().unwrap_or_else(|e| e.into_inner()) = (sig, None);
+                #[cfg(feature = "ows")]
+                self.base.files.clear();
                 Ok(true)
             }
             Err(e) => {
@@ -267,25 +319,20 @@ impl Server {
             }
         }
     }
+}
 
-    /// Run `f` off the async threads, at most `concurrency` at once, stopping at the time
-    /// limit.
-    async fn run<T: Send + 'static>(
-        self: &Arc<Self>,
-        snap: Arc<Snapshot>,
-        f: impl FnOnce(&Snapshot) -> ApiResult<T> + Send + 'static,
-    ) -> ApiResult<T> {
-        let _permit = self.jobs.acquire().await.map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "io", "shutting down"))?;
-        let deadline = Instant::now() + self.base.cfg.timeout;
-        let s = snap.clone();
-        let r = tokio::task::spawn_blocking(move || gulfo::pool::with_deadline(Some(deadline), || f(&s)))
-            .await
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "io", format!("the request failed: {e}")))?;
-        r.map_err(|mut e| {
-            e.message = self.base.scrub(&e.message);
-            e
-        })
-    }
+/// Run `f` off the async threads, at most `concurrency` at once, stopping at the time limit.
+async fn job<T: Send + 'static>(snap: Arc<Snapshot>, f: impl FnOnce(&Arc<Snapshot>) -> ApiResult<T> + Send + 'static) -> ApiResult<T> {
+    let base = snap.base.clone();
+    let _permit = base.jobs.acquire().await.map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "io", "shutting down"))?;
+    let deadline = Instant::now() + base.cfg.timeout;
+    let r = tokio::task::spawn_blocking(move || gulfo::pool::with_deadline(Some(deadline), || f(&snap)))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "io", format!("the request failed: {e}")))?;
+    r.map_err(|mut e| {
+        e.message = base.scrub(&e.message);
+        e
+    })
 }
 
 impl Base {
@@ -431,6 +478,13 @@ impl Snapshot {
             "files": cfg.files,
             "limits": {"max_elements": cfg.max_elements, "max_body": cfg.max_body, "timeout": cfg.timeout.as_secs_f64()},
         });
+        #[cfg(feature = "ows")]
+        {
+            data["server"]["maps"] = json!({"root": "ows/", "wms": "ows/wms"});
+            data["server"]["features"] = "ogc/".into();
+            data["server"]["zarr"] = "zarr/".into();
+            data["server"]["stac"] = "stac/".into();
+        }
         let browser = Browser::from_library(lib.clone(), grids.clone(), http.clone())?;
         Ok(Snapshot {
             base: base.clone(),
@@ -443,6 +497,10 @@ impl Snapshot {
             datasets: Mutex::new(HashMap::new()),
             grid_files: Mutex::new(HashMap::new()),
             grid_locations: Mutex::new(HashMap::new()),
+            #[cfg(feature = "ows")]
+            views: Mutex::default(),
+            #[cfg(feature = "ows")]
+            stac: std::sync::OnceLock::new(),
         })
     }
 
@@ -531,11 +589,7 @@ impl Snapshot {
         let idx = protocol::parse_positions(text, &sc.shape(level), limit)?;
         let n = idx.iter().try_fold(1usize, |a, p| a.checked_mul(p.len())).unwrap_or(usize::MAX);
         if n > limit {
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "limit",
-                format!("the read selects {n} elements; the limit is {limit}: split it"),
-            ));
+            return Err(ApiError::limit(n, limit));
         }
         // a base the client holds, of the same shape: the answer may be the difference from it,
         // unless the client read it from other files than these (`rev`)
@@ -585,27 +639,62 @@ impl Snapshot {
         Ok(encode_coverage(c.as_deref())?)
     }
 
+    /// A selection's state `st` (`Browser::state`), with the URLs of this server's maps, whose
+    /// URL is `base`.
+    fn state(&self, mut st: Value, base: &str) -> Value {
+        if cfg!(feature = "ows")
+            && let Some(m) = self.browser.maps(&st, &format!("{base}{LIBRARY_NAME}"), &json!({"maps": {"root": "ows/"}}))
+        {
+            st["maps"] = m;
+        }
+        st
+    }
+
+    /// The grid with fingerprint `fp`: one of the library's grid files, or in one of its datasets.
+    fn grid(&self, fp: &str) -> ApiResult<Arc<Grid>> {
+        let known = self.grid_files.lock().unwrap_or_else(|e| e.into_inner()).get(fp).cloned();
+        if let Some(g) = known {
+            return Ok(g);
+        }
+        match self.grids.resolve(fp) {
+            Err(gulfo::Error::GridNotFound(_)) => {}
+            r => return Ok(r?),
+        }
+        let mut ids = vec![];
+        self.lib.walk(&mut |l| {
+            ids.extend(l.datasets().iter().filter(|d| d["grid"] == fp).filter_map(|d| d["id"].as_str().map(String::from)));
+            Ok(())
+        })?;
+        for id in ids {
+            // an analysis may need parameters
+            let Ok(t) = self.target(json!({"id": id}).as_object().expect("an object")) else { continue };
+            let g = t.as_dataset().grid();
+            let g = if let Grid::Subset(s) = &*g { s.grid.clone() } else { g };
+            if g.fingerprint() == Some(fp) {
+                return Ok(self.grid_files.lock().unwrap_or_else(|e| e.into_inner()).entry(fp.to_string()).or_insert(g).clone());
+            }
+        }
+        Err(ApiError::new(StatusCode::NOT_FOUND, "not_found", format!("no grid {fp}")))
+    }
+
     /// The file holding the grid `fingerprint` names: the library's grid file, else one
     /// written for it. Clients read it with range requests, as they read grid files directly.
     fn grid_location(&self, p: &Map<String, Value>) -> ApiResult<GridFile> {
         let fp = str_param(p, "fingerprint")?.ok_or_else(|| ApiError::bad("grid needs fingerprint"))?;
         if let Some(g) = self.grid_locations.lock().unwrap_or_else(|e| e.into_inner()).get(fp) {
-            return Ok(g.clone());
+            // someone may have cleaned up the directory for temporary files
+            if !matches!(g, GridFile::Local(p) if !p.exists()) {
+                return Ok(g.clone());
+            }
         }
         let loc = match self.lib.grid_href(fp)? {
             Some(h) if is_url(&h) => GridFile::Upstream(h.to_string_lossy().into_owned()),
             Some(h) => GridFile::Local(h),
             None => {
-                let known = self.grid_files.lock().unwrap_or_else(|e| e.into_inner()).get(fp).cloned();
-                let g = match known {
-                    Some(g) => g,
-                    None => {
-                        self.grids.resolve(fp).map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "not_found", format!("no grid {fp}")))?
-                    }
-                };
-                std::fs::create_dir_all(&self.base.cache_dir).map_err(gulfo::Error::from)?;
+                let g = self.grid(fp)?;
+                let dir = self.base.scratch.path().map_err(gulfo::Error::from)?;
                 let name = format!("{:x}", Sha256::digest(fp.as_bytes()));
-                let (tmp, path) = (self.base.cache_dir.join(format!("{name}.tmp")), self.base.cache_dir.join(format!("{name}.gulfo")));
+                let (tmp, path) = (dir.join(format!("{name}.tmp")), dir.join(format!("{name}.gulfo")));
                 write_grid_file(&g, &tmp)?;
                 std::fs::rename(&tmp, &path).map_err(gulfo::Error::from)?;
                 GridFile::Local(path)
@@ -705,6 +794,9 @@ fn frame_response(b: Vec<u8>) -> Response {
     ([(header::CONTENT_TYPE, CONTENT_TYPE)], b).into_response()
 }
 
+/// The `Cache-Control` of what is named by a grid's fingerprint.
+const FOREVER: &str = "public, max-age=31536000, immutable";
+
 type S = State<Arc<Server>>;
 type Q = Query<HashMap<String, String>>;
 
@@ -713,17 +805,35 @@ type Q = Query<HashMap<String, String>>;
 async fn cached_get(
     s: Arc<Server>,
     headers: HeaderMap,
-    f: impl FnOnce(&Snapshot) -> ApiResult<Response> + Send + 'static,
+    f: impl FnOnce(&Arc<Snapshot>) -> ApiResult<Response> + Send + 'static,
+) -> ApiResult<Response> {
+    cached_get_as(s, headers, "", f).await
+}
+
+/// `cached_get` for an answer that depends on more than the files: `tag` stands for the rest.
+async fn cached_get_as(
+    s: Arc<Server>,
+    headers: HeaderMap,
+    tag: &str,
+    f: impl FnOnce(&Arc<Snapshot>) -> ApiResult<Response> + Send + 'static,
 ) -> ApiResult<Response> {
     let snap = s.current();
-    let etag = format!("W/\"{}\"", snap.revision);
-    let fresh = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag || t.trim() == "*"));
-    let mut r = if fresh { StatusCode::NOT_MODIFIED.into_response() } else { s.run(snap, f).await? };
+    let etag = format!("W/\"{}{tag}\"", snap.revision);
+    // a file the server made has a tag of its own, which says the same and which file it is
+    let made = format!("\"{}{tag}.", snap.revision);
+    let fresh = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).is_some_and(|v| {
+        v.split(',').any(|t| {
+            let t = t.trim();
+            t == etag || t == "*" || t.trim_start_matches("W/").starts_with(&made)
+        })
+    });
+    let mut r = if fresh { StatusCode::NOT_MODIFIED.into_response() } else { job(snap, f).await? };
+    // map services answer errors in documents of their own
+    if r.headers().contains_key(header::CACHE_CONTROL) || r.status().is_client_error() || r.status().is_server_error() {
+        return Ok(r);
+    }
     let h = r.headers_mut();
-    h.insert(header::ETAG, HeaderValue::from_str(&etag).expect("hex"));
+    h.entry(header::ETAG).or_insert_with(|| HeaderValue::from_str(&etag).expect("hex"));
     let cc = match s.base.cfg.max_age {
         Some(n) => format!("public, max-age={n}"),
         None => "no-cache".to_string(),
@@ -744,9 +854,28 @@ async fn datasets(State(s): S, headers: HeaderMap) -> ApiResult<Response> {
     cached_get(s, headers, |s| Ok(json_response(&s.browser.datasets()))).await
 }
 
-async fn state(State(s): S, body: Bytes) -> ApiResult<Response> {
+/// The server's URL as a client sees it.
+#[cfg(feature = "ows")]
+fn base_url(s: &Server, headers: &HeaderMap) -> String {
+    ows::base_url(s.base.cfg.public_url.as_deref(), headers)
+}
+
+/// Without map services, nothing needs it.
+#[cfg(not(feature = "ows"))]
+fn base_url(_: &Server, _: &HeaderMap) -> String {
+    String::new()
+}
+
+async fn state_get(State(s): S, headers: HeaderMap, Query(q): Query<Vec<(String, String)>>) -> ApiResult<Response> {
+    let base = base_url(&s, &headers);
+    let tag = concat!("-b", env!("CARGO_PKG_VERSION"));
+    cached_get_as(s, headers, tag, move |s| Ok(json_response(&s.state(s.browser.state_query(&q)?, &base)))).await
+}
+
+async fn state_post(State(s): S, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
     let req: Value = serde_json::from_slice(&body).map_err(|_| ApiError::bad("the body must be JSON"))?;
-    s.run(s.current(), move |s| Ok(json_response(&s.browser.state(&req)?))).await
+    let base = base_url(&s, &headers);
+    job(s.current(), move |s| Ok(json_response(&s.state(s.browser.state(&req)?, &base)))).await
 }
 
 async fn dataset_get(State(s): S, headers: HeaderMap, Query(q): Q) -> ApiResult<Response> {
@@ -756,7 +885,7 @@ async fn dataset_get(State(s): S, headers: HeaderMap, Query(q): Q) -> ApiResult<
 
 async fn dataset_post(State(s): S, body: Bytes) -> ApiResult<Response> {
     let p = body_map(&body)?;
-    s.run(s.current(), move |s| Ok(frame_response(s.dataset_info(&*s.target(&p)?)?))).await
+    job(s.current(), move |s| Ok(frame_response(s.dataset_info(&*s.target(&p)?)?))).await
 }
 
 async fn read_get(State(s): S, headers: HeaderMap, Query(q): Q) -> ApiResult<Response> {
@@ -766,7 +895,7 @@ async fn read_get(State(s): S, headers: HeaderMap, Query(q): Q) -> ApiResult<Res
 
 async fn read_post(State(s): S, body: Bytes) -> ApiResult<Response> {
     let p = body_map(&body)?;
-    s.run(s.current(), move |s| Ok(frame_response(s.read(&p)?))).await
+    job(s.current(), move |s| Ok(frame_response(s.read(&p)?))).await
 }
 
 async fn coverage_get(State(s): S, headers: HeaderMap, Query(q): Q) -> ApiResult<Response> {
@@ -776,18 +905,18 @@ async fn coverage_get(State(s): S, headers: HeaderMap, Query(q): Q) -> ApiResult
 
 async fn coverage_post(State(s): S, body: Bytes) -> ApiResult<Response> {
     let p = body_map(&body)?;
-    s.run(s.current(), move |s| Ok(frame_response(s.coverage(&p)?))).await
+    job(s.current(), move |s| Ok(frame_response(s.coverage(&p)?))).await
 }
 
 /// A grid file, by fingerprint: it never changes.
 async fn grid(State(s): S, Query(q): Q, req: Request) -> ApiResult<Response> {
     let p = query_map(q);
-    let mut r = match s.run(s.current(), move |s| s.grid_location(&p)).await? {
+    let mut r = match job(s.current(), move |s| s.grid_location(&p)).await? {
         GridFile::Upstream(url) => Redirect::temporary(&url).into_response(),
         GridFile::Local(path) => serve_ranges(ServeFile::new(path), req).await,
     };
     if r.status().is_success() {
-        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable"));
+        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(FOREVER));
     }
     Ok(r)
 }
@@ -822,7 +951,7 @@ where
 
 async fn analyses(State(s): S, body: Bytes) -> ApiResult<Response> {
     let req: Value = serde_json::from_slice(&body).map_err(|_| ApiError::bad("the body must be JSON"))?;
-    s.run(s.current(), move |s| Ok(json_response(&s.post_analysis(&req)?))).await
+    job(s.current(), move |s| Ok(json_response(&s.post_analysis(&req)?))).await
 }
 
 async fn not_found() -> ApiError {
@@ -846,7 +975,7 @@ pub fn router(server: Arc<Server>) -> Router {
     let api = Router::new()
         .route("/", get(descriptor))
         .route("/datasets", get(datasets))
-        .route("/state", axum::routing::post(state))
+        .route("/state", get(state_get).post(state_post))
         .route("/dataset", get(dataset_get).post(dataset_post))
         .route("/read", get(read_get).post(read_post))
         .route("/coverage", get(coverage_get).post(coverage_post))
@@ -855,6 +984,33 @@ pub fn router(server: Arc<Server>) -> Router {
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(server.base.cfg.max_body));
     let mut app = Router::new().route(&format!("/{LIBRARY_NAME}"), get(library)).route("/api/v1/", get(descriptor)).nest("/api/v1", api);
+    #[cfg(feature = "ows")]
+    {
+        // not images, but descriptions of thousands of dates shrink tenfold
+        // (files of data are compressed inside, and are read in pieces)
+        // (at the fastest level: rows of a table take longer to compress than to write)
+        use tower_http::CompressionLevel;
+        use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
+        let zip = tower_http::compression::CompressionLayer::new().quality(CompressionLevel::Precise(1)).compress_when(
+            DefaultPredicate::new()
+                .and(NotForContentType::const_new(ows::PARQUET))
+                .and(NotForContentType::const_new(ows::GULFO))
+                .and(NotForContentType::const_new(ows::zarr::OCTETS))
+                .and(NotForContentType::const_new(CONTENT_TYPE)),
+        );
+        // the library record and the states of long axes
+        app = app.layer(zip.clone());
+        app = app.route("/ows/{*rest}", get(ows::handle).layer(zip.clone()));
+        app = app.route("/zarr/{*rest}", get(ows::zarr::handle).layer(zip.clone()));
+        app = app.route("/ogc", get(ows::ogc::handle).layer(zip.clone())).route("/ogc/", get(ows::ogc::handle).layer(zip.clone()));
+        app = app.route("/ogc/{*rest}", get(ows::ogc::handle).layer(zip.clone()));
+        let stac = Router::new()
+            .route("/stac", get(ows::stac::handle))
+            .route("/stac/", get(ows::stac::handle))
+            .route("/stac/search", get(ows::stac::handle).post(ows::stac::post))
+            .route("/stac/{*rest}", get(ows::stac::handle));
+        app = app.merge(stac.layer(DefaultBodyLimit::max(server.base.cfg.max_body)).layer(zip));
+    }
     app = match &server.base.dir {
         Some(d) => {
             let dir = ServeDir::new(d).append_index_html_on_directories(false);
@@ -879,15 +1035,24 @@ pub fn router(server: Arc<Server>) -> Router {
             CorsLayer::new()
                 .allow_origin(allow)
                 .allow_methods([Method::GET, Method::HEAD, Method::POST, Method::OPTIONS])
-                .allow_headers([header::CONTENT_TYPE, header::RANGE, header::IF_NONE_MATCH])
-                .expose_headers([header::CONTENT_RANGE, header::CONTENT_LENGTH, header::ACCEPT_RANGES, header::ETAG])
+                .allow_headers([header::CONTENT_TYPE, header::RANGE, header::IF_RANGE, header::IF_NONE_MATCH])
+                .expose_headers([
+                    header::CONTENT_RANGE,
+                    header::CONTENT_LENGTH,
+                    header::ACCEPT_RANGES,
+                    header::ETAG,
+                    // where OGC API maps say what they show
+                    header::HeaderName::from_static("content-crs"),
+                    header::HeaderName::from_static("content-bbox"),
+                    header::HeaderName::from_static("content-datetime"),
+                ])
                 .max_age(Duration::from_secs(3600)),
         );
     }
     app.with_state(server)
 }
 
-/// Serve on `listener` until the process is interrupted, looking for changed files every
+/// Serve on `listener` until the process is interrupted or terminated, looking for changed files every
 /// `cfg.watch` and, on Unix, when sent SIGHUP.
 pub async fn serve(server: Arc<Server>, listener: tokio::net::TcpListener) -> std::io::Result<()> {
     let watch = server.base.cfg.watch;
@@ -914,11 +1079,33 @@ pub async fn serve(server: Arc<Server>, listener: tokio::net::TcpListener) -> st
             });
         }
     }
-    axum::serve(listener, router(server).into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+    #[cfg(feature = "ows")]
+    {
+        let s = server.clone();
+        tokio::spawn(async move {
+            // files that may be gone are looked for a few times while one is kept
+            let every = (s.base.cfg.download_keep / 4).clamp(Duration::from_secs(1), Duration::from_secs(60));
+            loop {
+                tokio::time::sleep(every).await;
+                let s = s.clone();
+                let _ = tokio::task::spawn_blocking(move || s.base.files.sweep()).await;
+            }
+        });
+    }
+    axum::serve(listener, router(server).into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stopped()).await
+}
+
+/// Waits until the process is interrupted, or on Unix, asked to terminate.
+async fn stopped() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 /// Look for changed files (or reload regardless, if `force`), saying what happened.

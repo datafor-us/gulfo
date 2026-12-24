@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::cascade::display;
+use crate::units::Display;
 
 /// Colors for categories without one: Tableau 10, then repeated.
 const PALETTE: [&str; 10] = ["#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948", "#b07aa1", "#ff9da7", "#9c755f", "#bab0ac"];
@@ -31,11 +32,11 @@ fn increasing(v: &[f64]) -> bool {
     v.windows(2).all(|w| w[0] < w[1])
 }
 
-/// A legend title from `long_name` (or `name`) and `units`.
+/// A legend title from `long_name` (or `name`) and the units values are shown in.
 pub fn title(attrs: &Value, name: &str) -> String {
     let n = attrs.get("long_name").and_then(Value::as_str).unwrap_or(name);
-    match attrs.get("units").and_then(Value::as_str) {
-        Some(u) if !u.is_empty() && u != "1" => format!("{n} ({u})"),
+    match Display::of(attrs).units {
+        Some(u) if u != "1" => format!("{n} ({u})"),
         _ => n.to_string(),
     }
 }
@@ -51,6 +52,7 @@ pub fn title(attrs: &Value, name: &str) -> String {
 ///   extremes), and widens the range to be symmetric about `center` if given.
 ///   This is also the default without a legend, with `valid_min` and `valid_max` as bounds.
 ///
+/// Values are as they're stored, and labels made from them in the units they're shown in.
 /// An invalid `style` gives `stretch` with a `warning`.
 pub fn resolve(attrs: &Value) -> Value {
     match resolve_checked(attrs) {
@@ -119,7 +121,12 @@ fn resolve_checked(attrs: &Value) -> Result<Value, String> {
             let labels: Vec<Value> = match st.get("labels").and_then(Value::as_array) {
                 Some(l) if l.len() == colors.len() => l.clone(),
                 Some(_) => return Err("classes need one label per color".into()),
-                None => breaks.windows(2).map(|w| format!("{} – {}", display(&w[0]), display(&w[1])).into()).collect(),
+                None => {
+                    let d = Display::of(attrs);
+                    let as_stored = d.scale == 1.0 && d.decimals.is_none();
+                    let text = |i: usize| if as_stored { display(&breaks[i]) } else { d.text(b[i], false) };
+                    (0..colors.len()).map(|i| format!("{} – {}", text(i), text(i + 1)).into()).collect()
+                }
             };
             Ok(json!({"kind": "classes", "breaks": breaks, "colors": colors, "labels": labels, "opacity": opacity}))
         }
@@ -169,6 +176,10 @@ mod tests {
         assert_eq!(r["opacity"], 1.0);
         let k = resolve(&json!({"style": {"type": "classes", "breaks": [0, 1, 5], "colors": ["#111111", "#222222"]}}));
         assert_eq!(k["labels"], json!(["0 – 1", "1 – 5"]));
+        let k = json!({"units": "mm", "display": {"units": "m", "scale": 0.001, "decimals": 1},
+            "style": {"type": "classes", "breaks": [0, 1000, 5500], "colors": ["#111111", "#222222"]}});
+        assert_eq!((&resolve(&k)["labels"], &resolve(&k)["breaks"]), (&json!(["0.0 – 1.0", "1.0 – 5.5"]), &json!([0, 1000, 5500])));
+        assert_eq!(title(&k, "z"), "z (m)");
         let bad = resolve(&json!({"valid_min": 0, "style": {"type": "ramp", "stops": [[1, "#000000"], [0, "#ffffff"]]}}));
         assert_eq!(bad["kind"], "stretch");
         assert_eq!(bad["min"], 0);

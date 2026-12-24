@@ -18,6 +18,7 @@ import socketserver
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -177,6 +178,8 @@ def gulfo_server(root, exe=None, *args):
             try:
                 urllib.request.urlopen(url, timeout=1).close()
                 break
+            except urllib.error.HTTPError:
+                break  # it answers, though it has nothing at /
             except OSError:
                 if proc.poll() is not None:
                     raise RuntimeError("gulfo-server exited") from None

@@ -117,6 +117,41 @@ fn irregular() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An array written a window at a time, some cells of an irregular grid each.
+#[test]
+fn irregular_in_windows() {
+    use gulfo::data::{DType, Data, NdArray};
+    use gulfo::overview::Method;
+    use gulfo::{ArraySpec, NewGrid};
+
+    let dir = scratch("irregular-windows");
+    let g = File::open(topo(), &Grids::none()).unwrap().grid.clone();
+    let m = g.spatial_shape(0)[0];
+    let whole = w_data(0, 2, 3, m);
+    let mut sums = vec![];
+    for windows in [false, true] {
+        let p = dir.join(format!("{windows}.gulfo"));
+        let mut f = File::create(&p, NewGrid::Reference(g.clone()), json!({}), false).unwrap();
+        let spec = ArraySpec::new(DType::Float64, &[1, 2, 64]).axis("k", strings("k", &["x", "z", "y"]), None).overview(Method::Mean);
+        let w = f.create_array("w", spec).unwrap();
+        let runs = table(vec![ints("run", &[10, 20])]);
+        if windows {
+            w.append(&runs, None).unwrap();
+            for from in (0..m).step_by(128) {
+                let n = 128.min(m - from);
+                let data: Vec<f64> = whole.data.to_f64().chunks(m).flat_map(|r| r[from..from + n].to_vec()).collect();
+                w.write(&NdArray::new(vec![2, 3, n], Data::Float64(data)).unwrap(), 0, &[], (from, 0)).unwrap();
+            }
+        } else {
+            w.append(&runs, Some(&whole)).unwrap();
+        }
+        f.close().unwrap();
+        sums.push(rust_summary(&p));
+    }
+    assert_eq!(sums[0], sums[1]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn grids_are_resolved_once() {
     use gulfo::{Error, GridSource, GridTarget};

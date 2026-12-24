@@ -429,7 +429,7 @@ outputs:
 - `dtype`, `fill` and `saturate` apply a final `cast` (§4.4).
 - `overview` is the output's overview method (SPEC §1.6). If left out, the reader infers one (§10).
 - `decimals` is as for stored arrays (SPEC §2.4): `mean` and `sum` overview values are rounded to it.
-- `attrs` are the array's attributes (SPEC §2.7). Without them, an output that is a passed-through input keeps the input's `attrs`. Other outputs, and outputs with `attrs`, inherit their inputs' display metadata (SPEC §2.8) for the catalog columns and axes they keep: the `dimensions` items and `default` values naming them, each name from the first input that has it, with inputs in the order their step reads them. `attrs` that give `dimensions` or `default` replace the inherited one. Nothing else is inherited: a computed array's values have a new meaning, so the inputs' `style`, `units` and `long_name` don't apply.
+- `attrs` are the array's attributes (SPEC §2.7). Without them, an output that is a passed-through input keeps the input's `attrs`. Other outputs, and outputs with `attrs`, inherit their inputs' display metadata (SPEC §2.8) for the catalog columns and axes they keep: the `dimensions` items and `default` values naming them, each name from the first input that has it, with inputs in the order their step reads them. `attrs` that give `dimensions` or `default` replace the inherited one. Nothing else is inherited: a computed array's values have a new meaning, so the inputs' `style`, `units`, `display` and `long_name` don't apply.
 - `chunks` MAY give a chunk shape for evaluation and materialization (§9.1).
 
 ### 7.1 Catalog and axes

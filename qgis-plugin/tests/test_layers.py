@@ -208,6 +208,26 @@ def test_raster_stretch(data):
     assert (items[0].value, items[-1].value) == (1, 3)  # the fill value 0 is no data
 
 
+def test_labels_in_the_units_shown(data):
+    from gulfo_qgis import symbology
+
+    style = {"kind": "ramp", "stops": [[0.0, [0, 0, 0, 255]], [1500.0, [255, 255, 255, 255]]]}
+    metres = {"units": "m", "scale": 0.001, "decimals": 2}
+    layer = layers.create({"source": str(data / "stage.gulfo"), "selection": {"array": "stage"}})
+    symbology.apply(layer, style, metres)
+    shader = layer.renderer().shader().rasterShaderFunction()
+    assert [(i.value, i.label) for i in shader.colorRampItemList()] == [(0, "0.00 m"), (1500, "1.50 m")]
+    assert not shader.legendSettings().useContinuousLegend()
+    symbology.apply(layer, style, {"units": "m", "scale": 1.0})
+    shader = layer.renderer().shader().rasterShaderFunction()
+    assert [i.label for i in shader.colorRampItemList()] == ["0", "1500"]
+    assert shader.legendSettings().useContinuousLegend()
+    layer = layers.create({"source": str(data / "cells.gulfo")})
+    symbology.apply(layer, style, metres)
+    r = layer.renderer().ranges()[1]
+    assert (r.lowerValue(), r.upperValue(), r.label()) == (125, 250, "0.12 – 0.25 m")
+
+
 def test_create_for_view_and_adopt(data):
     def view(layer, upp):
         ms = QgsMapSettings()

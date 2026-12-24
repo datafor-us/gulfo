@@ -64,7 +64,7 @@ def create(spec: dict, update_symbology: bool = True, view=None):
         set_level(layer, level_for(layer, _view_units_per_pixel(layer, view)))
     layer.setCustomProperty(SYMBOLOGY, update_symbology)
     layer.setCustomProperty(AUTO_NAME, st["name"])
-    symbology.apply(layer, st["style"])
+    symbology.apply(layer, st["style"], st["display"])
     if view is not None:
         _read_ahead(layer, view)
     return layer
@@ -167,7 +167,7 @@ def apply(layer, spec: dict):
         layer.setName(st["name"])
         layer.setCustomProperty(AUTO_NAME, st["name"])
     if update_symbology(layer):
-        symbology.apply(layer, st["style"])
+        symbology.apply(layer, st["style"], st["display"])
     else:
         layer.triggerRepaint()
     return layer

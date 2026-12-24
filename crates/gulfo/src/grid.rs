@@ -649,6 +649,14 @@ impl IrregularGrid {
         Ok(t)
     }
 
+    /// The level's columns of attributes: those the format doesn't define.
+    pub fn attributes(&self, level: usize) -> Result<Table> {
+        let payload = read_record(&*self.src, ref_of(self.entry(level)?, "cells")?)?;
+        let h = table::read_header(&payload)?;
+        let names: Vec<&str> = h.columns.iter().map(|c| c.name.as_str()).filter(|n| !CELL_COLUMNS.contains(n)).collect();
+        table::decode_columns(&payload, Some(&names))
+    }
+
     /// Cell areas (the aggregation weights of overviews).
     pub fn area(&self, level: usize) -> Result<Vec<f64>> {
         self.cell_columns(level, Some(&["area"]))?

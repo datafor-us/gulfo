@@ -2,17 +2,24 @@
 //! cell's series after its neighbour's, a map panned back) skip fetching and decoding.
 //!
 //! Off by default (`set_chunk_cache(0)`): a read that touches each chunk once gains nothing,
-//! and with the cache on a read decodes whole chunks rather than just the box it needs.
+//! and with the cache on reads decode whole chunks rather than just the boxes they need. A
+//! small box of a chunk that can be decoded in part is still read alone the first time, and
+//! the chunk is decoded and kept when it's come back to. Threads that want a chunk at the same
+//! time decode it once: the others wait for the first.
 //! Servers and interactive clients turn it on with a byte budget. Entries are keyed by the
 //! file's version (UUID, generation and footer), the array, the level, the chunk and the
 //! records that make it, so a chunk rewritten since never matches. Files open for writing
 //! don't use it.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::cell::Cell;
+use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::BuildHasher;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use crate::container::Ref;
 use crate::data::NdArray;
+use crate::error::Result;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
@@ -24,6 +31,9 @@ pub(crate) struct Key {
     pub records: Vec<Ref>,
 }
 
+/// Chunks whose first read is remembered; past that, all are forgotten.
+const SEEN: usize = 1 << 16;
+
 struct Lru {
     cap: u64,
     bytes: u64,
@@ -32,9 +42,16 @@ struct Lru {
     order: BTreeMap<u64, Key>,
     hits: u64,
     misses: u64,
+    /// The chunks that are being decoded to be kept.
+    making: HashSet<Key>,
+    /// Hashes of the chunks that a box was read of alone.
+    seen: HashSet<u64>,
+    hasher: RandomState,
 }
 
 static CACHE: LazyLock<Mutex<Lru>> = LazyLock::new(|| Mutex::new(Lru::new(0)));
+/// Told when a chunk that was being decoded is there, or won't be.
+static MADE: Condvar = Condvar::new();
 
 fn lock() -> std::sync::MutexGuard<'static, Lru> {
     CACHE.lock().unwrap_or_else(|e| e.into_inner())
@@ -46,29 +63,42 @@ fn nbytes(a: &NdArray) -> u64 {
 
 impl Lru {
     fn new(cap: u64) -> Lru {
-        Lru { cap, bytes: 0, tick: 0, map: HashMap::new(), order: BTreeMap::new(), hits: 0, misses: 0 }
+        Lru {
+            cap,
+            bytes: 0,
+            tick: 0,
+            map: HashMap::new(),
+            order: BTreeMap::new(),
+            hits: 0,
+            misses: 0,
+            making: HashSet::new(),
+            seen: HashSet::new(),
+            hasher: RandomState::new(),
+        }
     }
 
+    /// The chunk under `k`, now the most recent.
     fn get(&mut self, k: &Key) -> Option<Arc<NdArray>> {
-        if self.cap == 0 {
-            return None;
-        }
         self.tick += 1;
-        let t = self.tick;
-        let Some((a, old)) = self.map.get_mut(k).map(|(a, at)| (a.clone(), std::mem::replace(at, t))) else {
-            self.misses += 1;
-            return None;
-        };
+        let (a, at) = self.map.get_mut(k)?;
+        let old = std::mem::replace(at, self.tick);
         self.order.remove(&old);
-        self.order.insert(t, k.clone());
-        self.hits += 1;
-        Some(a)
+        self.order.insert(self.tick, k.clone());
+        Some(a.clone())
+    }
+
+    /// Whether this is the first time a box of `k` is read alone.
+    fn first(&mut self, k: &Key) -> bool {
+        if self.seen.len() >= SEEN {
+            self.seen.clear();
+        }
+        self.seen.insert(self.hasher.hash_one(k))
     }
 
     /// Keep `a` under `k`, unless it would take over a quarter of the budget.
     fn put(&mut self, k: Key, a: Arc<NdArray>) {
         let n = nbytes(&a);
-        if self.cap == 0 || n > self.cap / 4 || self.map.contains_key(&k) {
+        if !self.fits(n) || self.map.contains_key(&k) {
             return;
         }
         self.tick += 1;
@@ -76,6 +106,10 @@ impl Lru {
         self.map.insert(k, (a, self.tick));
         self.bytes += n;
         self.evict();
+    }
+
+    fn fits(&self, bytes: u64) -> bool {
+        self.cap > 0 && bytes <= self.cap / 4
     }
 
     fn evict(&mut self) {
@@ -93,6 +127,9 @@ pub fn set_chunk_cache(bytes: u64) {
     let mut c = lock();
     c.cap = bytes;
     c.evict();
+    if bytes == 0 {
+        c.seen.clear();
+    }
 }
 
 /// The cache's budget in bytes (0: off).
@@ -120,27 +157,85 @@ pub fn chunk_cache_stats() -> ChunkCacheStats {
     ChunkCacheStats { capacity: c.cap, bytes: c.bytes, chunks: c.map.len(), hits: c.hits, misses: c.misses }
 }
 
-/// Whether the cache is on.
-pub(crate) fn enabled() -> bool {
-    lock().cap > 0
+/// Whether the cache is on and would keep a chunk of `bytes` decoded.
+pub(crate) fn fits(bytes: u64) -> bool {
+    lock().fits(bytes)
 }
 
-pub(crate) fn get(k: &Key) -> Option<Arc<NdArray>> {
-    lock().get(k)
+thread_local! {
+    static KEEPS: Cell<bool> = const { Cell::new(true) };
 }
 
-pub(crate) fn put(k: Key, a: Arc<NdArray>) {
-    lock().put(k, a)
-}
-
-/// The chunk under `k`, or `make`'s, kept. The lock isn't held while `make` runs, so two
-/// threads missing the same chunk both make it.
-pub(crate) fn cached(k: Key, make: impl FnOnce() -> crate::Result<NdArray>) -> crate::Result<Arc<NdArray>> {
-    if let Some(a) = get(&k) {
-        return Ok(a);
+/// Run `f` with its reads using the chunks the cache holds but adding none, and decoding
+/// just the boxes they need: a read of a whole dataset, a part at a time, would only push
+/// out what others come back for. Worker threads do the same.
+pub fn keeping_nothing<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEEPS.set(self.0);
+        }
     }
+    let _restore = Restore(KEEPS.replace(false));
+    f()
+}
+
+/// Whether this thread's reads add to the cache (see `keeping_nothing`).
+pub(crate) fn keeps() -> bool {
+    KEEPS.get()
+}
+
+pub(crate) fn set_keeps(keeps: bool) {
+    KEEPS.set(keeps)
+}
+
+/// How a read is to have the part it needs of a chunk.
+pub(crate) enum Way {
+    /// From the chunk, which is here.
+    Hit(Arc<NdArray>),
+    /// From the whole chunk, which it gets from `share`.
+    Whole(Key),
+    /// By decoding that part alone.
+    Part,
+}
+
+/// How to read a chunk, or if `small`, a part of it that takes much less work than all.
+pub(crate) fn way(k: Key, small: bool) -> Way {
+    let mut c = lock();
+    if let Some(a) = c.get(&k) {
+        c.hits += 1;
+        return Way::Hit(a);
+    }
+    c.misses += 1;
+    if !keeps() || small && c.first(&k) { Way::Part } else { Way::Whole(k) }
+}
+
+/// The chunk under `k`: the one that's kept, or `make`'s, which is then. When another thread
+/// is making it, this one waits for it.
+pub(crate) fn share(k: Key, make: impl FnOnce() -> Result<NdArray>) -> Result<Arc<NdArray>> {
+    let mut c = lock();
+    loop {
+        if let Some(a) = c.get(&k) {
+            return Ok(a);
+        }
+        if c.making.insert(k.clone()) {
+            break;
+        }
+        c = MADE.wait(c).unwrap_or_else(|e| e.into_inner());
+        crate::pool::check_deadline()?;
+    }
+    drop(c);
+    // whatever becomes of it, the others stop waiting
+    struct Claim<'a>(&'a Key);
+    impl Drop for Claim<'_> {
+        fn drop(&mut self) {
+            lock().making.remove(self.0);
+            MADE.notify_all();
+        }
+    }
+    let _claim = Claim(&k);
     let a = Arc::new(make()?);
-    lock().put(k, a.clone());
+    lock().put(k.clone(), a.clone());
     Ok(a)
 }
 
@@ -172,5 +267,16 @@ mod tests {
         c.cap = 0;
         c.evict();
         assert!(c.map.is_empty() && c.get(&k(0)).is_none());
+    }
+
+    #[test]
+    fn remembers_first_reads() {
+        let mut c = Lru::new(3200);
+        let k = |i: usize| Key { file: 1, array: 0, level: 0, coords: vec![i], records: vec![] };
+        assert!(c.first(&k(0)) && !c.first(&k(0)) && c.first(&k(1)));
+        for i in 2..=SEEN {
+            c.first(&k(i));
+        }
+        assert!(c.seen.len() <= SEEN);
     }
 }

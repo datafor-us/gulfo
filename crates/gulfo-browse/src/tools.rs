@@ -74,6 +74,15 @@ impl Tool {
         Some(t)
     }
 
+    /// Add the parameters that say what the tool works on.
+    pub fn bind(&self, params: &mut Map<String, Value>, dataset: &str, dimension: &str, array: &str) {
+        params.insert(self.dataset.clone(), dataset.into());
+        params.insert(self.dimension.clone(), dimension.into());
+        if let Some(a) = &self.array {
+            params.insert(a.clone(), array.into());
+        }
+    }
+
     /// Whether the tool applies to the dataset with library record `rec`.
     pub fn applies(&self, rec: &Value) -> bool {
         self.match_.as_ref().is_none_or(|m| matches(m, rec))

@@ -211,7 +211,10 @@ fn browser_uses_the_server() {
         let t = remote.target(id).unwrap();
         assert!(matches!(t.kind, Kind::Remote(_)), "{id} is read through the server");
         let req = json!({"dataset": id});
-        let (a, b) = (local.state(&req).unwrap(), remote.state(&req).unwrap());
+        let (a, mut b) = (local.state(&req).unwrap(), remote.state(&req).unwrap());
+        // only a server draws maps
+        let maps = b.as_object_mut().unwrap().remove("maps");
+        assert_eq!(maps.is_some(), cfg!(feature = "ows"));
         assert_eq!(a, b, "{id}: state");
         let read = &a["read"];
         let sc = t.schema(read["array"].as_str().unwrap()).unwrap();

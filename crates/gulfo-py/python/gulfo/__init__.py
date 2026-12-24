@@ -717,8 +717,8 @@ class Array(_Reads):
 
     def write(self, data, entry=0, window_origin=(0, 0), **axis_starts):
         """Write a region at level 0. ``axis_starts`` gives the first position along each axis
-        (default 0). Spatial region: full extent (irregular) or a window starting at
-        ``window_origin`` (row, col) for regular grids."""
+        (default 0). Spatial region: a window starting at ``window_origin``: (row, col) of a
+        regular grid, or (cell, 0) of an irregular one."""
         unknown = set(axis_starts) - set(self.axis_names)
         if unknown:
             raise ValueError(f"unknown axes {sorted(unknown)}; {self.name!r} has {self.axis_names}")

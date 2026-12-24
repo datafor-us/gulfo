@@ -13,7 +13,8 @@ use gulfo::{Collection, Error, File, Grid, Grids, HttpOptions, Library, ReadOpti
 use serde_json::{Map, Value, json};
 
 use crate::tools::{self, Tool};
-use crate::{cascade, facets, level, style};
+use crate::units::Display;
+use crate::{cascade, facets, level, ranges, selection, style, urls};
 
 /// An opened dataset.
 pub enum Kind {
@@ -296,8 +297,56 @@ impl Browser {
     /// - `selection`: the full selection, in the shape of `req`;
     /// - `read`: `{dataset, array, entry, positions}`, or null when nothing can be read;
     /// - `array`: the chosen array's `dtype`, `fill_value`, `levels`, `attrs`, `grid` and
-    ///   `title`; `style`: its symbology (`style::resolve`); `name`: a layer name.
+    ///   `title`; `style`: its symbology (`style::resolve`);
+    ///   `display`: the `units` values are shown in, the `scale` to multiply them by, and their
+    ///   `decimals` (`units::Display`); `name`: a layer name;
+    /// - `maps`: URLs of maps of it (`urls::map_urls`), when a Gulfo server draws them.
+    ///
+    /// With `"compact": true` in `req`, a choice of many regular values has `ranges` in place
+    /// of its `options` (`ranges::compact`).
     pub fn state(&self, req: &Value) -> Result<Value> {
+        let dims = req.get("dims").and_then(Value::as_object).cloned().unwrap_or_default();
+        self.state_of(req, &|_| dims.clone())
+    }
+
+    /// The same for a selection written as the parameters of a URL, decoded: `dataset`,
+    /// `array`, `facet_<name>`, dimensions as map URLs have them (`selection`), `tool` as JSON
+    /// and `compact=true`. As in `state`, what names nothing is ignored.
+    pub fn state_query(&self, query: &[(String, String)]) -> Result<Value> {
+        let mut req = json!({"facets": {}});
+        let mut dims = vec![];
+        for (k, v) in query {
+            match k.as_str() {
+                "dataset" | "array" => req[k] = v.clone().into(),
+                "compact" => req[k] = (v == "true").into(),
+                "tool" => req[k] = serde_json::from_str(v).map_err(|e| value_err(format!("tool isn't JSON: {e}")))?,
+                _ => match k.strip_prefix("facet_") {
+                    Some(name) => {
+                        let Root::Library { records, .. } = &self.root else { continue };
+                        let values: Vec<Value> = records.iter().map(|r| facets::facet(r, name)).collect();
+                        if let Some(x) = selection::find(&values, v) {
+                            req["facets"][name] = x;
+                        }
+                    }
+                    None => dims.push((k.clone(), v.clone())),
+                },
+            }
+        }
+        self.state_of(&req, &|sc| selection::wanted(sc, &dims))
+    }
+
+    /// The state for `req`, whose values for the dimensions of an array are `dims`.
+    fn state_of(&self, req: &Value, dims: &dyn Fn(&Schema) -> Map<String, Value>) -> Result<Value> {
+        let mut st = self.choose(req, dims)?;
+        if req["compact"] == true
+            && let Some(c) = st["choices"].as_array_mut()
+        {
+            c.iter_mut().for_each(ranges::compact);
+        }
+        Ok(st)
+    }
+
+    fn choose(&self, req: &Value, asked: &dyn Fn(&Schema) -> Map<String, Value>) -> Result<Value> {
         let obj = |k: &str| req.get(k).and_then(Value::as_object).cloned().unwrap_or_default();
         let s = |k: &str| req.get(k).and_then(Value::as_str);
         let mut choices = Vec::new();
@@ -333,7 +382,7 @@ impl Browser {
         let sc = &schemas[array];
         here.retain(|t| t.takes_array(&sc.attrs));
         let cov = target.coverage(name)?;
-        let mut d = cascade::cascade(&sc.catalog, &sc.axes, sc.shape(0)[0], cov.as_deref(), &sc.attrs, &obj("dims"));
+        let mut d = cascade::cascade(&sc.catalog, &sc.axes, sc.shape(0)[0], cov.as_deref(), &sc.attrs, &asked(sc));
         if !here.is_empty() {
             let list: Vec<Value> = here.iter().map(|t| t.summary()).collect();
             d.choices.iter_mut().for_each(|c| c["tools"] = list.clone().into());
@@ -361,11 +410,7 @@ impl Browser {
         let (pchoices, pvals) = tools::param_choices(tool, &d.choices[row], &treq_params, dflt);
         let mut tsel = json!({"id": tool.id, "dimension": dim, "params": pvals});
         let mut params = pvals.clone();
-        params.insert(tool.dataset.clone(), target.id.clone().into());
-        params.insert(tool.dimension.clone(), dim.clone().into());
-        if let Some(a) = &tool.array {
-            params.insert(a.clone(), name.clone().into());
-        }
+        tool.bind(&mut params, &target.id, &dim, name);
         let mut base = d.choices;
         base[row]["tool"] = tool.id.clone().into();
         let mut dims = d.selection;
@@ -386,7 +431,7 @@ impl Browser {
             return Ok(json!({"choices": choices, "selection": selection, "read": null, "error": "the tool has no outputs"}));
         };
         let osc = inst.schema(oname)?;
-        let mut want = obj("dims");
+        let mut want = asked(&osc);
         want.remove(&dim);
         let d2 = cascade::cascade(&osc.catalog, &osc.axes, osc.shape(0)[0], None, &osc.attrs, &want);
         // the input's rows, in order, with the output's choices for the dimensions it keeps
@@ -504,7 +549,7 @@ impl Browser {
             _ => Value::Null,
         };
         let layer = if labels.is_empty() { title } else { format!("{title}: {}", labels.join(", ")) };
-        Ok(json!({
+        let mut st = json!({
             "choices": choices,
             "selection": selection,
             "read": read,
@@ -518,8 +563,41 @@ impl Browser {
                 "kind": target.kind_name(),
             },
             "style": style::resolve(&sc.attrs),
+            "display": Display::of(&sc.attrs).to_json(),
             "name": layer,
-        }))
+        });
+        if !st["read"].is_null()
+            && let Root::Library { lib, .. } = &self.root
+            && let Some(m) = self.maps(&st, &lib.location.to_string_lossy(), &lib.data["server"])
+        {
+            st["maps"] = m;
+        }
+        Ok(st)
+    }
+
+    /// The URLs of maps of what `st`, a state, selects, if the library at URL `location`, whose
+    /// record's `server` object is `server`, has a server that draws them (`urls::map_urls`).
+    pub fn maps(&self, st: &Value, location: &str, server: &Value) -> Option<Value> {
+        let Root::Library { lib, tools, .. } = &self.root else { return None };
+        let none = Map::new();
+        let mut query = vec![];
+        let selection = &st["selection"];
+        let mut id = st["read"]["dataset"].as_str()?;
+        let name = st["read"]["array"].as_str()?;
+        let grid = self.grid(id, name).ok()?;
+        if let Some(t) = selection["tool"]["id"].as_str() {
+            // the tool's analysis, with its parameters
+            let tool = tools.iter().find(|x| x.id == t)?;
+            let mut params = selection["tool"]["params"].as_object().cloned().unwrap_or_default();
+            tool.bind(&mut params, selection["dataset"].as_str()?, selection["tool"]["dimension"].as_str()?, selection["array"].as_str()?);
+            let (_, rec) = lib.dataset_by_id(t).ok()??;
+            query = urls::params_query(&rec["params"], &params)?;
+            id = t;
+        }
+        query.extend(urls::dims_query(selection["dims"].as_object().unwrap_or(&none)));
+        let whole = if let Grid::Subset(s) = &*grid { &s.grid } else { &grid };
+        let cells = whole.fingerprint().filter(|_| matches!(&**whole, Grid::Irregular(_)));
+        urls::map_urls(location, server, id, name, &query, cells)
     }
 
     /// Read what `read` (from `state`) selects at `spatial` positions (rows and columns of a
