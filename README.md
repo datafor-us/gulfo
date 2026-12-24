@@ -140,8 +140,10 @@ A library is a `gulfo-library.json` listing the Gulfo files under a directory: d
 ```python
 gulfo.write_library("outputs/", title="Model outputs")   # or: gulfo library outputs/ --title "Model outputs"
 lib = gulfo.open_library("https://example.org/outputs/")  # a path, a directory, or a URL prefix
-[d["href"] for d in lib.datasets]
-f = lib.open("stage/annual.gulfo")                        # grids are found through the library
+[d["id"] for d in lib.datasets]
+ds = lib.dataset("stage")                                 # by id: reads only what you select
+ds["stage"].read(year=2040, window=(0, 512, 0, 512))
+f = lib.open("stage/annual.gulfo")                        # the file itself; grids are found through the library
 f = gulfo.open(url, grids=lib)                            # or pass a library (or its path / URL) as grids=
 lib.stale()                                              # records whose file changed since (`gulfo stale outputs/`)
 ```
@@ -212,11 +214,21 @@ f = gulfo.open("https://example.org/depth/depth_000.gulfo",
 - Chunk ranges read are kept in an LRU cache of up to `cache` bytes. A chunk spans several positions of the named axes, so stepping along them (the next year of the same window) usually needs no requests.
 - `open_collection` takes the same `reader_options`, for the index and every member.
 - Requests go through the proxy that `ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` names, except for `NO_PROXY` hosts. `reader_options={"proxy": url}` sets another (`http`, `https`, `socks4`, `socks4a` or `socks5`), and `"proxy": ""` connects directly.
-- `reader_options={"fetch": f}` hands the requests to another HTTP client, such as a host application's (for its proxies, authentication and certificates). `f` takes a list of `(url, range)` pairs (`range` is a `Range` header value, or None for the whole resource) and returns, in order, a `(status, content_range, body)` tuple or an exception for each. Gulfo still checks the statuses and ranges, merges, splits and caches. One call carries all the ranges a read needs, so `f` should make them concurrently. In Rust, the same is a `Transport` in `HttpOptions`; without the `http` feature, a transport is the only way to read URLs.
+- `reader_options={"fetch": f}` hands the requests to another HTTP client, such as a host application's (for its proxies, authentication and certificates). `f` takes a list of `(url, range)` pairs (`range` is a `Range` header value, or None for the whole resource), plus `(url, None, body)` triples for a POST of a JSON body to a Gulfo server, and returns, in order, a `(status, content_range, body)` tuple or an exception for each. Gulfo still checks the statuses and ranges, merges, splits and caches. One call carries all the ranges a read needs, so `f` should make them concurrently. In Rust, the same is a `Transport` in `HttpOptions`; without the `http` feature, a transport is the only way to read URLs.
 - Grid sources at URLs take their own options: `gulfo.Grids(url, reader_options=...)`.
 - `f.io_stats` reports the ranges asked for, the requests issued and the bytes they returned; a collection's `io_stats` sums them over the members opened so far.
 
 Remote files are read-only. Don't compact a file in place while it is being served (§6.1 in SPEC.md); compact it to a new name and swap.
+
+### Servers
+
+Reading files over HTTP fetches whole chunks, which is slow on slow connections and for analyses that read a lot of data. A Gulfo server (SERVER.md) runs next to a library and sends just the values a read selects. It evaluates analyses next to the data and sends only the results:
+
+```sh
+cargo run --release -p gulfo-server -- serve /data/library
+```
+
+Clients need no changes. The library record the server serves names its API. `gulfo.browse.Browser` (and so the QGIS plugin) and analyses whose inputs are library datasets read selections, browse the catalog and run analyses through the API, and get the same bits as reading the files. In Python, `Library.dataset(id)` reads through the server too. The files are still served as they are, so `Library.open` still returns a `File` that reads its file directly. `gulfo.open_library(url, reader_options={"direct": True})` makes everything read the files.
 
 ### Speed
 

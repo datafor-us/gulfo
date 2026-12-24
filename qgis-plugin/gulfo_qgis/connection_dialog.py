@@ -1,12 +1,14 @@
 """The connection dialog: New/Edit Gulfo Connection, and Open Gulfo Data (the same form
-without a name). It sets a location (with recent ones), the read mode, the HTTP client and
-the QGIS authentication configuration for URLs."""
+without a name). It sets a location (with recent ones), the read mode, and for URLs the
+HTTP client, whether to read a server's files directly, and the QGIS authentication
+configuration."""
 
 from __future__ import annotations
 
 from qgis.core import QgsSettings
 from qgis.gui import QgsAuthConfigSelect
 from qgis.PyQt.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -31,6 +33,10 @@ CLIENT_NOTES = {
     "qgis": "Follows QGIS's network settings: proxy, timeout, SSL and authentication.",
     "gulfo": "Faster (about 1 ms less per request). Uses QGIS's proxy, but not its authentication or SSL settings.",
 }
+DIRECT_NOTE = (
+    "When a Gulfo server serves the library, read its files with range requests instead of asking the server "
+    "for the values. Slower on slow connections and for analyses, which then run in QGIS."
+)
 
 
 def recent() -> list[str]:
@@ -106,6 +112,10 @@ class ConnectionDialog(QDialog):
         self.client_note = QLabel()
         self.client_note.setWordWrap(True)
         form.addRow("", self.client_note)
+        self.direct = QCheckBox("Read files directly")
+        self.direct.setChecked(bool(conn["direct"]))
+        self.direct.setToolTip(DIRECT_NOTE)
+        form.addRow("", self.direct)
         lay.addWidget(details)
 
         self.auth_box = QGroupBox("Authentication")
@@ -138,6 +148,7 @@ class ConnectionDialog(QDialog):
             "authcfg": self.auth.configId() or "",
             "prefer": self.prefer.currentData(),
             "client": self.client.currentData(),
+            "direct": self.direct.isChecked(),
         }
         if self.named:
             conn["name"] = self.name.text().strip()
@@ -155,6 +166,7 @@ class ConnectionDialog(QDialog):
         self.client.setEnabled(url)
         self.client_note.setText(f"<small>{CLIENT_NOTES[client]}</small>")
         self.client_note.setEnabled(url)
+        self.direct.setEnabled(url)
         self.auth_box.setEnabled(url and client == "qgis")
         problem = self.problem_text()
         self.problem.setText(problem or "")

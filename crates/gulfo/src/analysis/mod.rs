@@ -9,6 +9,7 @@ pub mod materialize;
 pub mod plan;
 pub mod project;
 pub mod reduce;
+pub mod remote;
 mod tile;
 pub mod value;
 pub mod yaml;

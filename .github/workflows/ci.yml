@@ -47,6 +47,19 @@ jobs:
       # the core crate only: the C and Fortran ABI tests need a Unix toolchain
       - run: cargo test -p gulfo
 
+  wasm:
+    name: Rust (WebAssembly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # browsers fetch for Gulfo through a Transport, so the core builds without ureq
+      - run: cargo clippy -p gulfo --no-default-features --features analysis --target wasm32-unknown-unknown
+
   msrv:
     name: Rust (minimum version)
     runs-on: ubuntu-latest
@@ -83,6 +96,8 @@ jobs:
       - name: Independent reader
         working-directory: reference
         run: uv run --locked pytest
+      - name: Server (for the bindings' server tests)
+        run: cargo build --locked -p gulfo-server
       - name: Bindings (checked by the independent reader)
         working-directory: crates/gulfo-py
         run: uv run --locked pytest
@@ -112,6 +127,8 @@ jobs:
           cache-environment: true
       - name: Vendor the gulfo package into the plugin
         run: python3 qgis-plugin/build.py
+      - name: Server (for the tests that read through one)
+        run: cargo build --locked -p gulfo-server
       - name: Tests (the test data is written through the gulfo-py environment)
         working-directory: qgis-plugin
         shell: bash -el {0}

@@ -58,6 +58,8 @@ __all__ = [
     "Collection",
     "CollectionError",
     "Crosswalk",
+    "Dataset",
+    "DatasetArray",
     "File",
     "FormatError",
     "Grid",
@@ -70,6 +72,7 @@ __all__ = [
     "__version__",
     "allow_outside_paths",
     "build_library",
+    "chunk_cache_stats",
     "clean_coverage",
     "compact",
     "create",
@@ -80,6 +83,7 @@ __all__ = [
     "open_crosswalk",
     "open_file",
     "open_library",
+    "set_chunk_cache",
     "set_limits",
     "set_lock_wait",
     "snap",
@@ -1524,6 +1528,22 @@ def set_limits(*, json_bytes: int | None = None, table_bytes: int | None = None,
     return dict(zip(("json_bytes", "table_bytes", "chunk_bytes"), old, strict=True))
 
 
+def set_chunk_cache(nbytes: int) -> int:
+    """Keep up to ``nbytes`` of decoded chunks in memory, shared by every file the process
+    reads, so that reads touching the same chunks again (the next cell's series, a map
+    panned back) skip fetching and decoding them; 0 (the default) turns the cache off and
+    empties it. With the cache on, reads decode whole chunks rather than only the part they
+    need, so it suits interactive use more than reads that touch each chunk once. Files open
+    for writing don't use it. Returns the previous budget."""
+    return _gulfo.set_chunk_cache(int(nbytes))
+
+
+def chunk_cache_stats() -> dict:
+    """The decoded-chunk cache's ``capacity`` and the ``bytes`` and ``chunks`` it holds, with
+    the ``hits`` and ``misses`` of its lookups since the process started."""
+    return dict(zip(("capacity", "bytes", "chunks", "hits", "misses"), _gulfo.chunk_cache_stats(), strict=True))
+
+
 def set_lock_wait(wait: bool = True) -> None:
     """Make writers wait for another writer's lock on a file instead of failing at once
     (SPEC §6.2). Off by default."""
@@ -1570,13 +1590,88 @@ def write_library(root, *, title=None, description=None, attrs=None, max_distinc
                                          max_distinct, _bbox_wgs84, _json_or_none(facets)))
 
 
+class DatasetArray(_Reads):
+    """An array of a dataset from ``Library.dataset``, read like a file's array."""
+
+    def __init__(self, dataset: Dataset, name: str):
+        self.dataset = dataset
+        self.name = name
+        native = dataset._native
+        self.meta = json.loads(native.array_meta(name))
+        self.dtype = np.dtype(self.meta["dtype"])
+        self.fill_value = _fill(self.meta["fill_value"])
+        self.levels = self.meta["levels"]
+        self.n_entries = self.meta["n_entries"]
+        self.chunks = tuple(self.meta["chunks"])
+        self.overview = self.meta["overview"]
+        self.attrs = self.meta["attrs"]
+        self.catalog = _table.to_polars(native.catalog(name))
+        self.grid = _grid_of(native.grid(name))
+        self._ax = [_AxisView(a["name"], _table.values_from_native(native.axis(name, a["name"])), a["sorted"])
+                    for a in self.meta["axes"]]
+
+    @property
+    def _native(self):
+        return self.dataset._native
+
+    def _axes(self):
+        return self._ax
+
+    def read(self, entries=None, *, prefer="exact", **kw) -> Selection:
+        """As ``Array.read``; ``prefer`` applies to analyses, as in ``AnalysisOutput.read``."""
+        return super().read(entries, _extra=(prefer,), **kw)
+
+    def is_exact(self, level=0, prefer="exact") -> bool:
+        """Whether a read at ``level`` with ``prefer`` gives exact values (always, but for analyses)."""
+        return self._native.is_exact(self.name, level, prefer)
+
+    def __repr__(self):
+        return f"DatasetArray({self.name!r}, {self.dtype}, shape={self.shape()}, dims={self.dims})"
+
+
+class Dataset:
+    """A library dataset opened for reading (``Library.dataset``): a file, collection or
+    analysis, read from its file or through the library's server. ``ds["array"].read(...)``
+    selects as ``Array.read`` does; arrays open on first use."""
+
+    def __init__(self, native):
+        self._native = native
+        info = json.loads(native.info())
+        self.id = info["id"]
+        self.title = info["title"]
+        #: ``"file"``, ``"collection"`` or ``"analysis"``.
+        self.kind = info["kind"]
+        self.location = info["location"]
+        self.attrs = info["attrs"]
+        #: Whether reads go to a Gulfo server.
+        self.remote = info["remote"]
+        self.array_names = tuple(native.array_names())
+        self._arrays: dict[str, DatasetArray] = {}
+
+    def __getitem__(self, name) -> DatasetArray:
+        if name not in self._arrays:
+            if name not in self.array_names:
+                raise KeyError(f"dataset {self.id!r} has no array {name!r}")
+            self._arrays[name] = DatasetArray(self, name)
+        return self._arrays[name]
+
+    def __contains__(self, name):
+        return name in self.array_names
+
+    def __repr__(self):
+        where = "server" if self.remote else "file"
+        return f"Dataset({self.id!r}, {self.kind}, {where}: {list(self.array_names)!r})"
+
+
 class Library:
     """A library read from a ``gulfo-library.json`` file or URL. ``datasets``, ``grids``,
     ``crosswalks`` and ``children`` are its records, as in the file; ``href`` makes a
     record's href absolute. A ``Library`` is also a grid source (``grids=library``)."""
 
-    def __init__(self, native):
+    def __init__(self, native, reader_options=None):
         self._native = native
+        self._reader_options = reader_options
+        self._opened: dict[str, Dataset] = {}
         self.location = os.fspath(native.location)
         self.data = json.loads(native.data())
         self.title = self.data.get("title")
@@ -1602,7 +1697,7 @@ class Library:
     def child(self, rec_or_href) -> Library:
         h = self._h(rec_or_href)
         if h not in self._kids:
-            self._kids[h] = Library(self._native.child(h))
+            self._kids[h] = Library(self._native.child(h), self._reader_options)
         return self._kids[h]
 
     def walk(self):
@@ -1611,11 +1706,21 @@ class Library:
         for c in self.children:
             yield from self.child(c).walk()
 
-    def dataset(self, href) -> dict:
+    def record(self, href) -> dict:
+        """The dataset record with ``href``."""
         for d in self.datasets:
             if d["href"] == href:
                 return d
         raise KeyError(href)
+
+    def dataset(self, id) -> Dataset:
+        """The dataset with ``id``, here or in a child library, opened once for reading.
+        When a Gulfo server serves the library (SERVER.md) reads go through it, which sends
+        only the values selected; otherwise they read the file. Use ``open`` for the file
+        itself. Analyses with parameters lacking defaults need ``open_analysis``."""
+        if id not in self._opened:
+            self._opened[id] = Dataset(_gulfo.open_library_dataset(self._native, id, self._grids()._native))
+        return self._opened[id]
 
     def find(self, id) -> tuple[Library, dict] | None:
         """The library holding the dataset record with ``id``, and the record: this library's
@@ -1640,7 +1745,7 @@ class Library:
 
     def _grids(self) -> Grids:
         if self._resolver is None:
-            self._resolver = Grids(self)
+            self._resolver = Grids(self, reader_options=self._reader_options)
         return self._resolver
 
     def open(self, rec_or_href, mode="r", **kw) -> File:
@@ -1674,7 +1779,9 @@ class Library:
         return json.loads(self._native.stale())
 
 
-def open_library(location) -> Library:
+def open_library(location, *, reader_options=None) -> Library:
     """Read a library: a ``gulfo-library.json`` path or URL, or a directory or URL prefix
-    (ending in ``/``) that holds one."""
-    return Library(_gulfo.open_library(os.fspath(location)))
+    (ending in ``/``) that holds one. ``reader_options`` are as in ``open``, for the library,
+    its children and ``Library.dataset``; ``{"direct": True}`` reads a server's files
+    directly instead of through its API."""
+    return Library(_gulfo.open_library(os.fspath(location), reader_options), reader_options)

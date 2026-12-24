@@ -9,6 +9,7 @@ A source is a dict, stored as compact JSON in the layer's URI so projects reopen
 - ``prefer``: ``"exact"`` (default) or ``"speed"`` reads of analysis overviews;
 - ``authcfg``: a QGIS authentication configuration for reading URLs;
 - ``client``: ``"gulfo"`` to read URLs with Gulfo's own HTTP client (default QGIS's);
+- ``direct``: true to read a served library's files rather than through its server;
 - ``level``: the overview level vector layers draw (raster layers choose per request).
 
 Browsing sessions and resolved states are cached and shared by layers, their provider
@@ -16,7 +17,7 @@ clones and the data pane. Sessions are thread safe and release the GIL while rea
 session for a URL reads through QGIS's network access manager, or Gulfo's own client
 (``network``).
 
-``prefer``, ``authcfg`` and ``client`` come from the connection a layer was opened from
+``prefer``, ``authcfg``, ``client`` and ``direct`` come from the connection a layer was opened from
 (``connections``), and pass on to layers made from it (copies and analyses).
 """
 
@@ -52,7 +53,7 @@ def decode(uri: str) -> dict:
     return spec
 
 
-OPTIONS = ("prefer", "authcfg", "client")
+OPTIONS = ("prefer", "authcfg", "client", "direct")
 
 
 def options(spec: dict) -> dict:
@@ -61,12 +62,15 @@ def options(spec: dict) -> dict:
 
 
 def _browser_key(spec: dict) -> str:
-    return encode({k: spec.get(k) for k in ("source", "analysis", "authcfg", "client")})
+    return encode({k: spec.get(k) for k in ("source", "analysis", "authcfg", "client", "direct")})
 
 
 def reader_options(spec: dict, where: str | None = None) -> dict | None:
     """The reader options for a source (or for ``where`` read with its options)."""
-    return network.reader_options(where or location(spec), spec.get("authcfg") or "", spec.get("client") or "qgis")
+    opts = network.reader_options(where or location(spec), spec.get("authcfg") or "", spec.get("client") or "qgis")
+    if opts is not None and spec.get("direct"):
+        opts["direct"] = True
+    return opts
 
 
 def location(spec: dict) -> str | None:

@@ -17,6 +17,9 @@ pub enum Error {
     Value(String),
     #[error("{0}")]
     Analysis(String),
+    /// Work stopped at the deadline set with `pool::with_deadline` (a server's time limit).
+    #[error("{0}")]
+    Timeout(String),
     /// An error from a caller's function, such as a grid lookup, passed through unchanged.
     #[error(transparent)]
     External(Box<dyn std::error::Error + Send + Sync>),

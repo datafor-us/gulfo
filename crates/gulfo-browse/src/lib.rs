@@ -13,4 +13,4 @@ pub mod level;
 pub mod style;
 pub mod tools;
 
-pub use browser::{Browser, Target, grid_info};
+pub use browser::{Browser, Target, grid_info, open_dataset};

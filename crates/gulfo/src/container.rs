@@ -520,6 +520,14 @@ fn pread(f: &fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
     std::os::windows::fs::FileExt::seek_read(f, buf, off)
 }
 
+// elsewhere (WebAssembly), through the file's cursor
+#[cfg(not(any(unix, windows)))]
+fn pread(mut f: &fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    use std::io::{Read, Seek};
+    f.seek(std::io::SeekFrom::Start(off))?;
+    f.read(buf)
+}
+
 impl Source for FileSource {
     fn size(&self) -> u64 {
         self.size
@@ -1024,6 +1032,13 @@ fn same_file(_: &fs::File, path: &Path) -> Result<bool> {
 #[cfg(unix)]
 fn pwrite(f: &fs::File, buf: &[u8], off: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(f, buf, off)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pwrite(mut f: &fs::File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    use std::io::{Seek, Write};
+    f.seek(std::io::SeekFrom::Start(off))?;
+    f.write_all(buf)
 }
 
 #[cfg(windows)]

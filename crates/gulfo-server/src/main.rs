@@ -1,0 +1,115 @@
+//! `gulfo-server serve ROOT`: serve a directory or URL prefix of Gulfo data (SERVER.md).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use gulfo_server::{Config, Server, serve};
+
+#[derive(Parser)]
+#[command(version, about = "A server for Gulfo files, collections, analyses and libraries")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve ROOT: a directory, or a URL prefix ending in `/` whose files another server
+    /// holds. A directory without a gulfo-library.json gets one built in memory.
+    Serve {
+        root: String,
+        /// The address to listen on.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: String,
+        /// Evaluate library analyses only, not analysis documents clients send.
+        #[arg(long)]
+        no_custom_analyses: bool,
+        /// Don't serve the files themselves (library records excepted): clients must use
+        /// the API.
+        #[arg(long)]
+        no_files: bool,
+        /// An origin web pages may call the server from (CORS); `*` for any. Repeatable.
+        #[arg(long = "cors-origin")]
+        cors_origins: Vec<String>,
+        /// The most elements one read may select.
+        #[arg(long, default_value_t = 1 << 24)]
+        max_elements: usize,
+        /// The largest request body, in bytes.
+        #[arg(long, default_value_t = 1 << 20)]
+        max_body: usize,
+        /// Seconds one request may work.
+        #[arg(long, default_value_t = 60.0)]
+        timeout: f64,
+        /// Requests worked on at once (default: the number of CPUs).
+        #[arg(long)]
+        concurrency: Option<usize>,
+        /// Analyses kept by handle.
+        #[arg(long, default_value_t = 256)]
+        analysis_cache: usize,
+        /// Bytes of decoded chunks kept for later reads (0: none).
+        #[arg(long, default_value_t = 1 << 30)]
+        chunk_cache: u64,
+        /// Seconds between looks for changed files (0: never; SIGHUP still reloads on
+        /// Unix). Default: 5 for a directory, 60 for a URL root.
+        #[arg(long)]
+        watch: Option<f64>,
+        /// Seconds clients and caches may reuse GET answers without asking (default: they
+        /// ask each time, and get 304 Not Modified while the files are unchanged).
+        #[arg(long)]
+        max_age: Option<u64>,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let Command::Serve {
+        root,
+        addr,
+        no_custom_analyses,
+        no_files,
+        cors_origins,
+        max_elements,
+        max_body,
+        timeout,
+        concurrency,
+        analysis_cache,
+        chunk_cache,
+        watch,
+        max_age,
+    } = Cli::parse().command;
+    gulfo::cache::set_chunk_cache(chunk_cache);
+    let mut cfg = Config::new(root);
+    cfg.custom_analyses = !no_custom_analyses;
+    cfg.files = !no_files;
+    cfg.cors_origins = cors_origins;
+    cfg.max_elements = max_elements;
+    cfg.max_body = max_body;
+    cfg.timeout = Duration::from_secs_f64(timeout.max(0.001));
+    cfg.analysis_cache = analysis_cache;
+    let watch = watch.unwrap_or(if gulfo::is_url(&cfg.root) { 60.0 } else { 5.0 });
+    cfg.watch = Duration::from_secs_f64(watch.max(0.0));
+    cfg.max_age = max_age;
+    if let Some(c) = concurrency {
+        cfg.concurrency = c;
+    }
+    let server = match tokio::task::spawn_blocking(move || Server::new(cfg)).await.expect("startup") {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            eprintln!("gulfo-server: {e}");
+            std::process::exit(1);
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("gulfo-server: cannot listen on {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("gulfo-server: serving on http://{}/", listener.local_addr().map_or(addr, |a| a.to_string()));
+    if let Err(e) = serve(server, listener).await {
+        eprintln!("gulfo-server: {e}");
+        std::process::exit(1);
+    }
+}

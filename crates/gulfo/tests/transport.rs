@@ -70,7 +70,7 @@ fn reads_through_a_transport() {
         }
     }
     let batches = mem.batches.lock().unwrap();
-    assert_eq!(batches[0], vec![Request { url: url.into(), range: Some("bytes=-4096".into()) }]);
+    assert_eq!(batches[0], vec![Request::get(url, Some("bytes=-4096".into()))]);
     // chunk reads arrive as batches of several ranges
     assert!(batches.iter().any(|b| b.len() > 1));
     assert!(batches.iter().flatten().all(|r| r.url == url));
@@ -104,7 +104,7 @@ fn transport_errors_and_short_answers() {
     let mem = Arc::new(Memory { files: HashMap::from([(url.to_string(), lib)]), ..Memory::default() });
     let http = HttpOptions { transport: Some(mem.clone()), ..HttpOptions::default() };
     gulfo::Library::open_with(url, &http).unwrap();
-    assert_eq!(mem.batches.lock().unwrap()[0], vec![Request { url: url.into(), range: None }]);
+    assert_eq!(mem.batches.lock().unwrap()[0], vec![Request::get(url, None)]);
 }
 
 #[test]
@@ -131,6 +131,6 @@ fn servers_refusing_long_suffix_ranges() {
         }
         let batches = mem.batches.lock().unwrap();
         let retry = if with_size { format!("bytes=0-{}", n - 1) } else { format!("bytes=0-{}", http.tail - 1) };
-        assert_eq!(batches[1], vec![Request { url: url.into(), range: Some(retry) }]);
+        assert_eq!(batches[1], vec![Request::get(url, Some(retry))]);
     }
 }

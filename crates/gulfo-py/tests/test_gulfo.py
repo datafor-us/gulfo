@@ -496,7 +496,7 @@ def test_library_display_metadata(tmp_path):
     lib = gulfo.open_library(tmp_path)
     assert lib.data["facets"] == [*declared, {"name": "period"}, {"name": "model"}]
     assert list(lib.data).index("facets") < list(lib.data).index("grids")
-    rec = lib.dataset("a.gulfo")
+    rec = lib.record("a.gulfo")
     assert rec["attrs"]["facets"] == {"variable": "stage", "period": "annual"}
     depth = rec["arrays"]["depth"]
     assert depth["attrs"]["dimensions"][0]["long_name"] == "Run" and depth["attrs"]["style"]["type"] == "ramp"
@@ -1189,7 +1189,7 @@ def test_library_read(tmp_path, grid_file):
     assert text.startswith('{\n "gulfo_library": 1,\n "updated": "') and text.endswith("}\n")
     lb = gulfo.open_library(tmp_path)
     assert lb.location == str(tmp_path / "gulfo-library.json") and lb.title == "Lib"
-    fp = lb.dataset("reference.gulfo")["grid"]
+    fp = lb.record("reference.gulfo")["grid"]
     assert len(lb.crosswalks_for(fp)) == 1
     kid_fp = lb.children[0]["grids"][0]
     assert lb.grid_href(kid_fp) == str(tmp_path / "kid" / "r.gulfo")
@@ -1509,6 +1509,30 @@ def test_stream_read_errors_pass_through(tmp_path):
 
     with pytest.raises(ConnectionResetError, match="gone"):
         list(gulfo.stream.iter_stream(Flaky()))
+
+
+def test_chunk_cache(tmp_path):
+    path = tmp_path / "cache.gulfo"
+    _build_regular(path)
+    with gulfo.open(path) as f:
+        plain = f["depth"].read().data
+        series = f["depth"].read(0, window=(35, 36, 45, 46)).data
+    old = gulfo.set_chunk_cache(64 << 20)
+    try:
+        assert old == 0
+        before = gulfo.chunk_cache_stats()
+        with gulfo.open(path) as f:
+            np.testing.assert_array_equal(f["depth"].read().data, plain)
+            mid = gulfo.chunk_cache_stats()
+            assert mid["misses"] > before["misses"] and mid["chunks"] > 0
+            np.testing.assert_array_equal(f["depth"].read(0, window=(35, 36, 45, 46)).data, series)
+            np.testing.assert_array_equal(f["depth"].read().data, plain)
+        after = gulfo.chunk_cache_stats()
+        assert after["misses"] == mid["misses"] and after["hits"] > mid["hits"]
+        assert after["capacity"] == 64 << 20
+    finally:
+        assert gulfo.set_chunk_cache(old) == 64 << 20
+    assert gulfo.chunk_cache_stats()["bytes"] == 0
 
 
 def test_set_limits(tmp_path):

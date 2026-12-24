@@ -16,7 +16,7 @@ use crate::file::{File, Grids};
 use crate::grid::Grid;
 use crate::library::Library;
 use crate::overview::Method;
-use crate::remote::{HttpOptions, read_all_with};
+use crate::remote::{HttpOptions, is_url, read_all_with};
 use crate::table::{Column, Table};
 
 use super::doc::{self, Align, Calc, CastSpec, Document, InputSpec, Op, ProjectSpec, SelVal, SelectSpec};
@@ -210,6 +210,9 @@ pub struct Paths {
     pub http: HttpOptions,
     /// Analysis files being built, outermost first, to reject cycles.
     pub opening: Vec<PathBuf>,
+    /// The directory or URL prefix every path must stay inside, for analysis documents from
+    /// untrusted sources (a server's clients); None allows any path.
+    pub root: Option<PathBuf>,
 }
 
 /// Whether `p` names an analysis file.
@@ -219,13 +222,55 @@ pub fn is_analysis(p: &str) -> bool {
 
 impl Paths {
     pub fn new(base: PathBuf, grids: Arc<Grids>, library: Option<Arc<Library>>) -> Paths {
-        Paths { base, grids, library, http: HttpOptions::default(), opening: vec![] }
+        Paths { base, grids, library, http: HttpOptions::default(), opening: vec![], root: None }
     }
 
     /// These paths, reading URLs with `http`.
     pub fn with_http(mut self, http: HttpOptions) -> Paths {
         self.http = http;
         self
+    }
+
+    /// These paths, keeping every path inside `root` (a directory or URL prefix).
+    pub fn with_root(mut self, root: PathBuf) -> Paths {
+        self.root = Some(if is_url(&root) { root } else { root.canonicalize().unwrap_or(root) });
+        self
+    }
+
+    /// `p`, if it is inside `root` (when set). Errors name `shown`, so they don't reveal
+    /// where the root is.
+    fn confine(&self, p: PathBuf, shown: &str) -> Result<PathBuf> {
+        let Some(root) = &self.root else { return Ok(p) };
+        let outside = || err(format!("{shown}: outside the root directory"));
+        if is_url(root) || is_url(&p) {
+            let (r, s) = (root.to_string_lossy(), p.to_string_lossy());
+            let r = r.trim_end_matches('/');
+            let path = &s[..s.find(['?', '#']).unwrap_or(s.len())];
+            let inside = path.strip_prefix(r).is_some_and(|rest| rest.starts_with('/'))
+                && !path.split('/').any(|x| x == ".." || x.eq_ignore_ascii_case("%2e%2e"))
+                && !path.to_ascii_lowercase().contains("%2f");
+            return if inside { Ok(p) } else { Err(outside()) };
+        }
+        let mut norm = PathBuf::new();
+        for c in std::path::absolute(&p)?.components() {
+            match c {
+                std::path::Component::ParentDir => _ = norm.pop(),
+                std::path::Component::CurDir => {}
+                c => norm.push(c),
+            }
+        }
+        if !norm.starts_with(root) || norm.canonicalize().is_ok_and(|c| !c.starts_with(root)) {
+            return Err(outside());
+        }
+        Ok(norm)
+    }
+
+    /// `href` relative to `base`, inside `root`.
+    fn join(&self, href: &str) -> Result<PathBuf> {
+        if self.root.is_some() && is_url(&self.base) {
+            return self.confine(crate::remote::join(self.base.join("_"), href), href);
+        }
+        self.confine(self.base.join(href), href)
     }
 
     fn open(&self, p: &Path, params: &Map<String, Value>) -> Result<Arc<dyn Dataset>> {
@@ -241,6 +286,7 @@ impl Paths {
 
     /// Build the analysis in file `path`, with its hrefs relative to the file.
     pub fn analysis(&self, path: &Path, params: &Map<String, Value>) -> Result<Analysis> {
+        let path = &self.confine(path.to_path_buf(), &path.to_string_lossy())?;
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         if self.opening.contains(&key) {
             return Err(err(format!("{}: the analysis is its own input (a cycle)", path.display())));
@@ -257,6 +303,7 @@ impl Paths {
             library: self.library.clone(),
             http: self.http.clone(),
             opening,
+            root: self.root.clone(),
         };
         build(doc, &inner, params).map_err(|e| err(format!("{}: {e}", path.display())))
     }
@@ -287,6 +334,10 @@ pub fn instance_params(rec: &Value) -> Map<String, Value> {
 impl Resolver for Paths {
     fn dataset(&self, id: &str) -> Result<Arc<dyn Dataset>> {
         let lib = self.library.as_ref().ok_or_else(|| err(format!("dataset {id:?}: no library to look it up in")))?;
+        if let Some(c) = lib.server()? {
+            let source = super::remote::Source::Id(id.to_string());
+            return Ok(Arc::new(super::remote::RemoteDataset::open(c, source, &self.grids)?));
+        }
         let (p, rec) = lib.dataset_by_id(id)?.ok_or_else(|| err(format!("no dataset {id:?} in the library")))?;
         if rec.get("kind").and_then(Value::as_str) == Some("analysis") {
             return Ok(Arc::new(self.analysis_by_id(id, &Map::new())?));
@@ -304,7 +355,7 @@ impl Resolver for Paths {
         if href.contains("://") {
             return Err(err(format!("href {href:?}: URLs are not supported here")));
         }
-        self.open(&self.base.join(href), &Map::new())
+        self.open(&self.join(href)?, &Map::new())
     }
 
     fn grid(&self, fingerprint: &str) -> Result<Arc<Grid>> {
@@ -325,7 +376,7 @@ impl Resolver for Paths {
                     return open(&lib.href(&href(r))?).map(Some);
                 }
             }
-            return open(&self.base.join(n)).map(Some);
+            return open(&self.join(n)?).map(Some);
         }
         let (Some(fa), Some(fb), Some(lib)) = (a.fingerprint(), b.fingerprint(), &self.library) else { return Ok(None) };
         let other = |r: &Value| {

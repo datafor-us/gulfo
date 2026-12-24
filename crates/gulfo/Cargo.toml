@@ -29,6 +29,10 @@ http = ["dep:ureq"]
 # the analysis engine, with YAML analysis documents
 analysis = ["dep:saphyr-parser"]
 
+# in browsers, new file ids take their randomness from JavaScript
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { version = "1.26.1", features = ["v4", "js"] }
+
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 

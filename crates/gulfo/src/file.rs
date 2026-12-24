@@ -463,10 +463,19 @@ impl File {
         let gdef = manifest.get("grid").ok_or_else(|| format_err("manifest has no grid"))?.clone();
         crate::compat::check_requires(&gdef, false, "the file's grid")?;
         let grid = resolve_grid(&gdef, &src, grids)?;
+        let identity = Identity::from_manifest(&manifest);
+        // this version of the file in the decoded-chunk cache: commits move the footer
+        let tag = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (&identity.uuid, identity.generation, footer.offset, footer.length).hash(&mut h);
+            h.finish()
+        };
         let mut arrays = Vec::new();
         if let Some(m) = manifest.get("arrays").and_then(Value::as_object) {
             for (name, meta) in m {
-                let a = Array::new(name, meta, grid.clone(), src.clone())?;
+                let mut a = Array::new(name, meta, grid.clone(), src.clone())?;
+                a.cache_tag = Some(tag);
                 if a.levels > grid.levels() {
                     bail!("array {name:?} has {} overview levels; its grid has {}", a.levels, grid.levels());
                 }
@@ -477,7 +486,7 @@ impl File {
             path: path.to_path_buf(),
             attrs: manifest.get("attrs").cloned().unwrap_or_else(|| json!({})),
             crosswalk: manifest.get("crosswalk").cloned(),
-            identity: Identity::from_manifest(&manifest),
+            identity,
             written_by: SOFTWARE.to_string(),
             manifest,
             footer,
@@ -891,4 +900,11 @@ impl std::ops::IndexMut<&str> for File {
     fn index_mut(&mut self, name: &str) -> &mut Array {
         self.array_mut(name).unwrap_or_else(|| panic!("no array {name:?}"))
     }
+}
+
+/// Write a Gulfo file at `path` holding only `grid` (for a subset, its full grid), embedded:
+/// how a server sends a grid that isn't in a file of its own (SERVER.md §4.4).
+pub fn write_grid_file(grid: &Arc<Grid>, path: &Path) -> Result<()> {
+    File::write_grid(path, NewGrid::Embed(full_grid(grid).clone()))?;
+    Ok(())
 }

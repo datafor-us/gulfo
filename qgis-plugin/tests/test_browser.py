@@ -182,7 +182,7 @@ def test_connections(no_saved):
     connections.save({"name": "a", "location": "/x"})
     connections.save({"name": "b", "location": "https://h/lib/", "authcfg": "abc1234", "client": "gulfo", "prefer": "speed"})
     assert connections.names() == ["a", "b"]
-    assert connections.get("a") == {"name": "a", "location": "/x", "authcfg": "", "prefer": "exact", "client": "qgis"}
+    assert connections.get("a") == {"name": "a", "location": "/x", "authcfg": "", "prefer": "exact", "client": "qgis", "direct": False}
     assert connections.spec_for(connections.get("a")) == {"source": "/x"}
     assert connections.spec_for(connections.get("b")) == {
         "source": "https://h/lib/",
@@ -207,7 +207,7 @@ def test_connection_dialog(data, no_saved):
     assert d.windowTitle() == "New Gulfo Connection" and not ok.isEnabled()
     d.location_box.setEditText(str(data / "lib"))
     assert d.name.text() == "lib" and ok.isEnabled()
-    assert not d.auth_box.isEnabled() and not d.client.isEnabled()  # a local path
+    assert not d.auth_box.isEnabled() and not d.client.isEnabled() and not d.direct.isEnabled()  # a local path
     d.location_box.setEditText("https://example.com/data/lib/")
     assert d.name.text() == "lib" and d.auth_box.isEnabled()
     d.client.setCurrentIndex(d.client.findData("gulfo"))
@@ -217,7 +217,11 @@ def test_connection_dialog(data, no_saved):
     d._name_typed("mine")
     d.location_box.setEditText("https://example.com/other/")
     assert d.name.text() == "mine"  # typed names stay
-    assert d.connection() == {"name": "mine", "location": "https://example.com/other/", "authcfg": "", "prefer": "speed", "client": "gulfo"}
+    assert d.direct.isEnabled()
+    d.direct.setChecked(True)
+    assert d.connection() == {
+        "name": "mine", "location": "https://example.com/other/", "authcfg": "", "prefer": "speed", "client": "gulfo", "direct": True,
+    }
     connections.save(d.connection())
     d = ConnectionDialog(conn={"location": "/x"})
     d.name.setText("mine")
@@ -359,3 +363,41 @@ def test_browser_model(data, no_saved):
         if fav is not None:
             model.removeFavorite(fav)
         registry.removeProvider(prov)
+
+
+@pytest.mark.parametrize("client", ["qgis", "gulfo"])
+def test_reads_through_gulfo_server(data, client):
+    """A library a Gulfo server serves reads through it with either HTTP client, with the
+    same values as the files; ``direct`` reads the server's files instead."""
+    if range_server.gulfo_server_binary() is None:
+        pytest.skip("no gulfo-server binary (cargo build -p gulfo-server, or set GULFO_SERVER)")
+    import numpy as np
+
+    def values(spec):
+        """The layer's values, NaN where it has no data."""
+        layer = layers.create(spec)
+        assert layer.isValid(), spec
+        p = layer.dataProvider()
+        blk = p.block(1, layer.extent(), p.xSize(), p.ySize())
+        return np.array(
+            [
+                [np.nan if blk.isNoData(r, c) else blk.value(r, c) for c in range(blk.width())]
+                for r in range(blk.height())
+            ]
+        )
+
+    with range_server.gulfo_server(data / "lib") as url:
+        try:
+            local = values({"source": str(data / "lib"), "selection": {"dataset": "stage"}})
+            local_twice = values({"source": str(data / "lib"), "selection": {"dataset": "twice"}})
+            for direct in (False, True):
+                spec = {"source": url, "client": client, "selection": {"dataset": "stage"}, **({"direct": True} if direct else {})}
+                assert source.browser(spec).served is not direct
+                np.testing.assert_array_equal(values(spec), local)
+                np.testing.assert_array_equal(values({**spec, "selection": {"dataset": "twice"}}), local_twice)
+            # the Browser panel says how a connection reads
+            item = browser_items.LocationItem(None, url, "gulfo:/s", {"name": "s", "location": url, "client": client})
+            item.createChildren()
+            assert browser_items.SERVED in item.toolTip()
+        finally:
+            source.forget()

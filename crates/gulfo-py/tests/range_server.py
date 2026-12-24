@@ -1,20 +1,25 @@
 """A static file server that honours single HTTP Range requests (http.server doesn't),
-with optional added latency per request to imitate a remote object store, and an HTTP proxy
-for tests.
+with optional added latency per request to imitate a remote object store, an HTTP proxy
+for tests, and a runner for the gulfo-server binary.
 
     uv run --project crates/gulfo-py python crates/gulfo-py/tests/range_server.py DIR [--port 8765] [--latency-ms 20]
 """
 
 import argparse
+import contextlib
 import functools
 import http.server
 import os
 import re
 import select
+import shutil
 import socket
 import socketserver
+import subprocess
 import threading
 import time
+import urllib.request
+from pathlib import Path
 
 
 class RangeHandler(http.server.SimpleHTTPRequestHandler):
@@ -142,6 +147,44 @@ def proxy(log=None):
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def gulfo_server_binary() -> str | None:
+    """The gulfo-server to test with: ``$GULFO_SERVER``, the newest build in the
+    workspace's ``target/``, or one on ``PATH``."""
+    if p := os.environ.get("GULFO_SERVER"):
+        return p
+    target = Path(__file__).resolve().parents[3] / "target"
+    name = "gulfo-server.exe" if os.name == "nt" else "gulfo-server"
+    builds = [p for p in (target / "release" / name, target / "debug" / name) if p.exists()]
+    if builds:
+        return str(max(builds, key=lambda p: p.stat().st_mtime))
+    return shutil.which("gulfo-server")
+
+
+@contextlib.contextmanager
+def gulfo_server(root, exe=None, *args):
+    """Run ``gulfo-server serve root`` on a free port while in the block; yields its URL."""
+    exe = exe or gulfo_server_binary()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen([exe, "serve", os.fspath(root), "--addr", f"127.0.0.1:{port}", *args],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        for _ in range(400):
+            try:
+                urllib.request.urlopen(url, timeout=1).close()
+                break
+            except OSError:
+                if proc.poll() is not None:
+                    raise RuntimeError("gulfo-server exited") from None
+                time.sleep(0.05)
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(10)
 
 
 if __name__ == "__main__":

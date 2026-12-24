@@ -174,12 +174,26 @@ fn url_of(p: &Path) -> Result<&str> {
     p.to_str().ok_or_else(|| crate::error::value_err("URL is not valid UTF-8"))
 }
 
-/// One GET request: a URL and, optionally, a `Range` header value such as `bytes=0-99` or
-/// `bytes=-1048576` (the last 1 MiB).
+/// One request: a GET of a URL with, optionally, a `Range` header value such as
+/// `bytes=0-99` or `bytes=-1048576` (the last 1 MiB); or, with a `body`, a POST of that
+/// JSON body (`Content-Type: application/json`) to a Gulfo server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub url: String,
     pub range: Option<String>,
+    pub body: Option<Vec<u8>>,
+}
+
+impl Request {
+    /// A GET of `url`, of the bytes `range` names if any.
+    pub fn get(url: impl Into<String>, range: Option<String>) -> Request {
+        Request { url: url.into(), range, body: None }
+    }
+
+    /// A POST of the JSON `body` to `url`.
+    pub fn post(url: impl Into<String>, body: Vec<u8>) -> Request {
+        Request { url: url.into(), range: None, body: Some(body) }
+    }
 }
 
 /// A response: its HTTP status, `Content-Range` header and body. Redirects are followed, so
@@ -233,6 +247,9 @@ pub struct HttpOptions {
     /// Sends the requests in place of Gulfo's own client, which `workers`, `timeout` and
     /// `proxy` then don't apply to.
     pub transport: Option<Arc<dyn Transport>>,
+    /// Read a Gulfo server's files directly, with range requests, instead of asking the
+    /// server for selections (SERVER.md §2).
+    pub direct: bool,
 }
 
 impl Default for HttpOptions {
@@ -246,6 +263,7 @@ impl Default for HttpOptions {
             timeout: 30.0,
             proxy: None,
             transport: None,
+            direct: false,
         }
     }
 }
@@ -274,6 +292,11 @@ pub fn coalesce(ranges: &[Ref], gap: u64, max_len: Option<u64>) -> Vec<(u64, u64
 
 pub use http::HttpSource;
 
+/// The transport `opts` give, else Gulfo's own client (with the `http` feature).
+pub fn transport_for(opts: &HttpOptions) -> Result<Arc<dyn Transport>> {
+    http::transport(opts)
+}
+
 mod http {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -285,7 +308,7 @@ mod http {
     use crate::error::Result;
 
     /// The transport `opts` give, else Gulfo's own client.
-    fn transport(opts: &HttpOptions) -> Result<Arc<dyn Transport>> {
+    pub(super) fn transport(opts: &HttpOptions) -> Result<Arc<dyn Transport>> {
         match &opts.transport {
             Some(t) => Ok(t.clone()),
             None => own::client(opts),
@@ -316,7 +339,7 @@ mod http {
 
     pub(super) fn get_all(url: &str, opts: &HttpOptions) -> Result<Vec<u8>> {
         let t = transport(opts)?;
-        let r = send(&*t, &[Request { url: url.to_string(), range: None }]).pop().expect("one response")?;
+        let r = send(&*t, &[Request::get(url, None)]).pop().expect("one response")?;
         match r.status {
             200 => Ok(r.body),
             s => Err(status_err(url, s)),
@@ -374,9 +397,7 @@ mod http {
                 opts,
             };
             let tail = src.opts.tail.max(1);
-            let r = send(&*src.transport, &[Request { url: src.url.clone(), range: Some(format!("bytes=-{tail}")) }])
-                .pop()
-                .expect("one response");
+            let r = send(&*src.transport, &[Request::get(src.url.clone(), Some(format!("bytes=-{tail}")))]).pop().expect("one response");
             let (start, body, total) = match r {
                 // some servers (npm's `serve`, say) refuse a suffix longer than the file instead
                 // of sending the whole file: ask for it from the start, up to the size they give
@@ -438,14 +459,14 @@ mod http {
 
         /// One request with a `Range` header.
         fn fetch(&self, range: String) -> Result<(u64, Vec<u8>, Option<u64>)> {
-            let r = send(&*self.transport, &[Request { url: self.url.clone(), range: Some(range) }]).pop().expect("one response");
+            let r = send(&*self.transport, &[Request::get(self.url.clone(), Some(range))]).pop().expect("one response");
             self.body(r)
         }
 
         /// `(offset, length)` ranges, in one batch of requests.
         fn fetch_ranges(&self, ranges: &[(u64, u64)]) -> Vec<Result<Vec<u8>>> {
             let reqs: Vec<Request> =
-                ranges.iter().map(|&(o, n)| Request { url: self.url.clone(), range: Some(format!("bytes={o}-{}", o + n - 1)) }).collect();
+                ranges.iter().map(|&(o, n)| Request::get(self.url.clone(), Some(format!("bytes={o}-{}", o + n - 1)))).collect();
             send(&*self.transport, &reqs)
                 .into_iter()
                 .zip(ranges)
@@ -589,15 +610,21 @@ mod http {
         }
 
         impl Ureq {
-            /// One GET; a dropped connection is retried once.
+            /// One GET (or POST, with a body); a dropped connection is retried once.
             fn get(&self, r: &Request) -> Result<Response> {
                 let mut attempt = 0;
                 loop {
-                    let mut req = self.agent.get(&r.url);
-                    if let Some(range) = &r.range {
-                        req = req.header("Range", range);
-                    }
-                    let res = req.call().and_then(|mut resp| {
+                    let res = match &r.body {
+                        Some(b) => self.agent.post(&r.url).header("Content-Type", "application/json").send(&b[..]),
+                        None => {
+                            let mut req = self.agent.get(&r.url);
+                            if let Some(range) = &r.range {
+                                req = req.header("Range", range);
+                            }
+                            req.call()
+                        }
+                    };
+                    let res = res.and_then(|mut resp| {
                         let cr = resp.headers().get("content-range").and_then(|v| v.to_str().ok()).map(str::to_string);
                         let body = resp.body_mut().with_config().limit(u64::MAX).read_to_vec()?;
                         Ok(Response { status: resp.status().as_u16(), content_range: cr, body })

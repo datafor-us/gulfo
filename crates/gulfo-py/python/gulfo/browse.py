@@ -54,6 +54,11 @@ class Browser:
         lib = self._n.library
         return None if lib is None else os.fsdecode(lib)
 
+    @property
+    def served(self) -> bool:
+        """Whether reads go through a Gulfo server (SERVER.md) rather than to the files."""
+        return self._n.served
+
     def datasets(self) -> list[dict]:
         """The datasets offered, in library order: ``{id, title, kind, description?, facets}``."""
         return json.loads(self._n.datasets())

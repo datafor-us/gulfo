@@ -72,6 +72,10 @@ class _Item(QgsDataCollectionItem):
         return [mime_uri(self.gulfo_spec, self.name())]
 
 
+SERVED = "Read through a Gulfo server"
+FILES = "Reads the files"
+
+
 class LocationItem(_Item):
     """A library, collection index, file or analysis (in a folder, or a saved connection
     ``conn``); a library lists its datasets."""
@@ -91,8 +95,10 @@ class LocationItem(_Item):
             return []
         try:
             found = source.datasets(self.gulfo_spec)
+            served = source.browser(self.gulfo_spec).served
         except Exception as e:  # noqa: BLE001 - shown in the Browser panel
             return [QgsErrorItem(self, str(e), self.path() + "/error")]
+        self.setToolTip(f"{self.location}\n{SERVED if served else FILES}")
         return [DatasetItem(self, d) for d in found]
 
 

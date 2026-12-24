@@ -3,6 +3,7 @@
 #[cfg(feature = "analysis")]
 pub mod analysis;
 pub mod array;
+pub mod cache;
 pub mod codecs;
 pub mod collection;
 pub mod compact;
@@ -18,6 +19,7 @@ pub mod jcs;
 pub mod library;
 pub mod overview;
 pub mod pool;
+pub mod protocol;
 pub mod remote;
 pub mod stream;
 pub mod table;
@@ -33,5 +35,5 @@ pub use file::{CreateOptions, File, GridLookup, GridSource, GridTarget, Grids, I
 pub use grid::{Grid, NewCells, NewIrregular, NewLevel, RegularGrid};
 pub use library::{BboxFn, Library, LibraryOptions, build_library, write_library};
 pub use pool::default_workers;
-pub use remote::{HttpOptions, HttpSource, Request, Response, Transport, is_url};
+pub use remote::{HttpOptions, HttpSource, Request, Response, Transport, is_url, transport_for};
 pub use stream::{Event as StreamEvent, StreamReader};

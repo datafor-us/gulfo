@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use gulfo::analysis::levels::Prefer;
 use gulfo::analysis::plan::{self, Analysis, Dataset, Paths, Schema};
+use gulfo::analysis::remote::{RemoteDataset, Source};
 use gulfo::data::NdArray;
 use gulfo::{Collection, Error, File, Grid, Grids, HttpOptions, Library, ReadOptions, Result, is_url};
 use serde_json::{Map, Value, json};
@@ -19,6 +20,8 @@ pub enum Kind {
     File(Arc<File>),
     Collection(Arc<Collection>),
     Analysis(Arc<Analysis>),
+    /// A dataset on a Gulfo server (SERVER.md).
+    Remote(Arc<RemoteDataset>),
 }
 
 pub struct Target {
@@ -35,6 +38,7 @@ impl Target {
             Kind::File(f) => &**f,
             Kind::Collection(c) => &**c,
             Kind::Analysis(a) => &**a,
+            Kind::Remote(r) => &**r,
         }
     }
 
@@ -54,6 +58,7 @@ impl Target {
     pub fn coverage(&self, array: &str) -> Result<Option<Vec<Vec<i64>>>> {
         match &self.kind {
             Kind::File(f) => Ok(Some(f.array(array).ok_or_else(|| value_err(format!("no array {array:?}")))?.coverage()?)),
+            Kind::Remote(r) => Ok(r.coverage(array)?.map(|c| (*c).clone())),
             _ => Ok(None),
         }
     }
@@ -62,6 +67,7 @@ impl Target {
     pub fn read(&self, array: &str, idx: &[Vec<usize>], level: usize, prefer: Prefer) -> Result<NdArray> {
         match &self.kind {
             Kind::Analysis(a) => a.read_with(array, idx, level, prefer),
+            Kind::Remote(r) => r.read_with(array, idx, level, Some(prefer)),
             _ => self.dataset().read(array, idx, level),
         }
     }
@@ -70,16 +76,27 @@ impl Target {
     pub fn is_exact(&self, array: &str, level: usize, prefer: Prefer) -> Result<bool> {
         match &self.kind {
             Kind::Analysis(a) => a.is_exact(array, level, prefer),
+            Kind::Remote(r) => r.is_exact(array, level, prefer),
             _ => Ok(true),
         }
     }
 
-    fn kind_name(&self) -> &'static str {
-        match self.kind {
+    pub fn kind_name(&self) -> &'static str {
+        match &self.kind {
             Kind::File(_) => "file",
             Kind::Collection(_) => "collection",
             Kind::Analysis(_) => "analysis",
+            Kind::Remote(r) => match r.kind.as_str() {
+                "analysis" => "analysis",
+                "collection" => "collection",
+                _ => "file",
+            },
         }
+    }
+
+    /// The dataset, to read through the `Dataset` trait.
+    pub fn as_dataset(&self) -> &dyn Dataset {
+        self.dataset()
     }
 }
 
@@ -139,32 +156,37 @@ impl Browser {
         let loc = location.as_ref().to_path_buf();
         if is_library(&loc) {
             let lib = Arc::new(Library::open_with(&loc, &http)?);
-            let mut lists: Vec<Vec<Value>> = Vec::new();
-            let mut records = Vec::new();
-            let mut tools = Vec::new();
-            lib.walk(&mut |l| {
-                lists.push(l.data.get("facets").and_then(Value::as_array).cloned().unwrap_or_default());
-                for d in l.datasets() {
-                    let Some(h) = d.get("href").and_then(Value::as_str) else { continue };
-                    let mut r = d.clone();
-                    r["_location"] = l.href(h)?.to_string_lossy().into_owned().into();
-                    if let Some(t) = Tool::parse(&r) {
-                        tools.push(t);
-                    } else if !is_template(&r) && r.get("listed") != Some(&Value::Bool(false)) {
-                        records.push(r);
-                    }
-                }
-                Ok(())
-            })?;
-            let refs: Vec<&[Value]> = lists.iter().map(Vec::as_slice).collect();
             let grids = Arc::new(Grids::new(vec![lib.grid_source()]).with_http(http.clone()));
-            let root = Root::Library { facets: facets::merge(&refs), records, tools, lib: lib.clone() };
-            return Ok(Browser { location: lib.location.clone(), root, grids, http, opened: Mutex::new(HashMap::new()) });
+            return Browser::from_library(lib, grids, http);
         }
         let grids = Arc::new(Grids::new(vec![]).with_http(http.clone()));
         let id = stem(&loc);
         let t = open_target(&loc, &id, None, &json!({}), &grids, &http)?;
         Ok(Browser { location: loc, root: Root::Single(Arc::new(t)), grids, http, opened: Mutex::new(HashMap::new()) })
+    }
+
+    /// A session over a library already read, finding grids in `grids`.
+    pub fn from_library(lib: Arc<Library>, grids: Arc<Grids>, http: HttpOptions) -> Result<Browser> {
+        let mut lists: Vec<Vec<Value>> = Vec::new();
+        let mut records = Vec::new();
+        let mut tools = Vec::new();
+        lib.walk(&mut |l| {
+            lists.push(l.data.get("facets").and_then(Value::as_array).cloned().unwrap_or_default());
+            for d in l.datasets() {
+                let Some(h) = d.get("href").and_then(Value::as_str) else { continue };
+                let mut r = d.clone();
+                r["_location"] = l.href(h)?.to_string_lossy().into_owned().into();
+                if let Some(t) = Tool::parse(&r) {
+                    tools.push(t);
+                } else if !is_template(&r) && r.get("listed") != Some(&Value::Bool(false)) {
+                    records.push(r);
+                }
+            }
+            Ok(())
+        })?;
+        let refs: Vec<&[Value]> = lists.iter().map(Vec::as_slice).collect();
+        let root = Root::Library { facets: facets::merge(&refs), records, tools, lib: lib.clone() };
+        Ok(Browser { location: lib.location.clone(), root, grids, http, opened: Mutex::new(HashMap::new()) })
     }
 
     /// A session over an analysis given as text (YAML, or JSON if `json_doc`), with paths
@@ -180,10 +202,24 @@ impl Browser {
     ) -> Result<Browser> {
         let lib = library.map(|l| Library::open_with(l, &http)).transpose()?.map(Arc::new);
         let grids = Arc::new(Grids::new(lib.iter().map(|l| l.grid_source()).collect()).with_http(http.clone()));
+        let server = lib.as_ref().map(|l| l.server()).transpose()?.flatten();
         let paths = Paths::new(base.clone(), grids.clone(), lib).with_http(http.clone());
         let a = plan::build(gulfo::analysis::doc::parse(text, json_doc)?, &paths, &Map::new())?;
         let title = a.title.clone().unwrap_or_else(|| id.to_string());
-        let t = Target { id: id.into(), title, location: base.clone(), kind: Kind::Analysis(Arc::new(a)) };
+        // a server that takes analysis documents evaluates one whose inputs are all library
+        // datasets, and sends just the results (SERVER.md §5)
+        let pushed = match server {
+            Some(c) if c.custom_analyses() && a.inputs.iter().all(|i| i.dataset.is_some() && i.href.is_none()) => {
+                let src = Source::Analysis(json!({"doc": text, "format": if json_doc { "json" } else { "yaml" }, "params": {}}));
+                RemoteDataset::open(c, src, &grids).ok()
+            }
+            _ => None,
+        };
+        let kind = match pushed {
+            Some(r) => Kind::Remote(Arc::new(r)),
+            None => Kind::Analysis(Arc::new(a)),
+        };
+        let t = Target { id: id.into(), title, location: base.clone(), kind };
         Ok(Browser { location: base, root: Root::Single(Arc::new(t)), grids, http, opened: Mutex::new(HashMap::new()) })
     }
 
@@ -219,7 +255,10 @@ impl Browser {
                     .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
                     .ok_or_else(|| value_err(format!("no dataset {id:?} in the library")))?;
                 let loc = PathBuf::from(r["_location"].as_str().unwrap_or_default());
-                let t = Arc::new(open_target(&loc, id, Some(lib), r, &self.grids, &self.http)?);
+                let t = Arc::new(match lib.server()? {
+                    Some(c) => remote_target(c, Source::Id(id.to_string()), id, &loc, r, &self.grids)?,
+                    None => open_target(&loc, id, Some(lib), r, &self.grids, &self.http)?,
+                });
                 self.opened.lock().unwrap().insert(id.to_string(), t.clone());
                 Ok(t)
             }
@@ -422,10 +461,17 @@ impl Browser {
         if let Some(t) = self.opened.lock().unwrap().get(&key) {
             return Ok(t.clone());
         }
-        let paths = Paths::new(PathBuf::new(), self.grids.clone(), Some(lib.clone())).with_http(self.http.clone());
-        let a = paths.analysis_by_id(&tool.id, params)?;
-        let title = a.title.clone().unwrap_or_else(|| tool.title.clone());
-        let t = Arc::new(Target { id: key.clone(), title, location: lib.location.clone(), kind: Kind::Analysis(Arc::new(a)) });
+        let t = if let Some(c) = lib.server()? {
+            let src = Source::Analysis(json!({"id": tool.id, "params": params}));
+            let r = RemoteDataset::open(c, src, &self.grids)?;
+            let title = r.title.clone().unwrap_or_else(|| tool.title.clone());
+            Arc::new(Target { id: key.clone(), title, location: lib.location.clone(), kind: Kind::Remote(Arc::new(r)) })
+        } else {
+            let paths = Paths::new(PathBuf::new(), self.grids.clone(), Some(lib.clone())).with_http(self.http.clone());
+            let a = paths.analysis_by_id(&tool.id, params)?;
+            let title = a.title.clone().unwrap_or_else(|| tool.title.clone());
+            Arc::new(Target { id: key.clone(), title, location: lib.location.clone(), kind: Kind::Analysis(Arc::new(a)) })
+        };
         self.opened.lock().unwrap().insert(key, t.clone());
         Ok(t)
     }
@@ -554,9 +600,53 @@ impl Browser {
             Root::Single(_) => None,
         }
     }
+
+    /// Whether the session reads through a Gulfo server (SERVER.md) rather than the files.
+    pub fn served(&self) -> bool {
+        match &self.root {
+            Root::Library { lib, .. } => matches!(lib.server(), Ok(Some(_))),
+            Root::Single(t) => matches!(t.kind, Kind::Remote(_)),
+        }
+    }
 }
 
-fn open_target(loc: &Path, id: &str, lib: Option<&Arc<Library>>, rec: &Value, grids: &Arc<Grids>, http: &HttpOptions) -> Result<Target> {
+/// The dataset `source` of the server `client` talks to, as library record `rec` at `loc`.
+fn remote_target(
+    client: Arc<gulfo::protocol::Client>,
+    source: Source,
+    id: &str,
+    loc: &Path,
+    rec: &Value,
+    grids: &Arc<Grids>,
+) -> Result<Target> {
+    let r = RemoteDataset::open(client, source, grids)?;
+    let title = rec.get("title").and_then(Value::as_str).map(String::from).unwrap_or_else(|| match &r.title {
+        Some(t) => t.clone(),
+        None => title_of(&r.attrs(), id),
+    });
+    Ok(Target { id: id.into(), title, location: loc.to_path_buf(), kind: Kind::Remote(Arc::new(r)) })
+}
+
+/// Open the dataset with `id` in `lib` or a child library, listed or not: through the
+/// library's server when it has one (SERVER.md), else from its file, read with the
+/// library's HTTP options.
+pub fn open_dataset(lib: &Arc<Library>, id: &str, grids: &Arc<Grids>) -> Result<Target> {
+    let (loc, rec) = lib.dataset_by_id(id)?.ok_or_else(|| value_err(format!("no dataset {id:?} in the library")))?;
+    match lib.server()? {
+        Some(c) => remote_target(c, Source::Id(id.to_string()), id, &loc, &rec, grids),
+        None => open_target(&loc, id, Some(lib), &rec, grids, &lib.http),
+    }
+}
+
+/// Open the dataset at `loc` (a library record `rec` of `lib`, or `{}`).
+pub fn open_target(
+    loc: &Path,
+    id: &str,
+    lib: Option<&Arc<Library>>,
+    rec: &Value,
+    grids: &Arc<Grids>,
+    http: &HttpOptions,
+) -> Result<Target> {
     let s = loc.to_string_lossy();
     let kind = rec.get("kind").and_then(Value::as_str).unwrap_or(if plan::is_analysis(&s) {
         "analysis"

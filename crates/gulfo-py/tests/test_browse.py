@@ -110,7 +110,7 @@ def test_collection_cascade(tmp_path):
     assert st["read"]["entry"] == 1
     # through a library too: the collection's record carries the array attrs
     gulfo.write_library(tmp_path)
-    rec = gulfo.open_library(tmp_path).dataset("c.gulfoc")
+    rec = gulfo.open_library(tmp_path).record("c.gulfoc")
     assert rec["arrays"]["stage"]["attrs"]["default"] == {"scenario": "high"}
     st = Browser(tmp_path).state({"dataset": "c"})
     scen = next(c for c in st["choices"] if c["key"] == "scenario")

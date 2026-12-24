@@ -13,7 +13,7 @@
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='gulfo' || @.name.value=='gulfo-c' || @.name.value=='gulfo-browse' || @.name.value=='gulfo-py')].version"
+          "jsonpath": "$.package[?(@.name.value=='gulfo' || @.name.value=='gulfo-c' || @.name.value=='gulfo-browse' || @.name.value=='gulfo-server' || @.name.value=='gulfo-py')].version"
         },
         { "type": "toml", "path": "fuzz/Cargo.lock", "jsonpath": "$.package[?(@.name.value=='gulfo')].version" }
       ]

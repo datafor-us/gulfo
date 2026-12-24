@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 
+use crate::cache;
 use crate::codecs::{self, Pipeline, Selection, decode, decode_box, encode_best};
 use crate::container::{
     Ref, Source, Writer, chunk_payload, parse_chunk_payload, parse_slice_payload, read_record, read_typed, slice_payload,
@@ -912,6 +913,8 @@ pub struct Array {
     /// Bytes of working memory for chunk work to aim for (None: no limit); `File::set_max_memory`
     /// sets it for every array of a file.
     pub max_memory: Option<u64>,
+    /// The file version's tag in the decoded-chunk cache (`cache`); None: not cached.
+    pub(crate) cache_tag: Option<u64>,
     src: Arc<dyn Source>,
     writer: Option<Arc<Writer>>,
     catalog_ref: Option<Ref>,
@@ -1018,6 +1021,7 @@ impl Array {
             coverage_ref: Ref::opt(meta, "coverage")?,
             src,
             writer: None,
+            cache_tag: None,
             lv: Mutex::new(lv),
             workers: crate::pool::default_workers(),
             max_memory: None,
@@ -1142,6 +1146,7 @@ impl Array {
             grid,
             src: w.clone(),
             writer: Some(w),
+            cache_tag: None,
             catalog_ref: None,
             coverage_ref: None,
             lv: Mutex::new((0..=levels).map(|_| Level::default()).collect()),
@@ -1512,7 +1517,40 @@ impl Array {
             return Err(value_err("wrong number of chunk coordinates"));
         }
         let (base, slices, constant) = self.records(coords, level)?;
+        if let Some(k) = self.cache_key(coords, level, base, &slices) {
+            return Ok((*cache::cached(k, || self.whole_fetched(coords, level, base, &slices))?).clone());
+        }
         self.assemble(coords, level, base, &slices, constant)
+    }
+
+    /// The chunk's key in the decoded-chunk cache, when the cache is on and the chunk has
+    /// records; None when it isn't to be cached.
+    fn cache_key(&self, coords: &[usize], level: usize, base: Option<Ref>, slices: &[SliceRef]) -> Option<cache::Key> {
+        let file = self.cache_tag.filter(|_| self.writer.is_none() && (base.is_some() || !slices.is_empty()))?;
+        cache::enabled().then(|| cache::Key {
+            file,
+            array: self.id,
+            level,
+            coords: coords.to_vec(),
+            records: item_refs(base, slices).collect(),
+        })
+    }
+
+    /// The whole chunk, assembled from its records in `src`.
+    fn whole(&self, src: &dyn Source, coords: &[usize], level: usize, base: Option<Ref>, slices: &[SliceRef]) -> Result<NdArray> {
+        let whole: Vec<(usize, usize)> = self.chunk_shape(coords, level).iter().map(|&n| (0, n)).collect();
+        self.assemble_box(src, coords, level, base, slices, None, &whole)
+    }
+
+    /// The whole chunk with its records in one merged request (remote sources) or read one by one.
+    fn whole_fetched(&self, coords: &[usize], level: usize, base: Option<Ref>, slices: &[SliceRef]) -> Result<NdArray> {
+        if !self.src.remote() || base.is_some() as usize + slices.len() < 2 {
+            return self.whole(&*self.src, coords, level, base, slices);
+        }
+        let refs: Vec<Ref> = item_refs(base, slices).collect();
+        let got = self.src.read_many(&refs)?;
+        let got = Fetched { got: refs.into_iter().zip(got).collect(), inner: &*self.src };
+        self.whole(&got, coords, level, base, slices)
     }
 
     fn check_key(&self, key: &crate::container::ChunkKey, coords: &[usize], level: usize, what: &str) -> Result<()> {
@@ -1657,6 +1695,12 @@ impl Array {
             region.push((lo % c, hi % c + 1));
         }
         let (base, slices, constant) = self.records(&coords, level)?;
+        if let Some(k) = self.cache_key(&coords, level, base, &slices) {
+            let a = cache::cached(k, || self.whole_fetched(&coords, level, base, &slices))?;
+            let start: Vec<usize> = region.iter().map(|r| r.0).collect();
+            let shape: Vec<usize> = region.iter().map(|r| r.1 - r.0).collect();
+            return Ok(Some(if shape == a.shape { (*a).clone() } else { a.extract(&start, &shape)? }));
+        }
         let out = if self.src.remote() && base.is_some() as usize + slices.len() > 1 {
             // the chunk's records in one merged request
             let refs: Vec<Ref> = item_refs(base, &slices).collect();
@@ -1738,29 +1782,54 @@ impl Array {
         // the box around the positions asked for in each chunk is decoded and copied into `out`
         // on the workers; chunks write disjoint positions, as positions in `out` are distinct
         let shared = SharedOut::new(out_shape, out);
-        // records read ahead (remote sources): the chunk's, then its slices'
-        type Item = (Vec<usize>, Option<Ref>, Vec<SliceRef>, Option<Scalar>, Vec<usize>, Option<Vec<Vec<u8>>>);
-        let decode = |(coords, base, slices, constant, at, pre): Item| {
+        struct Item {
+            coords: Vec<usize>,
+            base: Option<Ref>,
+            slices: Vec<SliceRef>,
+            constant: Option<Scalar>,
+            /// The chunk's place in `per_axis`.
+            at: Vec<usize>,
+            /// Records read ahead (remote sources): the chunk's, then its slices'.
+            pre: Option<Vec<Vec<u8>>>,
+            /// With the decoded-chunk cache on: the chunk's key, and the chunk if it was there.
+            key: Option<cache::Key>,
+            hit: Option<Arc<NdArray>>,
+        }
+        let decode = |it: Item| {
+            let Item { coords, base, slices, constant, at, pre, key, hit } = it;
             let region: Vec<(usize, usize)> = (0..nd).map(|a| per_axis[a][at[a]].3).collect();
-            let part = match pre {
-                Some(got) => {
-                    let got = Fetched { got: item_refs(base, &slices).zip(got).collect(), inner: &*self.src };
-                    self.assemble_box(&got, &coords, level, base, &slices, constant, &region)?
-                }
-                None => self.assemble_box(&*self.src, &coords, level, base, &slices, constant, &region)?,
-            };
-            let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].2.clone()).collect();
             let outpos: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].1.clone()).collect();
-            // SAFETY: each chunk is one item, and chunks' positions in `out` are disjoint
+            let fetched = pre.map(|got| Fetched { got: item_refs(base, &slices).zip(got).collect(), inner: &*self.src });
+            let src: &dyn Source = match &fetched {
+                Some(f) => f,
+                None => &*self.src,
+            };
+            if hit.is_some() || key.is_some() {
+                // the whole chunk, kept; positions are relative to it rather than the box
+                let whole = match (hit, key) {
+                    (Some(a), _) => a,
+                    (None, k) => {
+                        let a = Arc::new(self.whole(src, &coords, level, base, &slices)?);
+                        cache::put(k.unwrap(), a.clone());
+                        a
+                    }
+                };
+                let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].2.iter().map(|p| p + region[a].0).collect()).collect();
+                // SAFETY: each chunk is one item, and chunks' positions in `out` are disjoint
+                return unsafe { shared.scatter(&whole, &local, &outpos) };
+            }
+            let part = self.assemble_box(src, &coords, level, base, &slices, constant, &region)?;
+            let local: Vec<Vec<usize>> = (0..nd).map(|a| per_axis[a][at[a]].2.clone()).collect();
+            // SAFETY: as above
             unsafe { shared.scatter(&part, &local, &outpos) }
         };
         // a remote source reads the records of a batch of chunks in a few merged requests
         let remote = self.src.remote();
         let flush = |batch: &mut Vec<Item>, push: &mut dyn FnMut(Item) -> Result<()>| -> Result<()> {
-            let refs: Vec<Ref> = batch.iter().flat_map(|it| item_refs(it.1, &it.2)).collect();
+            let refs: Vec<Ref> = batch.iter().flat_map(|it| item_refs(it.base, &it.slices)).collect();
             let mut got = self.src.read_many(&refs)?.into_iter();
             for mut it in batch.drain(..) {
-                it.5 = Some(got.by_ref().take(usize::from(it.1.is_some()) + it.2.len()).collect());
+                it.pre = Some(got.by_ref().take(usize::from(it.base.is_some()) + it.slices.len()).collect());
                 push(it)?;
             }
             Ok(())
@@ -1781,15 +1850,19 @@ impl Array {
                     let coords: Vec<usize> = (0..nd).map(|a| per_axis[a][odo[a]].0).collect();
                     let (base, slices, constant) = self.records(&coords, level)?;
                     let empty = base.is_none() && slices.is_empty();
-                    if remote && !empty {
-                        bytes += item_refs(base, &slices).map(|r| r.length).sum::<u64>();
-                        batch.push((coords, base, slices, None, odo.clone(), None));
+                    let key = self.cache_key(&coords, level, base, &slices);
+                    let hit = key.as_ref().and_then(cache::get);
+                    let key = if hit.is_some() { None } else { key };
+                    let item = Item { coords, base, slices, constant, at: odo.clone(), pre: None, key, hit };
+                    if remote && !empty && item.hit.is_none() {
+                        bytes += item_refs(base, &item.slices).map(|r| r.length).sum::<u64>();
+                        batch.push(item);
                         if bytes >= cap {
                             flush(&mut batch, push)?;
                             bytes = 0;
                         }
                     } else if !empty || !prefilled || constant.is_some() {
-                        push((coords, base, slices, constant, odo.clone(), None))?;
+                        push(item)?;
                     }
                     let mut a = nd;
                     loop {

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::error::{Error, Result};
 
@@ -20,6 +21,30 @@ pub fn default_workers() -> usize {
 
 thread_local! {
     static IN_POOL: Cell<bool> = const { Cell::new(false) };
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Run `f` with work items stopping at `deadline`: each item that pool work (chunk decodes,
+/// analysis blocks) starts after it fails with `Error::Timeout`, so a server can bound the
+/// time a request takes. Worker threads inherit the deadline.
+pub fn with_deadline<R>(deadline: Option<Instant>, f: impl FnOnce() -> R) -> R {
+    let before = DEADLINE.replace(deadline);
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
+    }
+    let _restore = Restore(before);
+    f()
+}
+
+/// `Error::Timeout` once the deadline of `with_deadline` has passed.
+pub fn check_deadline() -> Result<()> {
+    match DEADLINE.get() {
+        Some(d) if Instant::now() >= d => Err(Error::Timeout("the request took longer than the time limit".into())),
+        _ => Ok(()),
+    }
 }
 
 /// Threads and items in flight for work that holds about `item_bytes` per item: `workers`
@@ -46,8 +71,12 @@ pub(crate) fn ordered<T: Send, R: Send>(
     produce: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
     if workers <= 1 || IN_POOL.get() {
-        return produce(&mut |item| sink(f(item)?));
+        return produce(&mut |item| {
+            check_deadline()?;
+            sink(f(item)?)
+        });
     }
+    let deadline = DEADLINE.get();
     let ahead = ahead.max(1);
     let (tx_job, rx_job) = mpsc::channel::<(usize, T)>();
     let rx_job = Mutex::new(rx_job);
@@ -57,10 +86,11 @@ pub(crate) fn ordered<T: Send, R: Send>(
             let (rx_job, tx_res, f) = (&rx_job, tx_res.clone(), &f);
             s.spawn(move || {
                 IN_POOL.set(true);
+                DEADLINE.set(deadline);
                 loop {
                     let job = rx_job.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok((i, item)) = job else { return };
-                    let r = catch_unwind(AssertUnwindSafe(|| f(item)))
+                    let r = catch_unwind(AssertUnwindSafe(|| check_deadline().and_then(|_| f(item))))
                         .unwrap_or_else(|_| Err(Error::Format("a worker thread panicked".into())));
                     if tx_res.send((i, r)).is_err() {
                         return;

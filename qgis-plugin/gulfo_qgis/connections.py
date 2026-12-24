@@ -7,7 +7,9 @@ A connection is a dict:
 - ``authcfg``: the id of a QGIS authentication configuration for a URL ("" for none);
 - ``prefer``: ``"exact"`` or ``"speed"`` reads of analysis overviews (``source``);
 - ``client``: ``"qgis"`` to read URLs with QGIS's network stack, or ``"gulfo"`` for
-  Gulfo's own HTTP client (faster, but without QGIS authentication or SSL settings).
+  Gulfo's own HTTP client (faster, but without QGIS authentication or SSL settings);
+- ``direct``: read the files of a library a Gulfo server serves with range requests,
+  instead of asking the server for the values (SERVER.md).
 
 A layer opened from a connection carries its options (not its name) in its source.
 """
@@ -19,7 +21,7 @@ import json
 from qgis.core import QgsSettings
 
 KEY = "gulfo/connections"
-DEFAULTS = {"authcfg": "", "prefer": "exact", "client": "qgis"}
+DEFAULTS = {"authcfg": "", "prefer": "exact", "client": "qgis", "direct": False}
 
 
 def normalized(conn: dict) -> dict:

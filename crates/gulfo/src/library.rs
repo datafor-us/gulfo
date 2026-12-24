@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 
@@ -14,6 +14,7 @@ use crate::data::Data;
 use crate::error::{Result, bail, format_err, value_err};
 use crate::file::GridSource;
 use crate::grid::Grid;
+use crate::protocol::Client;
 use crate::remote::{HttpOptions, is_url, open_source, read_all_with, resolve};
 use crate::table::{self, ColType, Column, Table, Values};
 
@@ -26,6 +27,7 @@ pub struct Library {
     /// How the library and its children are read at URLs.
     pub http: HttpOptions,
     kids: Mutex<HashMap<String, Arc<Library>>>,
+    server: OnceLock<Option<Arc<Client>>>,
 }
 
 impl Library {
@@ -49,12 +51,22 @@ impl Library {
         if data.get("gulfo_library").and_then(Value::as_u64) != Some(VERSION) {
             bail!("{}: not a Gulfo library (version {})", loc.display(), data.get("gulfo_library").unwrap_or(&Value::Null));
         }
-        Ok(Library { location: loc, data, http: http.clone(), kids: Mutex::new(HashMap::new()) })
+        Ok(Library { location: loc, data, http: http.clone(), kids: Mutex::new(HashMap::new()), server: OnceLock::new() })
     }
 
     /// A library from its record, as if read from `location`.
     pub fn from_value(location: PathBuf, data: Value) -> Library {
-        Library { location, data, http: HttpOptions::default(), kids: Mutex::new(HashMap::new()) }
+        Library { location, data, http: HttpOptions::default(), kids: Mutex::new(HashMap::new()), server: OnceLock::new() }
+    }
+
+    /// The client of the Gulfo server that serves the library, if one does and `http`
+    /// doesn't ask for direct reads (SERVER.md §2).
+    pub fn server(&self) -> Result<Option<Arc<Client>>> {
+        if let Some(c) = self.server.get() {
+            return Ok(c.clone());
+        }
+        let c = Client::for_library(&self.location, &self.data, &self.http)?.map(Arc::new);
+        Ok(self.server.get_or_init(|| c).clone())
     }
 
     fn list(&self, key: &str) -> &[Value] {
