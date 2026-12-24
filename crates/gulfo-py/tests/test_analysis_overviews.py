@@ -23,7 +23,7 @@ def _mask():
 
 def _yaml(d, text, name="a"):
     p = d / f"{name}.gulfo-analysis.yaml"
-    p.write_text(text)
+    p.write_text(text, encoding="utf-8")
     return p
 
 

@@ -112,10 +112,10 @@ def main(out):
     (lib / "sub").mkdir(parents=True)
     write_stage(lib / "stage.gulfo", {"variable": "stage"})
     write_cells(lib / "sub" / "cells.gulfo", {"variable": "depth"})
-    (lib / "twice.gulfo-analysis.yaml").write_text(ANALYSIS)
+    (lib / "twice.gulfo-analysis.yaml").write_text(ANALYSIS, encoding="utf-8")
     gulfo.write_library(lib / "sub", facets=[{"name": "variable"}])
     gulfo.write_library(lib, facets=[{"name": "variable", "long_name": "Variable", "labels": [{"value": "stage", "label": "Water level"}]}])
-    (out / "twice.gulfo-analysis.yaml").write_text(ANALYSIS.replace("dataset: stage", "href: stage.gulfo"))
+    (out / "twice.gulfo-analysis.yaml").write_text(ANALYSIS.replace("dataset: stage", "href: stage.gulfo"), encoding="utf-8")
 
 
 if __name__ == "__main__":

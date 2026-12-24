@@ -44,7 +44,7 @@ def data(tmp_path_factory):
 
 def _yaml(d, text):
     p = d / "a.yaml"
-    p.write_text(text)
+    p.write_text(text, encoding="utf-8")
     return p
 
 

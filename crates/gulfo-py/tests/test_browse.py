@@ -229,8 +229,8 @@ def test_dimension_tools(tmp_path):
     _build(tmp_path / "a.gulfo", {"variable": "stage"})
     _build(tmp_path / "c.gulfo", {"variable": "salinity"})
     (tmp_path / "tools").mkdir()
-    (tmp_path / "tools" / "difference.gulfo-analysis.yaml").write_text(DIFFERENCE)
-    (tmp_path / "tools" / "fixed.gulfo-analysis.yaml").write_text(FIXED)
+    (tmp_path / "tools" / "difference.gulfo-analysis.yaml").write_text(DIFFERENCE, encoding="utf-8")
+    (tmp_path / "tools" / "fixed.gulfo-analysis.yaml").write_text(FIXED, encoding="utf-8")
     gulfo.write_library(tmp_path, facets=[{"name": "variable"}])
     b = Browser(tmp_path)
     assert [d["id"] for d in b.datasets()] == ["a", "c"]
@@ -300,7 +300,7 @@ def test_spread_tool(tmp_path):
     # a tool with no values to ask for, reducing a catalog column or an axis alike
     _build(tmp_path / "a.gulfo", {"variable": "stage"})
     (tmp_path / "tools").mkdir()
-    (tmp_path / "tools" / "spread.gulfo-analysis.yaml").write_text(SPREAD)
+    (tmp_path / "tools" / "spread.gulfo-analysis.yaml").write_text(SPREAD, encoding="utf-8")
     gulfo.write_library(tmp_path, facets=[{"name": "variable"}])
     b = Browser(tmp_path)
     req = {"facets": {"variable": "stage"}, "dims": {"year": 2040}, "tool": {"id": "tools/spread", "dimension": "scenario"}}

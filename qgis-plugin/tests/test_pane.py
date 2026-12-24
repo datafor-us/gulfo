@@ -162,7 +162,7 @@ outputs:
 def test_pane_dimension_tool(data, tmp_path):
     lib = tmp_path / "lib"
     shutil.copytree(data / "lib", lib)
-    (lib / "difference.gulfo-analysis.yaml").write_text(DIFFERENCE)
+    (lib / "difference.gulfo-analysis.yaml").write_text(DIFFERENCE, encoding="utf-8")
     gulfo.write_library(lib, facets=[{"name": "variable"}])
     layer = layers.create({"source": str(lib)})
     QgsProject.instance().addMapLayer(layer)
@@ -242,7 +242,7 @@ outputs:
 def test_pane_values_tool(data, tmp_path):
     lib = tmp_path / "lib"
     shutil.copytree(data / "lib", lib)
-    (lib / "mean.gulfo-analysis.yaml").write_text(MEAN)
+    (lib / "mean.gulfo-analysis.yaml").write_text(MEAN, encoding="utf-8")
     gulfo.write_library(lib, facets=[{"name": "variable"}])
     layer = layers.create({"source": str(lib)})
     QgsProject.instance().addMapLayer(layer)

@@ -76,7 +76,7 @@ def _make(d):
     b = _cover(d / "cover" / "b.gulfo", {"variable": "cover", "base_year": 2022}, 2)
     (d / "analyses").mkdir()
     for k, text in ANALYSES.items():
-        (d / "analyses" / f"{k}.gulfo-analysis.yaml").write_text(text)
+        (d / "analyses" / f"{k}.gulfo-analysis.yaml").write_text(text, encoding="utf-8")
     gulfo.write_library(d)
     return a, b
 
@@ -180,7 +180,7 @@ def test_stale(tmp_path):
     assert stale == {"cover/b", "change/cover/b"}
     # editing an analysis makes it and the analyses that read it stale
     p = tmp_path / "analyses" / "change.gulfo-analysis.yaml"
-    p.write_text(p.read_text() + "\n# edited\n")
+    p.write_text(p.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
     t = time.time() + 5
     os.utime(p, (t, t))
     stale = {r.get("id") for r in lib.stale()}

@@ -142,7 +142,7 @@ class AnalysisDialog(QDialog):
         if path:
             if not path.endswith(".gulfo-analysis.yaml"):
                 path += ".gulfo-analysis.yaml"
-            Path(path).write_text(self.text())
+            Path(path).write_text(self.text(), encoding="utf-8")
             self.status.setText(f"Saved {path}")
 
     def on_apply(self):

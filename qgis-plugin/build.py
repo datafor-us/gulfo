@@ -53,7 +53,7 @@ def vendor(wheels: list[Path]) -> None:
 
 
 def version() -> str:
-    for line in (PLUGIN / "metadata.txt").read_text().splitlines():
+    for line in (PLUGIN / "metadata.txt").read_text(encoding="utf-8").splitlines():
         if line.startswith("version="):
             return line.split("=", 1)[1].strip()
     sys.exit("metadata.txt has no version")
