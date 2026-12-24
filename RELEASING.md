@@ -3,8 +3,8 @@
 Releases are made by [Release Please](https://github.com/googleapis/release-please) and
 `.github/workflows/release.yml`.
 
-1. Every push to `main` updates an open release PR. It bumps the version in `Cargo.toml` and the
-   `Cargo.lock` files and adds the conventional commits since the last release to
+1. Every push to `main` updates an open release PR. It bumps the version in `Cargo.toml` and of the
+   workspace crates in `Cargo.lock`, and adds the conventional commits since the last release to
    `CHANGELOG.md`. The Python package takes its version from `Cargo.toml`.
 2. Merging the release PR tags the release (`v0.2.0`) and creates the GitHub release. The workflow
    then builds the wheels and sdist (`wheels.yml`). If they all build, it publishes:
@@ -16,6 +16,14 @@ The `gulfo-reference` package in `reference/` isn't released.
 
 Version bumps follow the commit types. Before 1.0, `feat` and breaking changes bump the minor
 version, and `fix` bumps the patch. To force a version, add `Release-As: 1.0.0` to a commit body.
+
+A crate added on a branch that started before a release keeps the old version in `Cargo.lock`
+when the branch is rebased or merged, with no conflict. The pre-push hook catches this. Turn it
+on once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
 
 ## One-time setup
 

@@ -32,6 +32,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # the ABI tests build C and Fortran programs
       - run: sudo apt-get update && sudo apt-get install -y gfortran
+      # before any cargo command that would update a stale Cargo.lock itself
+      - name: Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
       - run: cargo fmt --check
       - run: cargo clippy --all-targets
       - run: cargo clippy -p gulfo --all-targets --no-default-features

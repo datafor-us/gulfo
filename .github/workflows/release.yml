@@ -1,5 +1,5 @@
 # Releases with Release Please. Every push to main updates a release PR that bumps the
-# version (Cargo.toml, the Cargo.lock files; the Python package takes its version from Cargo)
+# version (Cargo.toml, Cargo.lock; the Python package takes its version from Cargo)
 # and the changelog from conventional commits. Merging that PR tags the release and creates
 # the GitHub release; this workflow then builds the wheels and sdist (wheels.yml), and only
 # if all of them build, publishes the gulfo and gulfo-c crates to crates.io, the gulfo

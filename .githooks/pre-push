@@ -1,0 +1,14 @@
+#!/bin/sh
+# Refuses a push when Cargo.lock is out of date, which fails CI's --locked builds.
+# Turn on with: git config core.hooksPath .githooks
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+if ! cargo metadata --locked --format-version 1 >/dev/null; then
+    echo "pre-push: Cargo.lock is out of date. Run 'cargo update --workspace' and commit it." >&2
+    exit 1
+fi
+# cargo may already have updated the file without the change being committed
+if ! git diff --quiet HEAD -- Cargo.lock; then
+    echo "pre-push: Cargo.lock has uncommitted changes. Commit it before pushing." >&2
+    exit 1
+fi
