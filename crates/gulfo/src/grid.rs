@@ -283,7 +283,7 @@ impl RegularGrid {
         let s = d.get("shape").and_then(Value::as_array).ok_or_else(|| format_err("regular grid has no shape"))?;
         let dim = |i: usize| s.get(i).and_then(Value::as_u64).map(|x| x as usize).ok_or_else(|| format_err("bad grid shape"));
         let shape = (dim(0)?, dim(1)?);
-        if shape.0 == 0 || shape.1 == 0 || shape.0.checked_mul(shape.1).is_none_or(|n| n > 1 << 53) {
+        if shape.0 == 0 || shape.1 == 0 || shape.0.checked_mul(shape.1).is_none_or(|n| n as u64 > 1 << 53) {
             bail!("bad grid shape");
         }
         // the mask is read on first use: readers rarely need it

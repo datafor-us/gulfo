@@ -66,6 +66,8 @@ jobs:
       - run: cargo clippy -p gulfo --no-default-features --features analysis --target wasm32-unknown-unknown
       - run: cargo clippy -p gulfo-render --target wasm32-unknown-unknown -- -D warnings
       - run: cargo clippy -p gulfo-browse --no-default-features --target wasm32-unknown-unknown -- -D warnings
+      # clippy doesn't evaluate constants for the target as a build does
+      - run: cargo build -p gulfo-browse -p gulfo-render --no-default-features --target wasm32-unknown-unknown
 
   msrv:
     name: Rust (minimum version)
