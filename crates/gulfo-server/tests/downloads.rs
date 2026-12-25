@@ -248,6 +248,24 @@ fn in_pieces() {
     assert!(head.contains("content-type: image/tiff"), "{head}");
 }
 
+#[test]
+fn names() {
+    let name = |path: &str| {
+        let (head, _) = raw(path, "");
+        let from = head.find("filename=\"").unwrap_or_else(|| panic!("{path}: {head}")) + 10;
+        head[from..].split('"').next().unwrap().to_string()
+    };
+    assert_eq!(name("ows/deep/er/cover/cover/data.tif?bbox=-90,29.5,-89,30"), "deep_er_cover.tif");
+    assert_eq!(name("ows/zones/w/data.csv?year=*"), "zones_w_year-all.csv");
+    assert_eq!(name("ows/zones/w/data.csv?year=2020,2040"), "zones_w_year-2020-2040.csv");
+    assert_eq!(
+        name("ows/diff/difference/data.csv?a=2030&b=2020&scenario=a&bbox=0,2900,50,3000"),
+        "diff_difference_a-2030_b-2020_scenario-a.csv"
+    );
+    let url = "ows/change/change/data.csv?data=deep/er/cover&dim=bbox&arr=cover&a=7&b=8";
+    assert_eq!(name(url), "change_data-deep_er_cover_dim-bbox_arr-cover_a-7_b-8.csv");
+}
+
 #[cfg(not(feature = "parquet"))]
 #[test]
 fn parquet_is_optional() {

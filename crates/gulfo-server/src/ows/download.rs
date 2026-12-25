@@ -15,6 +15,7 @@ use gulfo::table::ColType;
 use gulfo_browse::Several;
 use gulfo_browse::selection::{select_many, text};
 use gulfo_render::Crs;
+use sha2::{Digest, Sha256};
 
 use super::blocks::{self, Block};
 use super::draw::transform;
@@ -228,18 +229,43 @@ impl Part {
         out
     }
 
-    /// A name for a file of it.
+    /// A name for a file of it: its dataset, array, an analysis's parameters and the choices
+    /// of its dimensions.
     fn filename(&self, f: Format) -> String {
-        let mut name = format!("{}_{}", self.view.dataset.rsplit('/').next().unwrap_or_default(), self.view.array);
-        for (k, v) in &self.chosen.given {
-            name.push_str(&format!("_{}-{v}", k.strip_prefix("dim_").unwrap_or(k)));
+        let v = &self.view;
+        let mut parts = vec![v.dataset.clone()];
+        // an analysis's one output often has its name
+        if v.dataset.rsplit('/').next() != Some(&v.array) {
+            parts.push(v.array.clone());
         }
-        let mut name: String =
-            name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).take(120).collect();
-        name.push('.');
-        name.push_str(f.extension());
-        name
+        let is_param = |k: &str| k.starts_with("param_") || takes(&v.record["params"], k);
+        for (k, t) in v.given.iter().filter(|(k, _)| is_param(k)).chain(&self.chosen.given) {
+            let k = k.strip_prefix("param_").or_else(|| k.strip_prefix("dim_")).unwrap_or(k);
+            parts.push(format!("{k}-{}", if t == "*" { "all" } else { t }));
+        }
+        file_name(&parts.join("_"), f.extension())
     }
+}
+
+/// The longest name of a file, without its extension: most file systems allow 255 bytes, and
+/// programs add to names.
+const LONGEST: usize = 180;
+
+/// `name` in characters that any file system takes. A longer one than `LONGEST` is cut, and
+/// ends in a digest of the whole, so that files of different things have different names.
+fn file_name(name: &str, extension: &str) -> String {
+    let safe = |c: char| match c {
+        '/' => '_',
+        c if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') => c,
+        _ => '-',
+    };
+    let mut out: String = name.chars().map(safe).collect();
+    if out.len() > LONGEST {
+        let digest = format!("{:x}", Sha256::digest(name));
+        out.truncate(LONGEST - 9);
+        out = format!("{out}_{}", &digest[..8]);
+    }
+    format!("{out}.{extension}")
 }
 
 /// The points of `points=x,y;x,y`.
@@ -447,6 +473,14 @@ fn pieces<E>(n: u64, range: Option<&str>, body: impl FnOnce(u64, u64) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_names() {
+        assert_eq!(file_name("a/b_v_year-2020,2030_x-é \"", "csv"), "a_b_v_year-2020-2030_x----.csv");
+        let name = |last: &str| file_name(&format!("{}{last}", "x".repeat(400)), "tif");
+        assert_eq!(name("a").len(), LONGEST + 4);
+        assert_ne!(name("a"), name("b"));
+    }
 
     #[test]
     fn windows() {
