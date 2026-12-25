@@ -93,7 +93,7 @@ impl Snapshot {
             None => v.bounds(&crs)?.ok_or_else(none)?,
         };
         let f = frame(b, p.number("width")?, p.number("height")?)?;
-        let mut r = doc::answer("image/png", self.map(&[(v.clone(), q.look()?)], &crs, &f)?);
+        let mut r = doc::answer("image/png", self.map(&[(v.clone(), q.look(v)?)], &crs, &f)?);
         let [x0, y0, x1, y1] = f.bbox;
         let corners = if crs.north_first() { [y0, x0, y1, x1] } else { [x0, y0, x1, y1] };
         let time = v.selection.time.as_ref().and_then(|t| v.selection.dims.selection.get(t));
@@ -131,7 +131,7 @@ impl Snapshot {
             crate::ows::features::irregular(v)?;
             (vector::TYPE, self.vector_deepest(v)?)
         };
-        let look = q.look()?.given();
+        let look = q.look(v)?.given();
         let mut given: Vec<(&str, String)> = vec![];
         if map {
             given.extend(look.iter().map(|(k, x)| (k.as_ref(), x.clone())));

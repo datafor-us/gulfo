@@ -6,24 +6,12 @@ pub type Rgba = [u8; 4];
 
 const CLEAR: Rgba = [0; 4];
 
-/// The color ramps that can be asked for by name, each spread evenly over the range. The
-/// first is the default. (Viridis, Magma and Cividis: matplotlib, CC0; RdBu: ColorBrewer.)
-pub const RAMPS: [(&str, &[Rgba]); 6] = [
-    ("viridis", &[hex(0x440154), hex(0x3b528b), hex(0x21918c), hex(0x5ec962), hex(0xfde725)]),
-    ("magma", &[hex(0x000004), hex(0x51127c), hex(0xb73779), hex(0xfc8961), hex(0xfcfdbf)]),
-    ("cividis", &[hex(0x00224e), hex(0x434e6c), hex(0x7d7c78), hex(0xbcae6c), hex(0xfee838)]),
-    ("grey", &[hex(0x000000), hex(0xffffff)]),
-    ("rdbu", &[hex(0xb2182b), hex(0xf4a582), hex(0xf7f7f7), hex(0x92c5de), hex(0x2166ac)]),
-    ("rdbu_r", &[hex(0x2166ac), hex(0x92c5de), hex(0xf7f7f7), hex(0xf4a582), hex(0xb2182b)]),
-];
+/// The colors of a style that names none: every other ramp is the data's or the user's.
+/// (Viridis: matplotlib, CC0.)
+pub const FALLBACK: [Rgba; 5] = [hex(0x440154), hex(0x3b528b), hex(0x21918c), hex(0x5ec962), hex(0xfde725)];
 
 const fn hex(c: u32) -> Rgba {
     [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
-}
-
-/// The colors of a named ramp.
-pub fn ramp(name: &str) -> Option<&'static [Rgba]> {
-    RAMPS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| *c)
 }
 
 /// One entry of a legend.
@@ -119,7 +107,7 @@ impl Painter {
                     (lo, hi) = (c - r, c + r);
                 }
                 let own: Vec<Rgba> = list("colors").iter().map(color).collect();
-                let colors = if own.len() >= 2 { &own[..] } else { RAMPS[0].1 };
+                let colors = if own.len() >= 2 { &own[..] } else { &FALLBACK };
                 Painter::spread(colors, lo, hi, opacity)
             }
         }

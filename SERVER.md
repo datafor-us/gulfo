@@ -257,9 +257,17 @@ One image of any extent and size.
 | `bbox` | the array's extent | `xmin,ymin,xmax,ymax` in `crs`, always with x (longitude) first |
 | `crs` | the grid's | an EPSG code (`EPSG:3857`), or `CRS:84` for longitude and latitude |
 | `width`, `height` | 512 on the longer side | in pixels, up to 4096. With one of them, pixels are square |
-| `style` | `default` | the array's own style (its `style` or `categories` attribute), or a ramp: `viridis`, `magma`, `cividis`, `grey`, `rdbu`, `rdbu_r` |
-| `range` | the style's | `low,high`: the values the ramp's ends stand for, as they're stored |
+| `style` | `default` | the array's own style (its `style` or `categories` attribute), the name of one of its `styles` (SPEC §2.8), or a style written as JSON |
+| `range` | the style's | `low,high`: the values the ends of a `stretch` or `ramp` style stand for, as they're stored |
 | `transparent`, `bgcolor` | `true` | `transparent=false` fills what has no data with white, or with `bgcolor=0xRRGGBB` |
+
+**Styles.** The server has no color ramps of its own to choose from: colors come from the data's metadata or from the request. (An array without a style, and a `stretch` without `colors`, are drawn in Viridis.) A request can write out any style that the `style` attribute can hold (SPEC §2.8), as percent-encoded JSON of up to 8192 bytes:
+
+```
+style={"type":"stretch","colors":["#d53e4f","#ffffff","#3288bd"],"min":-5,"max":5}
+```
+
+Values are in the array's stored units. This works wherever `style` does: images, tiles, TileJSON, MapLibre styles, legends, WMS and OGC API Maps. Links in the server's answers repeat it.
 
 Each pixel shows the one cell under its centre. Values are never blended, so categories keep their exact colors. Zoomed out, the server reads the coarsest overview whose cells are no wider than a pixel. A style that spreads its colors over the data's own range uses the range of the whole array at the choice made, so every part of a map is colored alike.
 
@@ -323,7 +331,7 @@ A feature's id and its property `cell` are the cell's id. Unlike the tiles of an
 
 This is WMS 1.3.0. `GetCapabilities`, `GetMap`, `GetFeatureInfo` and `GetLegendGraphic` are supported, and the capabilities document is always a 1.3.0 one. `GetMap` and `GetFeatureInfo` also take 1.1's parameters: `srs`, with x (longitude) always first, and `x` and `y` for `i` and `j`. In 1.3.0, a `bbox` in `EPSG:4326` has latitude first, as in any WMS.
 
-Layers are named `{dataset}/{array}`, and styles are those of `map.png`. Several layers draw over each other, the first at the bottom. Every layer is offered in `EPSG:3857`, `EPSG:4326`, `CRS:84` and its grid's CRS, and any other EPSG code the server knows works too. Images are `image/png`, up to 4096 pixels a side. Unlike `map.png`, they have a white background unless the request says `transparent=true`, as WMS prescribes.
+Layers are named `{dataset}/{array}`, and styles are those of `map.png`. The capabilities list `default` and the array's `styles`, except those whose names hold a comma. `styles` can also be one style written as JSON, for a map of a single layer. Several layers draw over each other, the first at the bottom. Every layer is offered in `EPSG:3857`, `EPSG:4326`, `CRS:84` and its grid's CRS, and any other EPSG code the server knows works too. Images are `image/png`, up to 4096 pixels a side. Unlike `map.png`, they have a white background unless the request says `transparent=true`, as WMS prescribes.
 
 The dimension that holds times is `time`; the others are asked for as `dim_{name}`. Those whose values hold a comma or a slash can't be listed, but can still be chosen. Regular times, if there are many, are listed as `start/end/step`. Choices in the URL of an array's WMS become its defaults, for clients that can't set a dimension: `/ows/{dataset}/{array}/wms?scenario=b&year=2030`. In a request for several layers, a `dim_{name}` that only some of them have applies to those.
 
@@ -346,7 +354,7 @@ A layer whose grid isn't at the point has no feature.
 
 ### 8.5 Legends
 
-`/ows/{dataset}/{array}/legend.png` is an image of the array's legend in a `style` and `range`: a swatch per category or class, or a color bar. It takes the same choices as `map.png`, as a style may spread its colors over the data's range. It's drawn over white unless `transparent=true`. TileJSON and WMS documents link to it.
+`/ows/{dataset}/{array}/legend.png` is an image of the array's legend in a `style` and `range`: a swatch per category or class, or a color bar. Entries with the same label and color are shown once. It takes the same choices as `map.png`, as a style may spread its colors over the data's range. It's drawn over white unless `transparent=true`. TileJSON and WMS documents link to it.
 
 `legend.json` is the same legend as data, for clients that draw their own:
 

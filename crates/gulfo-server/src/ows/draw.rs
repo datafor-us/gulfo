@@ -7,11 +7,12 @@ use axum::body::Bytes;
 use gulfo::Grid;
 use gulfo::grid::IrregularGrid;
 use gulfo::library::cell_json;
-use gulfo_browse::level;
+use gulfo_browse::{level, style as styles};
 use gulfo_render::image::Pixels;
-use gulfo_render::style::{self, RAMPS};
+use gulfo_render::style;
 use gulfo_render::{Cells, Crs, Frame, NONE, Painter, Transform, image, regular};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::cache::Item;
 use super::params::Params;
@@ -26,11 +27,55 @@ const ENOUGH: usize = 250_000;
 /// The most values read to find one.
 const MOST: usize = 1 << 20;
 
+/// The most bytes of a style written in a request.
+const LONGEST: usize = 8192;
+
+/// A style other than the array's own.
+#[derive(Debug, PartialEq)]
+pub struct Style {
+    /// How requests ask for it: its name among the array's `styles`, or itself, as JSON.
+    text: String,
+    /// What `gulfo_browse::style` made of it.
+    resolved: Value,
+}
+
+impl Style {
+    /// The style of `v` that `asked` names or is; None (empty or `default`) for its own.
+    pub fn of(v: &View, asked: &str) -> ApiResult<Option<Arc<Style>>> {
+        let asked = asked.trim();
+        if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+            return Ok(None);
+        }
+        let attrs = &v.schema.attrs;
+        let (text, style) = if asked.starts_with('{') {
+            if asked.len() > LONGEST {
+                return Err(ApiError::bad(format!("a style can have {LONGEST} bytes, not {}", asked.len())));
+            }
+            let s: Value = serde_json::from_str(asked).map_err(|e| ApiError::bad(format!("the style is not JSON: {e}")))?;
+            (s.to_string(), s)
+        } else {
+            let named = attrs["styles"].as_object().into_iter().flatten();
+            let named: Vec<_> = named.filter(|(n, _)| n.eq_ignore_ascii_case(asked)).collect();
+            let Some((n, s)) = named.iter().find(|(n, _)| *n == asked).or(named.first()) else {
+                let names: Vec<String> = style_names(v).into_iter().map(|(n, _)| n).collect();
+                return Err(ApiError::bad(format!(
+                    "no style {asked:?} of {}: there are {}, or one written as JSON",
+                    v.name(),
+                    names.join(", ")
+                )));
+            };
+            (n.to_string(), (*s).clone())
+        };
+        let resolved = styles::resolve_style(attrs, &style).map_err(|e| ApiError::bad(format!("the style can't be used: {e}")))?;
+        Ok(Some(Arc::new(Style { text, resolved })))
+    }
+}
+
 /// How a request asks for its colors.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Look {
-    /// A named style; None for the array's own.
-    pub ramp: Option<&'static str>,
+    /// None for the array's own.
+    pub style: Option<Arc<Style>>,
     /// The range colors are spread over, instead of the style's.
     pub range: Option<[f64; 2]>,
     /// The color behind the data; None for transparent.
@@ -38,33 +83,35 @@ pub struct Look {
 }
 
 impl Look {
-    /// The style `name` (empty or `default` for the array's own) with the request's other
-    /// options.
-    pub fn new(name: &str, p: &Params) -> ApiResult<Look> {
-        let ramp = match name.trim() {
-            "" => None,
-            n if n.eq_ignore_ascii_case("default") => None,
-            n => Some(RAMPS.iter().map(|(r, _)| *r).find(|r| r.eq_ignore_ascii_case(n)).ok_or_else(|| {
-                let names: Vec<&str> = RAMPS.iter().map(|(r, _)| *r).collect();
-                ApiError::bad(format!("no style {n:?}: there are default, {}", names.join(", ")))
-            })?),
-        };
+    /// The style of `v` that `style` asks for, with the request's other options.
+    pub fn new(v: &View, style: &str, p: &Params) -> ApiResult<Look> {
+        Ok(Look { style: Style::of(v, style)?, ..Look::plain(p)? })
+    }
+
+    /// The request's options, with arrays in their own styles.
+    pub fn plain(p: &Params) -> ApiResult<Look> {
         let range = p.numbers::<2>("range")?;
         if range.is_some_and(|[a, b]| a >= b) {
             return Err(ApiError::bad("range must be low,high"));
         }
-        Ok(Look { ramp, range, background: background(p)? })
+        Ok(Look { style: None, range, background: background(p)? })
     }
 
     pub fn key(&self) -> String {
-        format!("{self:?}")
+        let style = self.style.as_ref().map(|s| format!("{:x}", Sha256::digest(&s.text)));
+        format!("{style:?}{:?}{:?}", self.range, self.background)
+    }
+
+    /// The style it draws `v` in.
+    pub fn style<'a>(&'a self, v: &'a View) -> &'a Value {
+        self.style.as_ref().map_or(&v.style, |s| &s.resolved)
     }
 
     /// The parameters that ask for it.
     pub fn given(&self) -> Vec<(String, String)> {
         let mut q = vec![];
-        if let Some(r) = self.ramp {
-            q.push(("style".to_string(), r.to_string()));
+        if let Some(s) = &self.style {
+            q.push(("style".to_string(), s.text.clone()));
         }
         if let Some([a, b]) = self.range {
             q.push(("range".into(), format!("{a},{b}")));
@@ -76,10 +123,10 @@ impl Look {
     }
 }
 
-/// The styles an array can be drawn in: `default` first.
-pub fn style_names(v: &View) -> Vec<&'static str> {
-    let ramps = RAMPS.iter().map(|(r, _)| *r).filter(|_| v.style["kind"] != "categories");
-    std::iter::once("default").chain(ramps).collect()
+/// The names and titles of the styles an array can be drawn in: `default` first.
+pub fn style_names(v: &View) -> Vec<(String, String)> {
+    let own = ("default".to_string(), "Default".to_string());
+    std::iter::once(own).chain(styles::offered(&v.schema.attrs)).collect()
 }
 
 /// `bgcolor`, if the request wants an opaque image: `transparent=false`, or `bgcolor`
@@ -110,38 +157,28 @@ struct Picture {
 }
 
 impl Snapshot {
-    /// The array's own style, or the named one, ready to color values.
+    /// The style asked for, ready to color values.
     pub(super) fn painter(&self, v: &View, look: &Look) -> ApiResult<Painter> {
-        let st = &v.style;
-        let kind = st["kind"].as_str().unwrap_or("stretch");
-        if kind == "categories" {
-            return match look {
-                Look { ramp: None, range: None, .. } => Ok(Painter::new(st, None)),
-                _ => Err(ApiError::bad(format!("{:?} holds categories: it has the default style only", v.array))),
-            };
-        }
-        let ends = |list: &[Value], at: fn(&Value) -> &Value| {
-            Some([at(list.first()?).as_f64()?, at(list.last()?).as_f64()?]).filter(|r| r[0] < r[1])
-        };
-        if kind != "stretch" {
-            if look.ramp.is_none() && look.range.is_none() {
-                return Ok(Painter::new(st, None));
+        let st = look.style(v);
+        match (st["kind"].as_str(), look.range) {
+            (Some("categories" | "classes"), None) => return Ok(Painter::new(st, None)),
+            (Some(k @ ("categories" | "classes")), Some(_)) => {
+                return Err(ApiError::bad(format!("range spreads the colors of a ramp, and this style of {:?} has {k}", v.array)));
             }
-            let own = match kind {
-                "ramp" => ends(st["stops"].as_array().map_or(&[], Vec::as_slice), |s| &s[0]),
-                _ => ends(st["breaks"].as_array().map_or(&[], Vec::as_slice), |b| b),
-            };
-            // its own colors belong to its own values: another range takes the default ramp
-            let [lo, hi] = look.range.or(own).unwrap_or([0.0, 1.0]);
-            return Ok(Painter::spread(style::ramp(look.ramp.unwrap_or(RAMPS[0].0)).expect("a known name"), lo, hi, 1.0));
+            (Some("ramp"), range) => {
+                let mut p = Painter::new(st, None);
+                if let (Painter::Ramp { stops, .. }, Some([lo, hi])) = (&mut p, range) {
+                    let (a, b) = (stops[0].0, stops[stops.len() - 1].0);
+                    stops.iter_mut().for_each(|s| s.0 = lo + (s.0 - a) / (b - a) * (hi - lo));
+                }
+                return Ok(p);
+            }
+            _ => {}
         }
         let mut st = st.clone();
         if let Some([lo, hi]) = look.range {
             (st["min"], st["max"]) = (lo.into(), hi.into());
             st["center"] = Value::Null;
-        }
-        if let Some(r) = look.ramp {
-            st["colors"] = style::ramp(r).expect("a known name").iter().map(|c| c.to_vec()).collect::<Vec<_>>().into();
         }
         let stats = match style::needs(&st) {
             Some(p) => self.stretch(v, p)?,

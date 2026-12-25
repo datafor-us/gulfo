@@ -1,5 +1,6 @@
 //! Legend images: a swatch per category or class, or a color bar with ticks.
 
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
@@ -175,6 +176,14 @@ enum Key<'a> {
     Bar,
 }
 
+/// The entries of categories or classes to draw: once each, as several values may share a
+/// label and color. None for a ramp.
+fn swatches(p: &Painter) -> Option<Vec<Entry>> {
+    let (Painter::Categories { entries, .. } | Painter::Classes { entries, .. }) = p else { return None };
+    let mut seen = HashSet::new();
+    Some(entries.iter().filter(|e| seen.insert((&e.label, e.color))).cloned().collect())
+}
+
 /// A legend's width and height, which don't depend on the data's values.
 fn size(title: &str, key: &Key) -> [usize; 2] {
     let (w, h) = match key {
@@ -188,10 +197,9 @@ fn size(title: &str, key: &Key) -> [usize; 2] {
 }
 
 fn paint(title: &str, painter: &Painter, shown: &Display) -> Canvas {
-    let (key, stops) = match painter {
-        Painter::Categories { entries, .. } | Painter::Classes { entries, .. } => (Key::Swatches(entries), &[][..]),
-        Painter::Ramp { stops, .. } => (Key::Bar, &stops[..]),
-    };
+    let entries = swatches(painter);
+    let key = entries.as_deref().map_or(Key::Bar, Key::Swatches);
+    let stops = if let Painter::Ramp { stops, .. } = painter { &stops[..] } else { &[] };
     let [w, h] = size(title, &key);
     let mut c = Canvas { pixels: vec![[0; 4]; w * h], width: w, height: h };
     c.text(PAD, PAD + ROW / 2 - 2, &fit(title, w - 2 * PAD));
@@ -278,13 +286,9 @@ impl Snapshot {
 
     /// The legend's width and height, without reading data.
     pub(super) fn legend_size(&self, v: &View, look: &Look) -> [usize; 2] {
-        let own = look.ramp.is_none() && look.range.is_none();
-        let painter = Painter::new(&v.style, None);
-        let key = match &painter {
-            Painter::Categories { entries, .. } => Key::Swatches(entries),
-            Painter::Classes { entries, .. } if own => Key::Swatches(entries),
-            _ => Key::Bar,
-        };
+        let painter = Painter::new(look.style(v), None);
+        let entries = swatches(&painter);
+        let key = entries.as_deref().map_or(Key::Bar, Key::Swatches);
         size(&v.array_title(), &key)
     }
 }

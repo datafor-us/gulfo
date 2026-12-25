@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use gulfo::data::{DType, Data, NdArray};
 use gulfo::grid::{NewCells, NewIrregular, NewLevel};
 use gulfo::table::{ColType, Column, Values};
-use gulfo::{ArraySpec, File, HttpOptions, LibraryOptions, NewGrid, RegularGrid, Request};
+use gulfo::{ArraySpec, File, Grids, HttpOptions, LibraryOptions, NewGrid, RegularGrid, Request};
 use gulfo_render::image::{Pixels, decode};
 use gulfo_server::{Config, Server, serve};
 use serde_json::{Value, json};
@@ -145,11 +145,27 @@ pub fn write_zones(p: &Path) {
     f.close().unwrap();
 }
 
+/// The styles that the arrays of `reg` offer besides their own.
+pub fn styles() -> Value {
+    json!({
+        "magma": {"title": "Dark to light", "type": "stretch", "colors": ["#000004", "#b73779", "#fcfdbf"]},
+        "grey": {"type": "stretch", "colors": ["#000000", "#ffffff"]},
+        "steps": {"type": "classes", "breaks": [0, 50, 100, 200, 300],
+                  "colors": ["#111111", "#eeeeee", "#111111", "#222222"], "labels": ["odd", "even", "odd", "high"]},
+        "with, comma": {"type": "stretch"},
+        "broken": {"type": "stretch", "colors": ["red"]}})
+}
+
 pub fn data() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let d = common::scratch("server-ows");
         common::write_regular(&d.join("reg.gulfo"), false);
+        let mut f = File::open_append(d.join("reg.gulfo"), &Grids::none()).unwrap();
+        for a in ["v", "n"] {
+            f.array_mut(a).unwrap().attrs["styles"] = styles();
+        }
+        f.close().unwrap();
         std::fs::copy(common::topo(), d.join("topo.grid.gulfo")).unwrap();
         common::write_irregular(&d.join("irr.gulfo"), "reference");
         common::write_irregular(&d.join("sub.gulfo"), "subset");

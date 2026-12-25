@@ -441,6 +441,7 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 | `dimensions` | for selection interfaces: the catalog columns and axes in the order a user chooses them, with display names and value labels (§2.8) |
 | `default` | for selection interfaces: the selection shown first, an object from catalog column and axis names to values (§2.8) |
 | `style` | default symbology for continuous values (§2.8) |
+| `styles` | other styles a client can offer, by name (§2.8) |
 | `display` | the units to show the values in, if not those they're stored in (§2.8) |
 
 *Axis* (the `attrs` of an entry in an array's `axes`, §2.4):
@@ -480,15 +481,29 @@ The display metadata lives in the array's `attrs`, not in the catalog, because t
 
 - `"stretch"`: `"colors"`, a list of at least two colors spread evenly from `"min"` to `"max"`. A client takes a bound that isn't given from the data: at `"percentiles"`, `[low, high]` with 0 ≤ low < high ≤ 100, of its valid values, or its smallest and largest values without them. Percentiles such as `[2, 98]` keep a few extreme values from compressing the colors of the rest. A client uses its own ramp without `colors`. With `"center"`, the range is widened to be symmetric about that value, as for differences. Values outside the range take the nearest end color.
 
+In `styles` only, a fourth type is allowed:
+
+- `"categories"`: `"categories"`, a list like the attribute of that name (§2.7), with a `label` and `color` each MAY leave out. A label left out is that of the same value in the array's own `categories`.
+
 All MAY have `"opacity"` (from 0 to 1, default 1). Colors MAY be `"#rrggbbaa"`. Missing values are never drawn.
+
+**Other styles.** `styles` is an object from names to styles that a client MAY offer besides the array's own, for any array, categorical ones too. Each is an object as `style` is, optionally with a `"title"` to show in place of the name:
+
+```json
+"styles": {
+  "change": {"title": "Loss and gain", "type": "stretch", "colors": ["#d53e4f", "#ffffff", "#3288bd"], "center": 0}
+}
+```
+
+`"default"`, in any case, is reserved for the array's own style. Names MUST NOT be empty, start or end with a space, or start with `{`, and SHOULD NOT hold a comma, which separates names in WMS requests. A client leaves out a style that breaks these rules.
 
 **Units.** `display` gives the units a client shows the values in, when they aren't the `units` the values are stored in: heights stored as whole millimetres, say, that people read in metres. It is an object with, optionally:
 
-- `units`: the units shown, as a UDUNITS-2 string like `units`. Without it, they are the array's `units`;
+- `units`: the units shown, as text for people to read. Unlike `units`, it needn't be a UDUNITS-2 string: `"ppt"` for `1e-3`, say, or `"m above datum"`. Without it, they are the array's `units`;
 - `scale`: a positive number to multiply a stored value by for the value shown. The default is 1;
 - `decimals`: how many decimals to show, from 0 to 12. Without it, a client chooses.
 
-For example, `"units": "mm", "display": {"units": "m", "scale": 0.001, "decimals": 2}` shows 1234 as 1.23 m. It applies to what people read: legends, titles and the value at a point. Reads give the values as stored, and the other attributes are in the stored units: `valid_min`, `valid_max` and the values in `style`. Labels in `style` are shown as they are, so they are written in the units shown. A client ignores a `display` that breaks these rules, and any on a categorical array.
+For example, `"units": "mm", "display": {"units": "m", "scale": 0.001, "decimals": 2}` shows 1234 as 1.23 m. It applies to what people read: legends, titles and the value at a point. Reads give the values as stored, and the other attributes are in the stored units: `valid_min`, `valid_max` and the values in `style` and `styles`. Labels in styles are shown as they are, so they are written in the units shown. A client ignores a `display` that breaks these rules, and any on a categorical array.
 
 ---
 
@@ -1071,7 +1086,7 @@ A client resolves a grid reference through a library by looking up the fingerpri
 
 ### Done since the last draft
 
-- Display metadata (§2.8): array `dimensions` (choice order, display names and value labels), `default`, `style` and `display`, and catalog column `long_name`, for selection interfaces and default legends; library `facets` (§8.3) for browsing datasets, with catalog column and axis `attrs` in library records.
+- Display metadata (§2.8): array `dimensions` (choice order, display names and value labels), `default`, `style`, `styles` and `display`, and catalog column `long_name`, for selection interfaces and default legends; library `facets` (§8.3) for browsing datasets, with catalog column and axis `attrs` in library records.
 - Row groups in tables (§2.5) and a spatial index of group bounding boxes for irregular grids (§3.2), now kept as column statistics in the table header.
 - `decimal` with a mask for NaN and -0.0 (`"mask": true`, §5).
 - Collections and the collection index (§8.1, §8.2).

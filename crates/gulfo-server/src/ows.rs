@@ -123,27 +123,41 @@ pub async fn handle(State(s): S, method: Method, headers: HeaderMap, uri: Uri) -
     cached_get_as(s, headers, TAG, move |s| {
         let at = at.as_ref().map(|(d, a)| (d.as_str(), a.as_str()));
         let view = || at.map(|(d, a)| s.view(d, a, &params)).expect("a service of an array");
-        let look = || Look::new(params.get("style").or_else(|| params.get("styles")).unwrap_or_default(), &params);
+        let look = |v: &View| Look::new(v, params.get("style").or_else(|| params.get("styles")).unwrap_or_default(), &params);
         match &service {
-            Service::Map => map_png(s, &view()?, look()?, &params),
-            Service::Tile(at) => s.tile(&view()?, look()?, *at),
+            Service::Map => {
+                let v = view()?;
+                map_png(s, &v, look(&v)?, &params)
+            }
+            Service::Tile(at) => {
+                let v = view()?;
+                s.tile(&v, look(&v)?, *at)
+            }
             Service::VectorTile(at) => s.vector_tile(&view()?, *at, params.flag("series")),
             Service::TileJson => {
-                let (v, l) = (view()?, look()?);
+                let v = view()?;
+                let l = look(&v)?;
                 let mvt = params.get("format").is_some_and(|f| f.eq_ignore_ascii_case("mvt"));
                 let d = if mvt { s.vector_tilejson(&v, &l, params.flag("series"), &base) } else { s.tilejson(&v, &l, &base) };
                 Ok(json_response(&d?))
             }
-            Service::Style => Ok(json_response(&s.style_json(&view()?, &look()?, &base)?)),
+            Service::Style => {
+                let v = view()?;
+                Ok(json_response(&s.style_json(&v, &look(&v)?, &base)?))
+            }
             Service::Legend => {
-                let mut l = look()?;
+                let v = view()?;
+                let mut l = look(&v)?;
                 // its text is dark
                 if params.get("transparent").is_none() {
                     l.background.get_or_insert([255; 3]);
                 }
-                Ok(doc::answer("image/png", s.legend(&view()?, &l)?))
+                Ok(doc::answer("image/png", s.legend(&v, &l)?))
             }
-            Service::LegendJson => Ok(json_response(&s.legend_json(&view()?, &look()?)?)),
+            Service::LegendJson => {
+                let v = view()?;
+                Ok(json_response(&s.legend_json(&v, &look(&v)?)?))
+            }
             Service::GridTile(fp, at) => s.grid_tile(fp, *at),
             Service::GridTileJson(fp) => Ok(json_response(&s.grid_tilejson(fp, &base)?)),
             Service::Wms => Ok(s.wms(at, &params, &base)),

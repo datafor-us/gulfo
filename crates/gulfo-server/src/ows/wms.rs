@@ -14,7 +14,7 @@ use gulfo_render::{Crs, Frame};
 use serde_json::{Map, Value, json};
 
 use super::doc::{answer, esc};
-use super::draw::{self, Look, MAX_SIDE, style_names};
+use super::draw::{self, Look, MAX_SIDE, Style, style_names};
 use super::legend;
 use super::params::Params;
 use super::view::{Dimension, View};
@@ -131,7 +131,12 @@ impl Snapshot {
 
     fn wms_asked(&self, at: Option<(&str, &str)>, p: &Params) -> Outcome<Asked> {
         let views = self.wms_views(at, p, "layers")?;
-        let mut styles: Vec<&str> = p.get("styles").or_else(|| p.get("style")).map(|s| s.split(',').collect()).unwrap_or_default();
+        // one written as JSON has commas of its own, so it's for a single layer
+        let mut styles: Vec<&str> = match p.get("styles").or_else(|| p.get("style")) {
+            Some(s) if s.starts_with('{') && views.len() == 1 => vec![s],
+            Some(s) if s.starts_with('{') => return Err(fault("StyleNotDefined", "a style written as JSON is for a map of one layer")),
+            s => s.map(|s| s.split(',').collect()).unwrap_or_default(),
+        };
         if styles.len() > views.len() {
             return Err(fault("StyleNotDefined", format!("{} styles for {} layers", styles.len(), views.len())));
         }
@@ -255,10 +260,13 @@ impl Snapshot {
     }
 
     fn wms_capabilities(&self, at: Option<(&str, &str)>, p: &Params, base: &str) -> ApiResult<Response> {
-        let look = Look::new(p.get("style").or_else(|| p.get("styles")).unwrap_or_default(), p)?;
-        let sets = match at {
-            Some((d, a)) => vec![vec![self.view(d, a, p)?]],
-            None => self.layers()?,
+        let (sets, look) = match at {
+            Some((d, a)) => {
+                let v = self.view(d, a, p)?;
+                let look = Look::new(&v, p.get("style").or_else(|| p.get("styles")).unwrap_or_default(), p)?;
+                (vec![vec![v]], look)
+            }
+            None => (self.layers()?, Look::plain(p)?),
         };
         let place = at.map(|_| format!("{}|{}", sets[0][0].key, sets[0][0].query()));
         let key = format!("wms|{}|{base}|{place:?}|{}", self.revision, look.key());
@@ -371,9 +379,10 @@ impl Snapshot {
         if let Some(a) = v.attribution() {
             let _ = write!(x, "<Attribution><Title>{}</Title></Attribution>", esc(&a));
         }
-        for s in style_names(v) {
-            let _ = write!(x, "<Style><Name>{s}</Name><Title>{s}</Title>");
-            let look = Look { ramp: Look::new(s, &Params(vec![]))?.ramp, ..look.clone() };
+        // GetMap separates the names of styles by commas
+        for (name, title) in style_names(v).into_iter().filter(|(n, _)| !n.contains(',')) {
+            let _ = write!(x, "<Style><Name>{}</Name><Title>{}</Title>", esc(&name), esc(&title));
+            let look = Look { style: Style::of(v, &name)?, ..look.clone() };
             let [w, h] = self.legend_size(v, &look);
             let _ = write!(
                 x,
@@ -399,11 +408,8 @@ fn named(dataset: &str, array: &str, layer: Option<&str>) -> ApiResult<()> {
 
 /// The style `name` of `v` as WMS asks for it: over white unless the request says otherwise.
 fn look(v: &View, name: &str, p: &Params) -> Outcome<Look> {
-    let name = name.trim();
-    if !name.is_empty() && !style_names(v).iter().any(|s| s.eq_ignore_ascii_case(name)) {
-        return Err(fault("StyleNotDefined", format!("no style {name:?} of {}: there are {}", v.name(), style_names(v).join(", "))));
-    }
-    let mut l = Look::new(name, p)?;
+    let style = Style::of(v, name).map_err(|e| Fault(Some("StyleNotDefined"), e))?;
+    let mut l = Look { style, ..Look::plain(p)? };
     if p.get("transparent").is_none() {
         l.background.get_or_insert([255; 3]);
     }

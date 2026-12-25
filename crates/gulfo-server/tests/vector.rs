@@ -288,7 +288,9 @@ fn styles_and_tilejson_describe_vector_tiles() {
         json!({"value": "Number", "label": "String", "cell": "Number", "name": "String", "cell_value": "Number",
                "2020": "Number", "2030": "Number", "2040": "Number"})
     );
-    let s = doc("ows/zones/w/style.json?year=2030&style=magma");
+    let s = doc(
+        "ows/zones/w/style.json?year=2030&style=%7B%22type%22:%22stretch%22,%22min%22:0,%22max%22:10,%22colors%22:[%22%23000004%22,%22%23fcfdbf%22]%7D",
+    );
     assert_eq!(s["sources"]["gulfo"]["type"], "vector");
     let url = s["sources"]["gulfo"]["url"].as_str().unwrap();
     assert_eq!(

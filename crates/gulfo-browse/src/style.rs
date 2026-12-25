@@ -47,7 +47,7 @@ pub fn title(attrs: &Value, name: &str) -> String {
 /// - `{"kind": "ramp", "stops": [[value, color]], "clip", "opacity"}`;
 /// - `{"kind": "classes", "breaks", "colors", "labels", "opacity"}`;
 /// - `{"kind": "stretch", "min"?, "max"?, "percentiles"?, "colors"?, "center"?, "opacity"?}`:
-///   the client stretches `colors` (Viridis without them) evenly over `min`..`max`, taking
+///   the client stretches `colors` (its own without them) evenly over `min`..`max`, taking
 ///   missing bounds from the data (at `percentiles` `[low, high]` of its values, else its
 ///   extremes), and widens the range to be symmetric about `center` if given.
 ///   This is also the default without a legend, with `valid_min` and `valid_max` as bounds.
@@ -77,24 +77,59 @@ fn stretch(attrs: &Value) -> Value {
 
 fn resolve_checked(attrs: &Value) -> Result<Value, String> {
     if let Some(cats) = attrs.get("categories").and_then(Value::as_array) {
-        let mut classes = Vec::new();
-        for (i, c) in cats.iter().enumerate() {
-            let v = c.get("value").ok_or("a category has no value")?;
-            let col = match c.get("color") {
-                Some(x) => color(Some(x))?,
-                None => rgba(PALETTE[i % PALETTE.len()]).unwrap(),
-            };
-            let label = c.get("label").and_then(Value::as_str).map(String::from).unwrap_or_else(|| display(v));
-            classes.push(json!({"value": v, "label": label, "color": col}));
-        }
-        return Ok(json!({"kind": "categories", "classes": classes}));
+        return categories(cats, &[]);
     }
-    let Some(st) = attrs.get("style").filter(|s| !s.is_null()) else { return Ok(stretch(attrs)) };
+    match attrs.get("style").filter(|s| !s.is_null()) {
+        Some(st) => resolve_style(attrs, st),
+        None => Ok(stretch(attrs)),
+    }
+}
+
+/// The styles an array with `attrs` offers besides its own (SPEC §2.8 `styles`): their names
+/// and titles. Those that aren't valid are left out, as is one named `default`.
+pub fn offered(attrs: &Value) -> Vec<(String, String)> {
+    let styles = attrs.get("styles").and_then(Value::as_object);
+    let ok = |(n, s): (&String, &Value)| {
+        let plain = !n.is_empty() && n.trim() == n && !n.starts_with('{');
+        let usable = plain && !n.eq_ignore_ascii_case("default") && resolve_style(attrs, s).is_ok();
+        usable.then(|| (n.clone(), s.get("title").and_then(Value::as_str).unwrap_or(n).to_string()))
+    };
+    styles.into_iter().flatten().filter_map(ok).collect()
+}
+
+/// `cats`, with the labels of those in `known` that have the same value where they have none.
+fn categories(cats: &[Value], known: &[Value]) -> Result<Value, String> {
+    let mut classes = Vec::new();
+    for (i, c) in cats.iter().enumerate() {
+        let v = c.get("value").ok_or("a category has no value")?;
+        let col = match c.get("color") {
+            Some(x) => color(Some(x))?,
+            None => rgba(PALETTE[i % PALETTE.len()]).unwrap(),
+        };
+        let label = |c: &Value| c.get("label").and_then(Value::as_str).map(String::from);
+        let label = label(c).or_else(|| known.iter().find(|k| k.get("value") == Some(v)).and_then(label));
+        classes.push(json!({"value": v, "label": label.unwrap_or_else(|| display(v)), "color": col}));
+    }
+    Ok(json!({"kind": "categories", "classes": classes}))
+}
+
+/// The symbology of an array with `attrs` in the style `st` (an object as `style` is) instead
+/// of its own, as `resolve` describes it, or what's wrong with `st`.
+pub fn resolve_style(attrs: &Value, st: &Value) -> Result<Value, String> {
     let opacity = st.get("opacity").map(number).transpose()?.unwrap_or(1.0);
     if !(0.0..=1.0).contains(&opacity) {
         return Err("opacity must be between 0 and 1".into());
     }
     match st.get("type").and_then(Value::as_str) {
+        Some("categories") => {
+            let list = |v: &Value| v.get("categories").and_then(Value::as_array).cloned();
+            let mut out = categories(&list(st).ok_or("a style of categories needs categories")?, &list(attrs).unwrap_or_default())?;
+            for c in out["classes"].as_array_mut().expect("a list") {
+                let a = c["color"][3].as_f64().unwrap_or(255.0);
+                c["color"][3] = json!((a * opacity).round() as u8);
+            }
+            Ok(out)
+        }
         Some("ramp") => {
             let stops = st.get("stops").and_then(Value::as_array).ok_or("a ramp needs stops")?;
             let mut out = Vec::new();
@@ -138,6 +173,11 @@ fn resolve_checked(attrs: &Value) -> Result<Value, String> {
                     number(v)?;
                     out[k] = v.clone();
                 }
+            }
+            if let (Some(a), Some(b)) = (st.get("min").and_then(Value::as_f64), st.get("max").and_then(Value::as_f64))
+                && a >= b
+            {
+                return Err("a stretch needs min < max".into());
             }
             if let Some(p) = st.get("percentiles") {
                 let p: Vec<f64> = p
@@ -192,5 +232,28 @@ mod tests {
         assert_eq!(p["percentiles"], json!([2.0, 98.0]));
         assert!(resolve(&json!({"style": {"type": "stretch", "percentiles": [98, 2]}}))["warning"].is_string());
         assert_eq!(title(&json!({"long_name": "Stage", "units": "m"}), "s"), "Stage (m)");
+    }
+
+    #[test]
+    fn other_styles() {
+        let a = json!({"categories": [{"value": 1, "label": "Water", "color": "#0000ff"}], "styles": {
+            "plain": {"type": "categories", "categories": [{"value": 1, "color": "#111111"}, {"value": 2}], "opacity": 0.5},
+            "steps": {"title": "In steps", "type": "classes", "breaks": [0, 1], "colors": ["#222222"]},
+            "default": {"type": "stretch"},
+            "broken": {"type": "ramp"}}});
+        assert_eq!(offered(&a), [("plain".into(), "plain".into()), ("steps".into(), "In steps".to_string())]);
+        let c = resolve_style(&a, &a["styles"]["plain"]).unwrap();
+        assert_eq!(c["classes"][0], json!({"value": 1, "label": "Water", "color": [17, 17, 17, 128]}));
+        assert_eq!(c["classes"][1]["label"], "2");
+        assert_eq!(resolve(&a)["classes"][0]["color"], json!([0, 0, 255, 255]));
+        assert!(offered(&json!({})).is_empty());
+        for (st, says) in [
+            (json!({"type": "stretch", "min": 5, "max": 5}), "min < max"),
+            (json!({"type": "categories"}), "needs categories"),
+            (json!({"type": "nope"}), "nope"),
+            (json!([1]), "(none)"),
+        ] {
+            assert!(resolve_style(&a, &st).unwrap_err().contains(says), "{st}");
+        }
     }
 }

@@ -105,7 +105,7 @@ pub async fn handle(State(s): S, headers: HeaderMap, uri: Uri) -> ApiResult<Resp
                 let (id, map) = maps::of_map(id);
                 let v = s.collection(id, &q.choice()?)?;
                 q.answers(if map { "png" } else { "mvt" })?;
-                if map { s.tile(&v, q.look()?, at) } else { s.vector_tile(&v, at, q.params.flag("series")) }
+                if map { s.tile(&v, q.look(&v)?, at) } else { s.vector_tile(&v, at, q.params.flag("series")) }
             }
             ["collections", id @ .., "tiles", WEB] => {
                 let (id, map) = maps::of_map(id);
@@ -180,8 +180,8 @@ impl Request {
         }
     }
 
-    fn look(&self) -> ApiResult<Look> {
-        Look::new(self.params.get("style").unwrap_or_default(), &self.params)
+    fn look(&self, v: &View) -> ApiResult<Look> {
+        Look::new(v, self.params.get("style").unwrap_or_default(), &self.params)
     }
 
     /// The parameters that select a view.
@@ -528,7 +528,7 @@ fn openapi(title: &str, root: &str) -> Value {
     let when = || query("datetime", "The time of the values: one, or the first in a range", text());
     let look = || {
         [
-            query("style", "A style's name", text()),
+            query("style", "A style's name, or a style as JSON", text()),
             query(
                 "range",
                 "The values colors are spread over",

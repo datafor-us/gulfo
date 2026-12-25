@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use gulfo::analysis::plan::Dataset;
 use gulfo::{File, Grid, Grids, HttpOptions};
 use gulfo_render::image::Pixels;
-use gulfo_render::style::ramp;
+use gulfo_render::style::FALLBACK;
 use gulfo_render::{Cells, Crs, Frame, NONE, Painter, Transform};
 use library::{common, data, error, image, raw, server, text};
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ fn v(e: usize, y: usize, level: usize) -> (Vec<f64>, usize, usize) {
 }
 
 fn viridis(lo: f64, hi: f64) -> Painter {
-    Painter::spread(ramp("viridis").unwrap(), lo, hi, 1.0)
+    Painter::spread(&FALLBACK, lo, hi, 1.0)
 }
 
 fn colors(values: &[f64], p: &Painter) -> Pixels {
@@ -136,7 +136,7 @@ fn categories_have_their_colors() {
     assert_same(&at(""), &want(0), "the first entry");
     // the column `bbox` shares its name with a service parameter
     assert_same(&at("&dim_bbox=8"), &want(1), "the second entry");
-    let (status, m) = error("ows/deep/er/cover/cover/map.png?style=magma");
+    let (status, m) = error("ows/deep/er/cover/cover/map.png?range=0,9");
     assert!(status == 400 && m.contains("categories"), "{m}");
 }
 
@@ -190,13 +190,57 @@ fn states_have_map_urls() {
 fn looks() {
     let q = "ows/reg/v/map.png?bbox=0,2990,20,3000&width=2&height=1";
     let (values, ..) = v(0, 0, 0);
-    let grey = |x: f64| Painter::spread(ramp("grey").unwrap(), 0.0, 100.0, 1.0).color(x);
+    let grey = |x: f64| Painter::spread(&[[0, 0, 0, 255], [255; 4]], 0.0, 100.0, 1.0).color(x);
     // the first cell is masked, the second not
     assert!(values[0].is_nan() && !values[1].is_nan());
     assert_eq!(image(&format!("{q}&style=grey&range=0,100")).0, [CLEAR, grey(values[1])]);
     assert_eq!(image(&format!("{q}&STYLES=Grey&range=0,100&bgcolor=0xff0000")).0, [[255, 0, 0, 255], grey(values[1])]);
     assert_eq!(image(&format!("{q}&style=grey&range=0,100&bgcolor=0xff0000&transparent=TRUE")).0, [CLEAR, grey(values[1])]);
     assert_eq!(image(&format!("{q}&style=grey&range=0,100&transparent=false")).0[0], [255; 4]);
+}
+
+/// Styles written in the request, wherever a style's name can be.
+#[test]
+fn styles_can_be_written_in_requests() {
+    let url = |path: &str, st: &Value| format!("{path}style={}", gulfo_browse::urls::encode(&st.to_string()));
+    let full = "bbox=0,0,2000,3000&width=200&height=300";
+    let (values, ..) = v(0, 0, 0);
+    let map = |st: &Value, more: &str| image(&format!("{}{more}", url(&format!("ows/reg/v/map.png?{full}&"), st))).0;
+    let diverging = json!({"type": "stretch", "colors": ["#d53e4f", "#ffffff", "#3288bd"], "min": -50, "max": 50});
+    let p = |lo, hi| Painter::spread(&[[0xd5, 0x3e, 0x4f, 255], [255; 4], [0x32, 0x88, 0xbd, 255]], lo, hi, 1.0);
+    assert_same(&map(&diverging, ""), &colors(&values, &p(-50.0, 50.0)), "a stretch");
+    assert_same(&map(&diverging, "&range=0,80"), &colors(&values, &p(0.0, 80.0)), "over a range");
+    // the stops of a ramp keep their places in a range
+    let ramp = |a: f64, b: f64, c: f64| json!({"type": "ramp", "stops": [[a, "#000000"], [b, "#ff0000"], [c, "#ffffff"]]});
+    assert_same(&map(&ramp(0.0, 1.0, 4.0), "&range=0,80"), &map(&ramp(0.0, 20.0, 80.0), ""), "a ramp");
+    // the same as the named one
+    let steps = image(&format!("ows/reg/v/map.png?{full}&style=Steps")).0;
+    assert_same(&map(&library::styles()["steps"], ""), &steps, "classes");
+    // categories take the labels of the array's own
+    let st = json!({"type": "categories", "categories": [{"value": 1, "color": "#123456"}, {"value": 2, "label": "Wet"}]});
+    let d: Value = serde_json::from_str(&text(&url("ows/deep/er/cover/cover/legend.json?", &st))).unwrap();
+    assert_eq!(d["entries"][0], json!({"value": 1, "label": "Water", "color": "#123456"}));
+    assert_eq!(d["entries"][1]["label"], "Wet");
+    // WMS, and TileJSON whose tiles repeat it
+    let wms = url(&format!("ows/reg/v/wms?request=GetMap&{GRID}&transparent=true&"), &diverging).replace("&style=", "&styles=");
+    assert_same(&image(&wms).0, &map(&diverging, ""), "WMS");
+    let d: Value = serde_json::from_str(&text(&url("ows/reg/v/tilejson.json?", &diverging))).unwrap();
+    let tile = d["tiles"][0].as_str().unwrap().replace(server(), "");
+    assert!(!tile.contains("%7Bz") && tile.contains("style=%7B%22type"), "{tile}");
+    let (px, ..) = image(&tile.replace("{z}", "14").replace("{x}", "3755").replace("{y}", "8191"));
+    assert!(px.iter().any(|p| p[3] == 255));
+    let long = json!({"type": "stretch", "title": "x".repeat(9000)});
+    let (s, m) = error(&url("ows/reg/v/map.png?", &long));
+    assert!(s == 400 && m.contains("8192"), "{m}");
+}
+
+#[test]
+fn legends_show_equal_entries_once() {
+    let height = |q: &str| image(&format!("ows/reg/v/legend.png?{q}")).2;
+    let three = r##"{"type":"classes","breaks":[0,1,2,3],"colors":["#111111","#eeeeee","#222222"],"labels":["a","b","c"]}"##;
+    assert_eq!(height("style=steps"), height(&format!("style={}", gulfo_browse::urls::encode(three))));
+    let d: Value = serde_json::from_str(&text("ows/reg/v/legend.json?style=steps")).unwrap();
+    assert_eq!(d["entries"].as_array().unwrap().len(), 4);
 }
 
 #[test]
@@ -220,7 +264,13 @@ fn errors_say_what_is_wrong() {
         ("ows/reg/v/map.png?bbox=5,0,1,1", 400, "xmin,ymin,xmax,ymax"),
         ("ows/reg/v/map.png?width=99999", 400, "1 to 4096"),
         ("ows/reg/v/map.png?width=0", 400, "1 to 4096"),
-        ("ows/reg/v/map.png?style=nope", 400, "no style"),
+        ("ows/reg/v/map.png?style=nope", 400, "there are default, grey, magma, steps, with, comma, or one"),
+        // the server has no ramps of its own
+        ("ows/irr/w/map.png?style=viridis", 400, "there are default, or one"),
+        ("ows/reg/v/map.png?style=broken", 400, "can't be used"),
+        ("ows/reg/v/map.png?style=steps&range=0,1", 400, "has classes"),
+        ("ows/reg/v/map.png?style=%7Btype", 400, "not JSON"),
+        ("ows/reg/v/map.png?style=%7B%22type%22:%22x%22%7D", 400, "unknown style type"),
         ("ows/reg/v/map.png?range=5,1", 400, "low,high"),
         ("ows/reg/v/map.png?crs=EPSG:999999&bbox=0,0,1,1", 400, "EPSG:999999"),
         ("ows/diff/difference/map.png?param_c=1", 400, "no parameter \"c\""),
@@ -382,6 +432,8 @@ fn wms_errors_are_reports() {
         ("ows/reg/v/wms?request=GetMap&layers=reg/n".into(), "LayerNotDefined", "no layer"),
         (map("styles=nope"), "StyleNotDefined", "magma"),
         (map("styles=grey,grey"), "StyleNotDefined", "2 styles"),
+        (map("styles=%7B%7D"), "StyleNotDefined", "unknown style type"),
+        (map("layers=reg/v,reg/n&styles=%7B%7D"), "StyleNotDefined", "one layer"),
         (map("format=image/jpeg"), "InvalidFormat", "image/png"),
         (map("crs=EPSG:999999"), "InvalidCRS", "999999"),
         ("ows/wms?request=GetMap&layers=reg/v&bbox=0,0,1,1".into(), "InvalidCRS", "needs crs"),
@@ -417,6 +469,8 @@ fn wms_describes_the_library() {
         assert!(all.contains(&format!("<Name>{l}</Name>")), "{l}");
     }
     assert!(!all.contains("diff/difference"));
+    assert!(all.contains("<Style><Name>magma</Name><Title>Dark to light</Title>"));
+    assert!(!all.contains("with, comma") && !all.contains("broken") && !all.contains("viridis"));
     assert!(text("ows/diff/difference/wms?a=2030&b=2020").contains("/wms?a=2030&amp;b=2020&amp;"));
     let one = text("ows/reg/v/wms?year=2030");
     assert_eq!(one.matches("queryable=\"1\"").count(), 1);
@@ -435,7 +489,7 @@ fn wms_describes_the_library() {
         assert_eq!((w.to_string(), h.to_string()), (part("width=\""), part("height=\"")), "{path}");
         n += 1;
     }
-    assert!(n > 20);
+    assert!(n > 12, "{n}");
     let d: Value = serde_json::from_str(&text("ows/reg/v/tilejson.json?style=magma")).unwrap();
     assert!(d["legend"].as_str().unwrap().contains("ows/reg/v/legend.png?style=magma"), "{d}");
     let lib: Value = serde_json::from_str(&text("gulfo-library.json")).unwrap();
@@ -529,10 +583,10 @@ fn legends_are_data_too() {
         json!({"title": "cover", "name": "cover", "type": "categories",
                "entries": [entry(1, "Water", "#0000ff"), entry(2, "Marsh", "#00aa00"), entry(3, "Land", "#aa5500")]})
     );
-    let r = l("ows/zones/w/legend.json?style=grey&range=0,1");
+    let r = l("ows/zones/w/legend.json?range=0,1&style=%7B%22type%22:%22stretch%22,%22colors%22:[%22%23000000%22,%22%23ffffff%22]%7D");
     assert_eq!((&r["title"], &r["name"], &r["units"], &r["type"]), (&json!("w (m)"), &json!("w"), &json!("m"), &json!("ramp")));
     assert_eq!(r["stops"], json!([{"value": 0.0, "color": "#000000"}, {"value": 1.0, "color": "#ffffff"}]));
     assert_eq!(r["ticks"][1], json!({"value": 0.2, "label": "0.2"}));
     assert_eq!((&r["clip"], r["ticks"].as_array().unwrap().len()), (&json!(false), 6));
-    assert_eq!(error("ows/deep/er/cover/cover/legend.json?style=grey").0, 400);
+    assert_eq!(error("ows/deep/er/cover/cover/legend.json?range=0,1").0, 400);
 }
