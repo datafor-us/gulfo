@@ -213,7 +213,15 @@ def _symbol(rgba):
 
 def _vector(layer, kind, style, display):
     if kind == "categories":
-        cats = [QgsRendererCategory(c["value"], _symbol(c["color"]), c["label"]) for c in style["classes"]]
+        # values with the same label and color are one category (the paletted raster renderer
+        # merges them itself), so the legend shows them once
+        entries = {}
+        for c in style["classes"]:
+            entries.setdefault((c["label"], tuple(c["color"])), []).append(c["value"])
+        cats = [
+            QgsRendererCategory(values if len(values) > 1 else values[0], _symbol(color), label)
+            for (label, color), values in entries.items()
+        ]
         r = QgsCategorizedSymbolRenderer(FIELD, cats)
     elif kind == "ramp":
         stops = style["stops"]

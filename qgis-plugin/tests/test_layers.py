@@ -20,6 +20,7 @@ from qgis.core import (
     QgsRasterFileWriter,
     QgsRasterPipe,
     QgsRectangle,
+    QgsRenderContext,
     QgsSingleBandPseudoColorRenderer,
     QgsVectorFileWriter,
 )
@@ -197,6 +198,46 @@ def test_categorized_vector(data):
     r = layer.renderer()
     assert isinstance(r, QgsGraduatedSymbolRenderer)
     assert r.ranges()[0].lowerValue() < 0.01 and r.ranges()[-1].upperValue() > 4.7
+
+
+def legend(layer):
+    """The labels of a layer's legend entries (without a raster's band name)."""
+    from qgis.core import QgsLayerTreeLayer, QgsSimpleLegendNode
+
+    nodes = layer.legend().createLayerTreeModelLegendNodes(QgsLayerTreeLayer(layer))
+    return [n.data(0) for n in nodes if not isinstance(n, QgsSimpleLegendNode)]
+
+
+def test_repeated_categories(data):
+    """Categories with the same label and color are one legend entry, and all are drawn."""
+    from gulfo_qgis import symbology
+
+    red, blue = [255, 0, 0, 255], [0, 0, 255, 255]
+    classes = [
+        {"value": 1, "label": "Loss", "color": red},
+        {"value": 2, "label": "Gain", "color": blue},
+        {"value": 3, "label": "Loss", "color": red},
+    ]
+    layer = layers.create({"source": str(data / "stage.gulfo"), "selection": {"array": "landcover"}})
+    symbology.apply(layer, {"kind": "categories", "classes": classes})
+    assert legend(layer) == ["Loss", "Gain"]
+    img, cover = render(layer, layer.extent(), (60, 40)), landcover()
+    for value, color in ((1, red), (2, blue), (3, red)):
+        y, x = np.argwhere(cover == value)[0]
+        assert list(img.pixelColor(int(x), int(y)).getRgb()) == color
+
+    layer = layers.create({"source": str(data / "cells.gulfo")})
+    values = sorted({f["value"] for f in layer.getFeatures() if isinstance(f["value"], float)})[:3]
+    symbology.apply(layer, {"kind": "categories", "classes": [{**c, "value": v} for c, v in zip(classes, values, strict=True)]})
+    assert legend(layer) == ["Loss", "Gain"]
+    r = layer.renderer()
+    context = QgsRenderContext()
+    r.startRender(context, layer.fields())
+    colors = {f["value"]: s.color() for f in layer.getFeatures() if (s := r.symbolForFeature(f, context))}
+    r.stopRender(context)
+    assert [list(colors[v].getRgb()) for v in values] == [red, blue, red]
+    symbology.apply(layer, {"kind": "categories", "classes": [{**c, "color": [i, 0, 0, 255]} for i, c in enumerate(classes)]})
+    assert legend(layer) == ["Loss", "Gain", "Loss"]  # another color is another entry
 
 
 def test_raster_stretch(data):
