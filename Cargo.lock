@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "pco",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-browse"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gulfo",
  "serde_json",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-c"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gulfo",
  "serde_json",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-py"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gulfo",
  "gulfo-browse",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crs-definitions",
  "gulfo",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "gulfo-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "arrow-array",

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/datafor-us/gulfo/compare/v0.3.0...v0.4.0) (2026-12-25)
+
+
+### Features
+
+* add gulfo-server, serving selections, catalogs and analyses ([6418e98](https://github.com/datafor-us/gulfo/commit/6418e982ed979351536ac609d220a47ada2f5879))
+* serve maps, tiles, downloads and standard web services from gulfo-server ([d313256](https://github.com/datafor-us/gulfo/commit/d313256115d6e23174af7c3c1f5f0ec20c681398))
+* **server:** take styles from the data or the request, not built-in ramps ([1d5c204](https://github.com/datafor-us/gulfo/commit/1d5c2046bbdcf079401d5d4ba9c189ae99cc0490))
+
+
+### Bug Fixes
+
+* bump gulfo-server in Cargo.lock to 0.3.0 and catch stale lockfiles ([ae97bb9](https://github.com/datafor-us/gulfo/commit/ae97bb9933e7721c7b15813a58d6e0364b4f81d5))
+* **qgis:** show categories with the same label and color once in legends ([9debefc](https://github.com/datafor-us/gulfo/commit/9debefca3e5f90f379731d15d53ad269536d4ad9))
+* **server:** name downloads after all that was asked for ([8136d54](https://github.com/datafor-us/gulfo/commit/8136d54a7fec95945d684c933a3b905f2b0ae773))
+
 ## [0.3.0](https://github.com/datafor-us/gulfo/compare/v0.2.0...v0.3.0) (2026-12-24)
 
 
