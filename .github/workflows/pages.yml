@@ -1,0 +1,59 @@
+# Builds Gulfo Explorer and publishes it on GitHub Pages: https://datafor-us.github.io/gulfo/
+# Runs for each release (release.yml), and when it's started by hand.
+# Setup: RELEASING.md.
+name: Pages
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build the Explorer
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: explorer
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: The version of wasm-bindgen that gulfo-wasm names
+        run: echo "WASM_BINDGEN=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' ../crates/gulfo-wasm/Cargo.toml)" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ env.WASM_BINDGEN }}
+      - run: npm ci
+      - run: npm run wasm
+      - run: npm run build
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: explorer/app/dist
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deploy

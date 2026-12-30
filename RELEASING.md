@@ -12,7 +12,8 @@ Releases are made by [Release Please](https://github.com/googleapis/release-plea
    - the `gulfo` and `gulfo-c` crates to crates.io (`gulfo-py` isn't published);
    - the `gulfo` wheels and sdist to PyPI;
    - `@gulfo/client`, `@gulfo/map` and `@gulfo/explorer` to npm;
-   - the wheels and sdist as assets of the GitHub release.
+   - the wheels and sdist as assets of the GitHub release;
+   - Gulfo Explorer at <https://datafor-us.github.io/gulfo/> (`pages.yml`).
 
 The `gulfo-reference` package in `reference/` isn't released, and neither is `gulfo-server`.
 
@@ -40,6 +41,10 @@ git config core.hooksPath .githooks
   *Pull requests* and *Issues* set to read and write. Save it as the repository secret
   `RELEASE_PLEASE_TOKEN`. Without it, you can still run CI on the release PR by closing and
   reopening the PR.
+
+- **Settings → Pages → Source:** choose *GitHub Actions*. To publish the Explorer without a release,
+  run the workflow *Pages* by hand (**Actions → Pages → Run workflow**), which takes it from `main`. Its
+  examples come from the repository `gulfo-sample-data`, which publishes them in the same way.
 
 ### PyPI (trusted publishing)
 

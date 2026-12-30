@@ -8,7 +8,7 @@ Gulfo is a single-file format for many attribute sets (simulation runs, scenario
 - [crates/gulfo-py](crates/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
 - [crates/gulfo-browse](crates/gulfo-browse): selection logic for interfaces that browse Gulfo data (dataset facets, catalog and axis choices, default symbology, overview level for a map scale), shared by the QGIS plugin, `gulfo-server` and the Explorer
 - [crates/gulfo-wasm](crates/gulfo-wasm): `gulfo-browse` compiled to WebAssembly, for web pages
-- [explorer](explorer): Gulfo Explorer, a web page that opens any Gulfo data and shows it on a map, and the TypeScript packages it's made of, for viewers of your own
+- [explorer](explorer): Gulfo Explorer, a web page that opens any Gulfo data and shows it on a map ([use it](https://datafor-us.github.io/gulfo/)), and the TypeScript packages it's made of, for viewers of your own
 - [crates/gulfo-c](crates/gulfo-c): its C ABI ([gulfo.h](crates/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](crates/gulfo-c/fortran/gulfo.f90))
 - [qgis-plugin](qgis-plugin): a QGIS plugin (3.44 LTR and 4.x) for browsing and displaying Gulfo files, collections, libraries and analyses
 - [reference](reference): `gulfo_reference`, an independent Python reader and checker written from the spec alone, which the Rust implementation's files are checked against

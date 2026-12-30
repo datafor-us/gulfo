@@ -4,7 +4,8 @@
 # the GitHub release; this workflow then builds the wheels and sdist (wheels.yml) and the npm
 # packages, and only if all of them build, publishes the gulfo and gulfo-c crates to crates.io,
 # the gulfo wheels and sdist to PyPI, and @gulfo/client, @gulfo/map and @gulfo/explorer to npm,
-# and attaches the wheels and sdist to the GitHub release.
+# attaches the wheels and sdist to the GitHub release, and publishes the Explorer on GitHub Pages
+# (pages.yml).
 # Setup: RELEASING.md.
 name: Release
 
@@ -162,6 +163,16 @@ jobs:
           TAG: ${{ needs.release-please.outputs.tag }}
           # only for the first release, before the packages exist (RELEASING.md)
           BOOTSTRAP_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  explorer:
+    name: Explorer
+    needs: [release-please, wheels, npm-build]
+    if: needs.release-please.outputs.created == 'true'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
 
   assets:
     name: Attach to the GitHub release
