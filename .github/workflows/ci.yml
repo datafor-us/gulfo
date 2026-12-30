@@ -1,6 +1,6 @@
 # Tests: the Rust crates (with the C and Fortran ABI), the Python bindings and the independent
-# Python reader, the QGIS plugin (LTR and latest), the conformance corpus, lint, and the
-# license files.
+# Python reader, the QGIS plugin (LTR and latest), the Explorer, the conformance corpus, lint,
+# and the license files.
 name: CI
 
 on:
@@ -66,8 +66,52 @@ jobs:
       - run: cargo clippy -p gulfo --no-default-features --features analysis --target wasm32-unknown-unknown
       - run: cargo clippy -p gulfo-render --target wasm32-unknown-unknown -- -D warnings
       - run: cargo clippy -p gulfo-browse --no-default-features --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy -p gulfo-wasm --target wasm32-unknown-unknown -- -D warnings
       # clippy doesn't evaluate constants for the target as a build does
       - run: cargo build -p gulfo-browse -p gulfo-render --no-default-features --target wasm32-unknown-unknown
+
+  explorer:
+    name: Explorer
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: explorer
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: explorer/package-lock.json
+      - name: The version of wasm-bindgen that gulfo-wasm names
+        run: echo "WASM_BINDGEN=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' ../crates/gulfo-wasm/Cargo.toml)" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ env.WASM_BINDGEN }}
+      - run: npm ci
+      - run: npm run wasm
+      - run: npm run demo
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - name: The packages work in a project of their own
+        run: npm run pack && npm run check-template
+      - name: Server with the Explorer built in
+        run: cargo build --locked --release -p gulfo-server && cargo test --locked -p gulfo-server --test explorer
+      - run: npx playwright install --with-deps chromium firefox
+      # Firefox has WebGL only with a display
+      - run: xvfb-run -a npm run e2e
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: explorer-e2e
+          path: |
+            explorer/test-results
+            explorer/playwright-report
 
   msrv:
     name: Rust (minimum version)
@@ -169,5 +213,5 @@ jobs:
           tool: cargo-about@0.9.3
       - name: The Python package's license files match the repository's
         run: cmp LICENSE-MIT crates/gulfo-py/LICENSE-MIT && cmp LICENSE-APACHE crates/gulfo-py/LICENSE-APACHE
-      - name: THIRD_PARTY_LICENSES is up to date
+      - name: The THIRD_PARTY_LICENSES files are up to date
         run: cargo fetch --locked && python3 crates/gulfo-py/about/generate.py --check

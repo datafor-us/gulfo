@@ -34,6 +34,8 @@ The root is either a directory or the URL of a directory that holds `gulfo-libra
 | `--public-url URL` | from each request | the server's URL as clients see it, for the absolute URLs map services give out (§8) |
 | `--watch SECS` | 5 (60 for a URL root) | how often to look for changed files (0: never; §6.1) |
 | `--max-age SECS` | none | how long clients and caches may reuse `GET` answers without asking (§6.1) |
+| `--no-explorer` | off | don't serve Gulfo Explorer at `explorer/` (§7.1) |
+| `--explorer DIR` | the built-in one | serve the web files in `DIR` at `explorer/`, and the built-in Explorer's for those it doesn't have |
 
 With a URL root, the server reads the upstream files with range requests, so they stay cached close to the server. Requests for files are redirected to the upstream host.
 
@@ -224,6 +226,35 @@ The server stamps the new files with a new `revision`. Clients notice on their n
 To change a library without a moment where it is half written, write new files beside the old ones and rename them into place, as `gulfo.write_library` does. A file appended in place is fine too, because the commit that makes the new data visible is the last thing written.
 
 ## 7. Web pages
+
+### 7.1 Gulfo Explorer
+
+[Gulfo Explorer](explorer/README.md) is a web page that shows the server's data on a map, with a dropdown for each choice. It is at `explorer/`, and `/` sends browsers there. It reads through the API, and so works with `--no-files` too. Only its *Storage* details need the files.
+
+The Explorer is part of a server that was built when `explorer/app/dist` was there:
+
+```sh
+cd explorer && npm ci && npm run wasm && npm run build && cd ..   # explorer/README.md says what this needs
+cargo build --release -p gulfo-server
+```
+
+A server built without it works the same otherwise, and `explorer/` says how to include it. `GULFO_EXPLORER_DIST` names another directory to include as it is at build time, or none when it's empty. Building with `--no-default-features --features ows` leaves out the feature `explorer` and its options.
+
+`--explorer DIR` changes it. A directory with nothing but a `main.js` is enough, to set the title, colors, basemaps, features and so on ([the options](explorer/README.md#options)):
+
+```js
+import { createExplorer } from './gulfo-explorer.js';
+
+createExplorer('#root', { source: '../', title: 'Estuary atlas', features: { requests: false } });
+```
+
+`source: '../'` is the server's own library. Files in the directory come before the built-in ones of the same name, and are read again for each visit. The built-in `index.html` lets the page run only scripts from this server; a directory with an `index.html` of its own, such as [a whole viewer](explorer/GUIDE.md), sets its own rules.
+
+Visitors can open other addresses and their own files with it, which their browser reads without this server; `features: { open: false }` turns that off. The default basemap comes from [OpenFreeMap](https://openfreemap.org), which is free to use but promises no availability: [the options](explorer/README.md#basemaps) can name another.
+
+A directory named `explorer` in the root can't be reached while the Explorer is on.
+
+### 7.2 Other pages
 
 With `--cors-origin`, pages from those origins may call the API and read the files. Requests may use `GET`, `HEAD`, `POST` and `OPTIONS` with the `Content-Type` and `Range` headers, and the `Content-Range`, `Content-Length`, `Accept-Ranges` and `ETag` headers are exposed, as are the `Content-Crs`, `Content-Bbox` and `Content-Datetime` of OGC API maps (§8.6). `If-None-Match` and `If-Range` are allowed as request headers. The core `gulfo` crate builds for `wasm32-unknown-unknown` without its HTTP client; in a browser, requests go through a `Transport` that calls `fetch`.
 

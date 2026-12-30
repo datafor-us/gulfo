@@ -62,6 +62,11 @@ impl Crs {
         self.def.is_some()
     }
 
+    /// Its definition as a PROJ string, for other software (proj4js in web maps).
+    pub fn proj4(&self) -> Option<&'static str> {
+        self.def.as_ref().map(|d| d.text)
+    }
+
     /// The EPSG code that CRS text (as `parse` takes) names, whether or not it's in the table.
     pub fn epsg_named(s: &str) -> Option<u16> {
         epsg_code(s.trim()).0

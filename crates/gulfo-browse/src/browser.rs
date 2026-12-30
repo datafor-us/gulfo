@@ -9,7 +9,7 @@ use gulfo::analysis::levels::Prefer;
 use gulfo::analysis::plan::{self, Analysis, Dataset, Paths, Schema};
 use gulfo::analysis::remote::{RemoteDataset, Source};
 use gulfo::data::NdArray;
-use gulfo::{Collection, Error, File, Grid, Grids, HttpOptions, Library, ReadOptions, Result, is_url};
+use gulfo::{Collection, Error, File, Grid, GridSource, Grids, HttpOptions, Library, ReadOptions, Result, is_url};
 use serde_json::{Map, Value, json};
 
 use crate::tools::{self, Tool};
@@ -154,13 +154,19 @@ impl Browser {
     /// Open a library (a `gulfo-library.json`, or a directory or URL prefix ending in `/`
     /// holding one), a collection index (`.gulfoc`), an analysis file or a Gulfo file.
     pub fn open(location: impl AsRef<Path>, http: HttpOptions) -> Result<Browser> {
+        Browser::open_with(location, vec![], http)
+    }
+
+    /// `open`, also looking in `sources` for grids that files name by fingerprint only.
+    pub fn open_with(location: impl AsRef<Path>, mut sources: Vec<GridSource>, http: HttpOptions) -> Result<Browser> {
         let loc = location.as_ref().to_path_buf();
         if is_library(&loc) {
             let lib = Arc::new(Library::open_with(&loc, &http)?);
-            let grids = Arc::new(Grids::new(vec![lib.grid_source()]).with_http(http.clone()));
+            sources.insert(0, lib.grid_source());
+            let grids = Arc::new(Grids::new(sources).with_http(http.clone()));
             return Browser::from_library(lib, grids, http);
         }
-        let grids = Arc::new(Grids::new(vec![]).with_http(http.clone()));
+        let grids = Arc::new(Grids::new(sources).with_http(http.clone()));
         let id = stem(&loc);
         let t = open_target(&loc, &id, None, &json!({}), &grids, &http)?;
         Ok(Browser { location: loc, root: Root::Single(Arc::new(t)), grids, http, opened: Mutex::new(HashMap::new()) })
@@ -677,6 +683,27 @@ impl Browser {
             Root::Library { lib, .. } => Some(&lib.location),
             Root::Single(_) => None,
         }
+    }
+
+    /// The library's own record: its `gulfo-library.json`, if this session browses one.
+    pub fn library_record(&self) -> Option<&Value> {
+        match &self.root {
+            Root::Library { lib, .. } => Some(&lib.data),
+            Root::Single(_) => None,
+        }
+    }
+
+    /// The library record of the dataset with `id`, if it's one to browse.
+    pub fn record(&self, id: &str) -> Option<&Value> {
+        match &self.root {
+            Root::Library { records, .. } => records.iter().find(|r| r["id"] == id),
+            Root::Single(_) => None,
+        }
+    }
+
+    /// The grids found so far, and where others are looked for.
+    pub fn grids(&self) -> &Arc<Grids> {
+        &self.grids
     }
 
     /// Whether the session reads through a Gulfo server (SERVER.md) rather than the files.

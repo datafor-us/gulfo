@@ -10,7 +10,21 @@
       "extra-files": [
         { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version" },
         { "type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.dependencies.gulfo.version" },
-        { "type": "toml", "path": "Cargo.lock", "jsonpath": "$.package[?(!@.source)].version" }
+        { "type": "toml", "path": "Cargo.lock", "jsonpath": "$.package[?(!@.source)].version" },
+        { "type": "json", "path": "explorer/packages/client/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "explorer/packages/map/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "explorer/packages/map/package.json", "jsonpath": "$.dependencies['@gulfo/client']" },
+        { "type": "json", "path": "explorer/app/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "explorer/app/package.json", "jsonpath": "$.dependencies['@gulfo/client']" },
+        { "type": "json", "path": "explorer/app/package.json", "jsonpath": "$.dependencies['@gulfo/map']" },
+        { "type": "json", "path": "explorer/package-lock.json", "jsonpath": "$.packages['packages/client'].version" },
+        { "type": "json", "path": "explorer/package-lock.json", "jsonpath": "$.packages['packages/map'].version" },
+        { "type": "json", "path": "explorer/package-lock.json", "jsonpath": "$.packages['packages/map'].dependencies['@gulfo/client']" },
+        { "type": "json", "path": "explorer/package-lock.json", "jsonpath": "$.packages['app'].version" },
+        { "type": "json", "path": "explorer/package-lock.json", "jsonpath": "$.packages['app'].dependencies['@gulfo/client']" },
+        { "type": "json", "path": "explorer/package-lock.json", "jsonpath": "$.packages['app'].dependencies['@gulfo/map']" },
+        { "type": "json", "path": "explorer/template/package.json", "jsonpath": "$.dependencies['@gulfo/client']" },
+        { "type": "json", "path": "explorer/template/package.json", "jsonpath": "$.dependencies['@gulfo/explorer']" }
       ]
     }
   }

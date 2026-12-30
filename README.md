@@ -6,7 +6,9 @@ Gulfo is a single-file format for many attribute sets (simulation runs, scenario
 - [ANALYSIS.md](ANALYSIS.md): analysis files, pipelines that derive arrays from Gulfo datasets, draft 0.1, implemented by the Rust crate (feature `analysis`), the Python module and the C API
 - [crates/gulfo](crates/gulfo): the Rust implementation (reader and writer)
 - [crates/gulfo-py](crates/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
-- [crates/gulfo-browse](crates/gulfo-browse): selection logic for interfaces that browse Gulfo data (dataset facets, catalog and axis choices, default symbology, overview level for a map scale), shared by the QGIS plugin and future web clients
+- [crates/gulfo-browse](crates/gulfo-browse): selection logic for interfaces that browse Gulfo data (dataset facets, catalog and axis choices, default symbology, overview level for a map scale), shared by the QGIS plugin, `gulfo-server` and the Explorer
+- [crates/gulfo-wasm](crates/gulfo-wasm): `gulfo-browse` compiled to WebAssembly, for web pages
+- [explorer](explorer): Gulfo Explorer, a web page that opens any Gulfo data and shows it on a map, and the TypeScript packages it's made of, for viewers of your own
 - [crates/gulfo-c](crates/gulfo-c): its C ABI ([gulfo.h](crates/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](crates/gulfo-c/fortran/gulfo.f90))
 - [qgis-plugin](qgis-plugin): a QGIS plugin (3.44 LTR and 4.x) for browsing and displaying Gulfo files, collections, libraries and analyses
 - [reference](reference): `gulfo_reference`, an independent Python reader and checker written from the spec alone, which the Rust implementation's files are checked against
@@ -228,6 +230,8 @@ Reading files over HTTP fetches whole chunks, which is slow on slow connections 
 cargo run --release -p gulfo-server -- serve /data/library
 ```
 
+With the Explorer built in (SERVER.md §7.1), opening the server's address in a browser shows the library on a map.
+
 Clients need no changes. The library record the server serves names its API. `gulfo.browse.Browser` (and so the QGIS plugin) and analyses whose inputs are library datasets read selections, browse the catalog and run analyses through the API, and get the same bits as reading the files. In Python, `Library.dataset(id)` reads through the server too. The files are still served as they are, so `Library.open` still returns a `File` that reads its file directly. `gulfo.open_library(url, reader_options={"direct": True})` makes everything read the files.
 
 ### Speed
@@ -262,10 +266,10 @@ cargo test                              # the Rust implementation and its C ABI
 
 `conformance/` holds a corpus of Gulfo files with the values a reader must decode from them and the files it must reject, for checking other implementations against the format ([conformance/README.md](conformance/README.md)). The corpus is written by the Rust implementation (through `gulfo`), and its expected values are read with the independent reader. The tests check that both readers pass it and that rebuilding it reproduces the committed files byte for byte. After an intended format or writer change, rebuild it with `uv run --project crates/gulfo-py python conformance/generate.py`, and check the independent reader against it with `uv run --project reference python conformance/generate.py --check`.
 
-GitHub Actions runs all of this on every push and pull request (`.github/workflows/ci.yml`), along with rustfmt, clippy in both feature configurations, a build with the oldest supported Rust (`rust-version` in `Cargo.toml`), the Python tests on the oldest and newest supported Pythons, ruff, and the license files (below). `.github/workflows/wheels.yml` builds the `gulfo` wheels (see [crates/gulfo-py](crates/gulfo-py/README.md#development)).
+GitHub Actions runs all of this on every push and pull request (`.github/workflows/ci.yml`), along with rustfmt, clippy in both feature configurations, a build with the oldest supported Rust (`rust-version` in `Cargo.toml`), the Explorer's tests in Chromium and Firefox, the Python tests on the oldest and newest supported Pythons, ruff, and the license files (below). `.github/workflows/wheels.yml` builds the `gulfo` wheels (see [crates/gulfo-py](crates/gulfo-py/README.md#development)).
 
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-The `gulfo` wheels contain compiled code from the Rust crates they depend on. `crates/gulfo-py/THIRD_PARTY_LICENSES` lists those crates with their licenses and notices, and is included in every wheel and sdist. After changing dependencies, regenerate it with `python crates/gulfo-py/about/generate.py` (needs `cargo install --locked cargo-about --features cli`); CI checks that it is up to date.
+The `gulfo` wheels contain compiled code from the Rust crates they depend on. `crates/gulfo-py/THIRD_PARTY_LICENSES` lists those crates with their licenses and notices, and is included in every wheel and sdist. `explorer/packages/client/THIRD_PARTY_LICENSES` does the same for the Explorer's WebAssembly. After changing dependencies, regenerate both with `python crates/gulfo-py/about/generate.py` (needs `cargo install --locked cargo-about --features cli`); CI checks that they are up to date.

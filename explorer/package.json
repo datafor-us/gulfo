@@ -1,0 +1,31 @@
+{
+  "name": "gulfo-explorer-workspace",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "workspaces": [
+    "packages/*",
+    "app",
+    "example"
+  ],
+  "scripts": {
+    "wasm": "npm run wasm -w @gulfo/client",
+    "demo": "cargo run --release -p gulfo-wasm --example demo -- demo",
+    "dev": "npm run dev -w @gulfo/explorer",
+    "build": "npm run build -w @gulfo/client && npm run build -w @gulfo/map && npm run build -w @gulfo/explorer && npm run build -w gulfo-explorer-example",
+    "check": "npm run check --workspaces --if-present",
+    "test": "vitest run",
+    "e2e": "playwright test",
+    "pack": "node scripts/pack.mjs",
+    "check-template": "node scripts/check-template.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@types/earcut": "^3.0.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

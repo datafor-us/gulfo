@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "outDir": "lib/types", "rootDir": "src", "declaration": true, "emitDeclarationOnly": true, "types": ["vite/client"], "customConditions": [] },
+  "include": ["src"],
+  "exclude": ["src/standalone.ts"]
+}

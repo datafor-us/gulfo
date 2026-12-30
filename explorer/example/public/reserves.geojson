@@ -1,0 +1,15 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "name": "Outer flats", "manager": "Coast trust" },
+      "geometry": { "type": "Polygon", "coordinates": [[[8.0, 54.08], [8.12, 54.05], [8.2, 54.09], [8.17, 54.16], [8.06, 54.17], [8.0, 54.08]]] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Upper marsh", "manager": "River board" },
+      "geometry": { "type": "Polygon", "coordinates": [[[8.27, 54.07], [8.37, 54.06], [8.4, 54.12], [8.31, 54.15], [8.27, 54.07]]] }
+    }
+  ]
+}

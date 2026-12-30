@@ -1,0 +1,48 @@
+{
+  "name": "@gulfo/client",
+  "version": "0.3.0",
+  "description": "Read Gulfo libraries, collections, files and servers from web pages",
+  "license": "MIT OR Apache-2.0",
+  "keywords": [
+    "gulfo",
+    "geospatial",
+    "raster",
+    "webassembly"
+  ],
+  "homepage": "https://github.com/datafor-us/gulfo/tree/main/explorer/packages/client#readme",
+  "bugs": "https://github.com/datafor-us/gulfo/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/datafor-us/gulfo.git",
+    "directory": "explorer/packages/client"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "THIRD_PARTY_LICENSES",
+    "LICENSE-*"
+  ],
+  "exports": {
+    ".": {
+      "gulfo-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "wasm": "node scripts/build-wasm.mjs",
+    "build": "tsc -p tsconfig.build.json && node scripts/copy-wasm.mjs",
+    "check": "tsc --noEmit",
+    "prepack": "node ../../scripts/copy-licenses.mjs"
+  },
+  "dependencies": {
+    "earcut": "^3.3.0"
+  },
+  "devDependencies": {
+    "binaryen": "^134.0.0"
+  }
+}

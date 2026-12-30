@@ -9,7 +9,9 @@ repository.workspace = true
 publish = false
 
 [features]
-default = ["ows"]
+default = ["ows", "explorer"]
+# Gulfo Explorer at explorer/ (SERVER.md §7)
+explorer = ["dep:flate2"]
 # map images and services (SERVER.md §8)
 ows = ["dep:gulfo-render", "dep:percent-encoding", "dep:ab_glyph", "dep:flate2", "dep:futures-util", "dep:zstd", "tower-http/compression-gzip", "tower-http/compression-zstd"]
 # downloads as Parquet, which needs large dependencies
@@ -35,3 +37,6 @@ parquet = { version = "60", default-features = false, features = ["arrow", "zstd
 ab_glyph = { version = "0.2", optional = true }
 percent-encoding = { version = "2.3", optional = true }
 zstd = { version = "0.13", optional = true }
+
+[build-dependencies]
+flate2 = { version = "1.1", features = ["zlib-rs"], optional = true }

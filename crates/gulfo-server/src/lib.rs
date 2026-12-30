@@ -6,6 +6,8 @@
 //! requests) keep working; the library record it serves names the API, which Gulfo clients
 //! use instead.
 
+#[cfg(feature = "explorer")]
+pub mod explorer;
 #[cfg(feature = "ows")]
 mod ows;
 mod scratch;
@@ -87,6 +89,9 @@ pub struct Config {
     /// The URL clients reach the server at, for the documents that hold URLs; None to take
     /// it from each request.
     pub public_url: Option<String>,
+    /// The web page that shows the data (SERVER.md §7).
+    #[cfg(feature = "explorer")]
+    pub explorer: explorer::Explorer,
 }
 
 impl Config {
@@ -111,6 +116,8 @@ impl Config {
             download_keep: Duration::from_secs(3600),
             temp_dir: None,
             public_url: None,
+            #[cfg(feature = "explorer")]
+            explorer: Default::default(),
         }
     }
 }
@@ -257,6 +264,8 @@ impl Server {
     /// A server over `cfg.root`: its library, or one built in memory for a directory without
     /// one.
     pub fn new(cfg: Config) -> gulfo::Result<Server> {
+        #[cfg(feature = "explorer")]
+        explorer::check(&cfg)?;
         // a server reads an upstream server's files, not its API
         let http = HttpOptions { direct: true, ..cfg.http.clone() };
         let dir = if is_url(&cfg.root) { None } else { Some(Path::new(&cfg.root).canonicalize()?) };
@@ -1010,6 +1019,11 @@ pub fn router(server: Arc<Server>) -> Router {
             .route("/stac/search", get(ows::stac::handle).post(ows::stac::post))
             .route("/stac/{*rest}", get(ows::stac::handle));
         app = app.merge(stac.layer(DefaultBodyLimit::max(server.base.cfg.max_body)).layer(zip));
+    }
+    // compressed when it was built
+    #[cfg(feature = "explorer")]
+    {
+        app = app.merge(explorer::routes(&server.base.cfg));
     }
     app = match &server.base.dir {
         Some(d) => {

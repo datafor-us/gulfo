@@ -15,3 +15,12 @@ categories = ["science::geo", "encoding"]
 # Release Please bumps the versions above and here together (release-please-config.json)
 [workspace.dependencies]
 gulfo = { path = "crates/gulfo", version = "0.3.0" }
+
+# crates/gulfo-wasm for the web: download size matters most
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

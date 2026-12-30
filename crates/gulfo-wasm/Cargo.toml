@@ -1,0 +1,27 @@
+[package]
+name = "gulfo-wasm"
+description = "Gulfo for web pages: gulfo-browse compiled to WebAssembly, reading through the page's fetch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# without the defaults: the page sends the requests
+gulfo = { path = "../gulfo", default-features = false, features = ["analysis"] }
+gulfo-browse = { path = "../gulfo-browse", default-features = false }
+gulfo-render = { path = "../gulfo-render" }
+serde_json = { version = "1.0", features = ["float_roundtrip", "preserve_order"] }
+
+[dev-dependencies]
+sha2 = "0.10"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# the version of the wasm-bindgen command that explorer/ builds with
+wasm-bindgen = "=0.2.131"
+js-sys = "0.3"

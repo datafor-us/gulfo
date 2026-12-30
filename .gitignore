@@ -41,3 +41,14 @@ dist/
 # QGIS plugin: vendored gulfo package and built zips
 /qgis-plugin/gulfo_qgis/ext/
 /qgis-plugin/dist/
+
+# Explorer: packages, the built WebAssembly, and the demo library
+node_modules/
+/explorer/packages/client/src/wasm/
+/explorer/demo/
+/explorer/test-results/
+/explorer/playwright-report/
+/explorer/app/lib/
+/explorer/packed/
+/explorer/app/LICENSE-*
+/explorer/packages/*/LICENSE-*

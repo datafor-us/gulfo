@@ -78,6 +78,15 @@ enum Command {
         /// ask each time, and get 304 Not Modified while the files are unchanged).
         #[arg(long)]
         max_age: Option<u64>,
+        /// Don't serve Gulfo Explorer, the web page that shows the data, at explorer/.
+        #[cfg(feature = "explorer")]
+        #[arg(long)]
+        no_explorer: bool,
+        /// A directory of web files to serve at explorer/ over those of the built-in Explorer: a
+        /// main.js of your own changes its title, theme, basemaps and so on.
+        #[cfg(feature = "explorer")]
+        #[arg(long, value_name = "DIR", conflicts_with = "no_explorer")]
+        explorer: Option<std::path::PathBuf>,
     },
 }
 
@@ -103,6 +112,10 @@ async fn main() {
         public_url,
         watch,
         max_age,
+        #[cfg(feature = "explorer")]
+        no_explorer,
+        #[cfg(feature = "explorer")]
+        explorer,
     } = Cli::parse().command;
     gulfo::cache::set_chunk_cache(chunk_cache);
     let mut cfg = Config::new(root);
@@ -122,6 +135,15 @@ async fn main() {
     cfg.download_keep = Duration::from_secs_f64(download_keep.max(0.0));
     cfg.temp_dir = temp_dir;
     cfg.public_url = public_url;
+    #[cfg(feature = "explorer")]
+    {
+        use gulfo_server::explorer::Explorer;
+        cfg.explorer = match explorer {
+            Some(d) => Explorer::Dir(d),
+            None if no_explorer => Explorer::Off,
+            None => Explorer::Own,
+        };
+    }
     if let Some(c) = concurrency {
         cfg.concurrency = c;
     }

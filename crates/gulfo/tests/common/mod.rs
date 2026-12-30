@@ -185,3 +185,52 @@ pub fn hex(b: &[u8]) -> String {
 pub fn file_len(p: &Path) -> u64 {
     std::fs::metadata(p).unwrap().len()
 }
+
+/// A 4 × 5 coverage of unit squares (ids 100 + 7·i), with one overview level of 2 × 1
+/// rectangles, as topology or as WKB polygons.
+pub fn small_grid(topology: bool, origin: [f64; 2], area_scale: f64, attributes: bool) -> gulfo::NewIrregular {
+    use gulfo::table::{ColType, Column, Values};
+    use gulfo::{NewCells, NewLevel};
+    let level = |w: f64, nx: usize, ny: usize, parent: Option<Vec<i32>>, ids: Vec<i64>| {
+        let n = nx * ny;
+        let mut rings = Vec::new();
+        let (mut x0, mut y0, mut x1, mut y1, mut x, mut y) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        for i in 0..n {
+            let (cx, cy) = ((i % nx) as f64 * w, (i / nx) as f64);
+            rings.push(vec![[cx, cy], [cx + w, cy], [cx + w, cy + 1.0], [cx, cy + 1.0], [cx, cy]]);
+            x0.push(cx);
+            y0.push(cy);
+            x1.push(cx + w);
+            y1.push(cy + 1.0);
+            x.push(cx + w / 2.0);
+            y.push(cy + 0.5);
+        }
+        let cells = if topology {
+            NewCells::Topology {
+                coords: rings.concat(),
+                coord_ring: (0..n * 5).map(|i| i / 5).collect(),
+                ring_part: (0..n).collect(),
+                ring_face: (0..n).collect(),
+                present: vec![true; n],
+            }
+        } else {
+            NewCells::Wkb(rings.iter().map(|r| Some(gulfo::topology::to_wkb(&vec![vec![r.clone()]]))).collect())
+        };
+        NewLevel { ids, area: vec![w * area_scale; n], x, y, bounds: [x0, y0, x1, y1], parent, cells, attributes: vec![] }
+    };
+    let mut l0 = level(1.0, 4, 5, None, (0..20).map(|i| 100 + 7 * (19 - i)).collect());
+    if attributes {
+        let names: Vec<String> = (0..20).map(|i| format!("zone {}", i % 3)).collect();
+        let lens = names.iter().map(|s| s.len() as i32).collect();
+        l0.attributes.push(Column::new("zone", ColType::String, Values::Bytes { lens, data: names.concat().into_bytes() }));
+    }
+    let l1 = level(2.0, 2, 5, Some((0..20).map(|i| i / 2).collect()), (0..10).collect());
+    gulfo::NewIrregular {
+        crs: "EPSG:32615".into(),
+        crs_epoch: None,
+        topology: topology.then(|| json!({"quantum": 0.5, "origin": origin})),
+        order: json!({"curve": "hilbert", "bits": 8, "bounds": [0.0, 0.0, 5.0, 5.0]}),
+        group_rows: 4,
+        levels: vec![l0, l1],
+    }
+}
