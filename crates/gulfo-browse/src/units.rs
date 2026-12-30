@@ -50,12 +50,12 @@ impl Display {
 
     /// A stored value in the units shown.
     pub fn shown(&self, x: f64) -> f64 {
-        self.divisor().map_or_else(|| x * self.scale, |n| x / n)
+        self.divisor().map_or(x * self.scale, |n| x / n)
     }
 
     /// What's stored for a value in the units shown.
     pub fn stored(&self, x: f64) -> f64 {
-        self.divisor().map_or_else(|| x / self.scale, |n| x * n)
+        self.divisor().map_or(x / self.scale, |n| x * n)
     }
 
     /// The text of a stored value, without units. `single` values are 32-bit floats, which

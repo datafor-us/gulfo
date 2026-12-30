@@ -37,6 +37,7 @@ impl Scratch {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = self.parent.join(format!("{PREFIX}{}-{now:x}-{n}", std::process::id()));
+        #[cfg_attr(not(unix), expect(unused_mut))]
         let mut b = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
