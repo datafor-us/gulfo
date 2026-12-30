@@ -392,6 +392,12 @@ test('another example can be opened from the first', async ({ page, baseURL }) =
   await drawn(page);
 });
 
+test('offers the public samples beside the library', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'Open other data' }).click();
+  await expect(page.getByRole('dialog').getByRole('button', { name: 'A public sample' })).toBeVisible();
+});
+
 test('says when the list of examples is missing', async ({ page }) => {
   await viewer(page, { examples: 'https://samples.example/list.json' });
   await page.route('https://samples.example/list.json', (r) => r.fulfill({ json: {}, headers: { 'Access-Control-Allow-Origin': '*' } }));

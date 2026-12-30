@@ -59,7 +59,7 @@ Every option is optional. The page says which ones it can't use, and applies the
 | `title`, `logo` | The name in the header, and the URL of an image before it |
 | `source` | What to open when the address doesn't say: a URL, absolute or relative to the page |
 | `grids` | URLs of grid files, for a `source` that names its grids by fingerprint only |
-| `examples` | What the start page offers: a list of `{ title, url, description }`, or the URL of a JSON file that holds one. URLs are relative to the page, or to that file |
+| `examples` | What the start page offers: a list of `{ title, url, description }`, or the URL of a JSON file that holds one. URLs are relative to the page, or to that file. The `main.js` that comes with the Explorer names [Gulfo's samples](https://github.com/datafor-us/gulfo-sample-data); without the option there are none |
 | `maxPlaces` | How many places on the map can be chosen at once, from 1 to 8. A click adds one, and a click on one takes it away; where there can be only one, a click elsewhere moves it. By default 8 with a Gulfo server and with files on the disk, and 1 with files on another web host: each place takes reads of its own there |
 | `basemaps` | A list of basemaps ([below](#basemaps)) |
 | `defaultBasemap` | The `id` of the one shown at first; `null` for none |

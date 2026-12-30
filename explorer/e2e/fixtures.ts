@@ -29,6 +29,7 @@ export const test = base.extend<{ problems: string[]; example: string }>({
           const path = new URL(r.request().url()).pathname;
           const color = STYLES[path.split('/').pop()!];
           const headers = { 'Access-Control-Allow-Origin': '*' };
+          if (path.endsWith('/samples.json')) return r.fulfill({ json: [{ title: 'A public sample', url: 'sample/gulfo-library.json' }], headers });
           if (path.endsWith('.pbf')) return r.fulfill({ contentType: 'application/x-protobuf', headers, body: '' });
           return r.fulfill({ json: color ? style(color) : PLANET, headers });
         },

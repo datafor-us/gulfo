@@ -82,6 +82,11 @@ enum Command {
         #[cfg(feature = "explorer")]
         #[arg(long)]
         no_explorer: bool,
+        /// Don't offer the public sample datasets in Gulfo Explorer's Open dialog. Browsers get
+        /// their list from GitHub Pages.
+        #[cfg(feature = "explorer")]
+        #[arg(long)]
+        no_samples: bool,
         /// A directory of web files to serve at explorer/ over those of the built-in Explorer: a
         /// main.js of your own changes its title, theme, basemaps and so on.
         #[cfg(feature = "explorer")]
@@ -115,6 +120,8 @@ async fn main() {
         #[cfg(feature = "explorer")]
         no_explorer,
         #[cfg(feature = "explorer")]
+        no_samples,
+        #[cfg(feature = "explorer")]
         explorer,
     } = Cli::parse().command;
     gulfo::cache::set_chunk_cache(chunk_cache);
@@ -143,6 +150,7 @@ async fn main() {
             None if no_explorer => Explorer::Off,
             None => Explorer::Own,
         };
+        cfg.samples = !no_samples;
     }
     if let Some(c) = concurrency {
         cfg.concurrency = c;

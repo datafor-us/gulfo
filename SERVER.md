@@ -35,6 +35,7 @@ The root is either a directory or the URL of a directory that holds `gulfo-libra
 | `--watch SECS` | 5 (60 for a URL root) | how often to look for changed files (0: never; §6.1) |
 | `--max-age SECS` | none | how long clients and caches may reuse `GET` answers without asking (§6.1) |
 | `--no-explorer` | off | don't serve Gulfo Explorer at `explorer/` (§7.1) |
+| `--no-samples` | off | don't offer the public sample datasets in the Explorer (§7.1) |
 | `--explorer DIR` | the built-in one | serve the web files in `DIR` at `explorer/`, and the built-in Explorer's for those it doesn't have |
 
 With a URL root, the server reads the upstream files with range requests, so they stay cached close to the server. Requests for files are redirected to the upstream host.
@@ -249,6 +250,8 @@ createExplorer('#root', { source: '../', title: 'Estuary atlas', features: { req
 ```
 
 `source: '../'` is the server's own library. Files in the directory come before the built-in ones of the same name, and are read again for each visit. The built-in `index.html` lets the page run only scripts from this server; a directory with an `index.html` of its own, such as [a whole viewer](explorer/GUIDE.md), sets its own rules.
+
+The *Open* dialog also offers [sample datasets](https://github.com/datafor-us/gulfo-sample-data) on GitHub Pages. The visitor's browser gets their list from there with each visit, and their data when one is opened. `--no-samples` leaves them out, for private servers and networks without internet access. A `main.js` of your own has them only if it sets `examples`.
 
 Visitors can open other addresses and their own files with it, which their browser reads without this server; `features: { open: false }` turns that off. The default basemap comes from [OpenFreeMap](https://openfreemap.org), which is free to use but promises no availability: [the options](explorer/README.md#basemaps) can name another.
 

@@ -36,6 +36,9 @@ pub enum Explorer {
     Dir(PathBuf),
 }
 
+/// The built-in Explorer's main.js without the public samples.
+const NO_SAMPLES: &str = "import { createExplorer } from './gulfo-explorer.js';\n\ncreateExplorer('#root', { source: '../' });\n";
+
 /// Whether the server was built with an Explorer in it.
 pub fn included() -> bool {
     !FILES.is_empty()
@@ -65,7 +68,16 @@ pub(crate) fn routes(cfg: &Config) -> Router<std::sync::Arc<Server>> {
         .route("/", get(home))
         // relative, as the server may be under a prefix that a proxy strips
         .route("/explorer", get(|| async { (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, "explorer/")]) }));
-    let own = Router::new().route("/", get(|h: HeaderMap| own(Path(String::new()), h))).route("/{*path}", get(own));
+    let mut own = Router::new().route("/", get(|h: HeaderMap| own(Path(String::new()), h))).route("/{*path}", get(own));
+    if !cfg.samples && included() {
+        let h = [
+            (header::CONTENT_TYPE, kind("main.js")),
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, POLICY),
+        ];
+        own = own.route("/main.js", get(move || async move { (h, NO_SAMPLES) }));
+    }
     match &cfg.explorer {
         Explorer::Off => Router::new(),
         Explorer::Own => app.nest_service("/explorer/", own),

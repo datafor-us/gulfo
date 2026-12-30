@@ -19,8 +19,9 @@ fn main() {
         }
     }
 
-    /// The page's script, that opens the server's own library.
-    const MAIN: &str = "import { createExplorer } from './gulfo-explorer.js';\n\ncreateExplorer('#root', { source: '../' });\n";
+    /// The page's script, that opens the server's own library. The samples are those of
+    /// explorer/app/public/main.js.
+    const MAIN: &str = "import { createExplorer } from './gulfo-explorer.js';\n\ncreateExplorer('#root', {\n  source: '../',\n  examples: 'https://datafor-us.github.io/gulfo-sample-data/samples.json',\n});\n";
 
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets it"));
     let app = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("../../explorer/app");

@@ -92,6 +92,10 @@ pub struct Config {
     /// The web page that shows the data (SERVER.md §7).
     #[cfg(feature = "explorer")]
     pub explorer: explorer::Explorer,
+    /// Whether the built-in Explorer offers the public sample datasets beside the library. The
+    /// visitors' browsers get their list from GitHub Pages.
+    #[cfg(feature = "explorer")]
+    pub samples: bool,
 }
 
 impl Config {
@@ -118,6 +122,8 @@ impl Config {
             public_url: None,
             #[cfg(feature = "explorer")]
             explorer: Default::default(),
+            #[cfg(feature = "explorer")]
+            samples: true,
         }
     }
 }

@@ -66,7 +66,7 @@ async fn own() {
     assert!(html.contains("src=\"./main.js\""));
     // the page opens this server's library
     let main = String::from_utf8(body(get(&a, "/explorer/main.js", &[]).await).await).unwrap();
-    assert!(main.contains("source: '../'"), "{main}");
+    assert!(main.contains("source: '../'") && main.contains("/samples.json"), "{main}");
     let code = String::from_utf8(body(get(&a, "/explorer/gulfo-explorer.js", &[]).await).await).unwrap();
     let at = code.find("assets/").unwrap();
     let asset = code[at..].split(['"', '\'', '`']).next().unwrap();
@@ -75,6 +75,20 @@ async fn own() {
     assert!(head(&r, header::CACHE_CONTROL).contains("immutable"));
     assert_eq!(body(r).await[..2], [0x1f, 0x8b]);
     assert_eq!(get(&a, "/explorer/nothing.js", &[]).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn without_samples() {
+    if !included() {
+        return;
+    }
+    let a = app("no-samples", |c, _| c.samples = false).unwrap();
+    let r = get(&a, "/explorer/main.js", &[]).await;
+    assert!(head(&r, header::CONTENT_TYPE).starts_with("text/javascript"));
+    assert!(r.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    let main = String::from_utf8(body(r).await).unwrap();
+    assert!(main.contains("source: '../'") && !main.contains("samples"), "{main}");
+    assert_eq!(get(&a, "/explorer/", &[]).await.status(), StatusCode::OK);
 }
 
 #[tokio::test]
