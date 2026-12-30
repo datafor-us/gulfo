@@ -300,7 +300,7 @@ fn styles_and_tilejson_describe_vector_tiles() {
     let color = &s["layers"][0]["paint"]["fill-color"];
     let e = color.as_array().unwrap();
     assert_eq!((&e[0], &e[1]), (&json!("case"), &json!(["<", ["get", "value"], 0.0])));
-    assert_eq!((&e[2], &e[e.len() - 3]), (&json!("rgba(0,0,4,1)"), &json!(["<=", ["get", "value"], 10.0])));
+    assert_eq!((&e[2], &e[e.len() - 3]), (&json!("#000004"), &json!(["<=", ["get", "value"], 10.0])));
     assert_eq!(s["layers"][0]["filter"], json!(["has", "value"]));
     let s = doc("ows/deep/er/cover/cover/style.json");
     assert_eq!((&s["layers"][0]["type"], &s["sources"]["gulfo"]["type"]), (&json!("raster"), &json!("raster")));

@@ -154,7 +154,11 @@ impl Snapshot {
 /// ramp becomes bands within 3/255 of its colors. A cell without a value isn't drawn at all: see
 /// the layer's filter.
 fn fill(p: &Painter) -> Value {
-    let color = |[r, g, b, a]: [u8; 4]| Value::from(format!("rgba({r},{g},{b},{})", (f64::from(a) / 255.0 * 1000.0).round() / 1000.0));
+    // opaque colors in hex: QGIS 3.44 draws any rgba() in a `case` clear
+    let color = |[r, g, b, a]: [u8; 4]| match a {
+        255 => Value::from(format!("#{r:02x}{g:02x}{b:02x}")),
+        _ => Value::from(format!("rgba({r},{g},{b},{})", (f64::from(a) / 255.0 * 1000.0).round() / 1000.0)),
+    };
     let mut e = vec![Value::from("case")];
     let mut when = |op: &str, x: f64, c: [u8; 4]| e.extend([json!([op, ["get", "value"], x]), color(c)]);
     let clear = [0; 4];
@@ -218,11 +222,11 @@ mod tests {
             json!([
                 "case",
                 ["<", v(), 0.0],
-                "rgba(0,0,0,1)",
+                "#000000",
                 ["<", v(), 0.5],
-                "rgba(3,0,0,1)",
+                "#030000",
                 ["<", v(), 1.0],
-                "rgba(9,0,0,1)",
+                "#090000",
                 ["<=", v(), 1.0],
                 "rgba(255,0,0,0)",
                 "rgba(255,0,0,0)"
@@ -234,7 +238,7 @@ mod tests {
             numbers: vec![Some(1.0), None, Some(1.0), Some(2.5)],
             entries: (0..4).map(entry).collect(),
         };
-        assert_eq!(fill(&p), json!(["case", ["==", v(), 1.0], "rgba(0,0,0,1)", ["==", v(), 2.5], "rgba(3,0,0,1)", "rgba(0,0,0,0)"]));
+        assert_eq!(fill(&p), json!(["case", ["==", v(), 1.0], "#000000", ["==", v(), 2.5], "#030000", "rgba(0,0,0,0)"]));
         if let Painter::Categories { numbers, .. } = &mut p {
             numbers.fill(None);
         }
@@ -242,16 +246,7 @@ mod tests {
         let p = Painter::Classes { breaks: vec![0.0, 5.0], entries: vec![entry(7)] };
         assert_eq!(
             fill(&p),
-            json!([
-                "case",
-                ["<", v(), 0.0],
-                "rgba(0,0,0,0)",
-                ["<", v(), 5.0],
-                "rgba(7,0,0,1)",
-                ["<=", v(), 5.0],
-                "rgba(7,0,0,1)",
-                "rgba(0,0,0,0)"
-            ])
+            json!(["case", ["<", v(), 0.0], "rgba(0,0,0,0)", ["<", v(), 5.0], "#070000", ["<=", v(), 5.0], "#070000", "rgba(0,0,0,0)"])
         );
     }
 }

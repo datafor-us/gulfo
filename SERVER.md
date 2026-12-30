@@ -351,7 +351,7 @@ They're for web maps that color the cells themselves. The map loads the cells on
 
 A feature's id and its property `cell` are the cell's id. Unlike the tiles of an array, these always hold the grid's own cells, not an overview's, and leave out cells too small to see. `/ows/grids/{fingerprint}/tilejson.json` describes them. Regular grids have none.
 
-`/ows/{dataset}/{array}/style.json` is a [MapLibre style](https://maplibre.org/maplibre-style-spec/) that draws the array: from its vector tiles on an irregular grid, else from its images. It takes `style` and `range`. Colors are a `case` of comparisons, as QGIS reads no other kind of expression in full, so a ramp becomes bands too fine to see. In QGIS, add it with *Layer > Add Layer > Add Vector Tile Layer > New Generic Connection*, as the style URL next to the `.mvt` one.
+`/ows/{dataset}/{array}/style.json` is a [MapLibre style](https://maplibre.org/maplibre-style-spec/) that draws the array: from its vector tiles on an irregular grid, else from its images. It takes `style` and `range`. Colors are a `case` of comparisons, as QGIS reads no other kind of expression in full, so a ramp becomes bands too fine to see. In QGIS, add it with *Layer > Add Layer > Add Vector Tile Layer > New Generic Connection*, as the style URL next to the `.mvt` one. QGIS 3.44 doesn't draw partly transparent colors from it; QGIS 4 does.
 
 ### 8.4 WMS
 

@@ -3,12 +3,12 @@ without the plugin's providers."""
 
 import sys
 from pathlib import Path
-from urllib.parse import quote
 
 import pytest
 from osgeo import gdal
 from qgis.core import (
     QgsCoordinateReferenceSystem,
+    QgsDataSourceUri,
     QgsDateTimeRange,
     QgsMapRendererParallelJob,
     QgsMapSettings,
@@ -38,10 +38,17 @@ def ows(data):
         yield url.rstrip("/") + "/ows"
 
 
+def encoded(**params):
+    """A data source of ``params`` as this QGIS encodes it, which differs between versions."""
+    uri = QgsDataSourceUri()
+    for k, v in params.items():
+        uri.setParam(k, str(v))
+    return bytes(uri.encodedUri()).decode()
+
+
 def layer(url, **params):
     """A layer of QGIS's WMS provider."""
-    uri = "&".join([*(f"{k}={v}" for k, v in params.items()), "url=" + quote(url, safe="")])
-    out = QgsRasterLayer(uri, "l", "wms")
+    out = QgsRasterLayer(encoded(**params, url=url), "l", "wms")
     assert out.isValid(), out.error().summary()
     return out
 
@@ -93,7 +100,7 @@ def test_wms(ows):
     lay = layer(f"{ows}/stage/stage/wms?scenario=high&run=2&year=2040", **p)
     check(draw(lay), 1, 1)
     # the temporal controller steps through the time dimension, from the same choices
-    time = {**p, "type": "wmst", "timeDimensionExtent": quote("2030,2040,2050"), "allowTemporalUpdates": "true"}
+    time = {**p, "type": "wmst", "timeDimensionExtent": "2030,2040,2050", "allowTemporalUpdates": "true"}
     lay = layer(f"{ows}/stage/stage/wms?", **time)
     assert lay.temporalProperties().isActive()
     for k, year in enumerate((2030, 2040, 2050)):
@@ -162,8 +169,14 @@ def test_vector_tiles(ows, data):
     """Vector tiles with the server's style look like its own maps."""
     QgsNetworkAccessManager.instance().cache().clear()  # QGIS keeps styles
     at, q = f"{ows}/cells/depth/", "?case=b"
-    parts = {"type": "xyz", "url": at + "tiles/WebMercatorQuad/{z}/{x}/{y}.mvt" + q, "zmin": 0, "zmax": 15, "styleUrl": at + "style.json" + q}
-    lay = QgsVectorTileLayer("&".join(f"{k}={quote(str(v), safe='')}" for k, v in parts.items()), "l")
+    parts = {
+        "type": "xyz",
+        "url": at + "tiles/WebMercatorQuad/{z}/{x}/{y}.mvt" + q,
+        "zmin": 0,
+        "zmax": 15,
+        "styleUrl": at + "style.json" + q,
+    }
+    lay = QgsVectorTileLayer(encoded(**parts), "l")
     assert lay.isValid()
     said, ok = lay.loadDefaultStyle()
     assert ok, said
