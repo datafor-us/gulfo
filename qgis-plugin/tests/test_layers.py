@@ -1,5 +1,8 @@
 """Raster and vector layers: reading, overviews, identify, export, symbology."""
 
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 from gulfo_qgis import layers, source
@@ -9,12 +12,18 @@ from qgis.core import (
     Qgis,
     QgsCategorizedSymbolRenderer,
     QgsCoordinateReferenceSystem,
+    QgsExpression,
+    QgsExpressionContext,
+    QgsExpressionContextUtils,
     QgsFeatureRequest,
     QgsGraduatedSymbolRenderer,
+    QgsLayoutItemLabel,
+    QgsLayoutItemMap,
     QgsMapRendererSequentialJob,
     QgsMapSettings,
     QgsPalettedRasterRenderer,
     QgsPointXY,
+    QgsPrintLayout,
     QgsProject,
     QgsRasterBlock,
     QgsRasterFileWriter,
@@ -302,3 +311,66 @@ def test_create_for_view_and_adopt(data):
     bid = base.id()
     assert layers.adopt(base, r) is r and QgsProject.instance().mapLayer(bid) is None
     QgsProject.instance().removeAllMapLayers()
+
+
+def attribution(layer):
+    p = layer.serverProperties()
+    return p.attribution(), p.attributionUrl()
+
+
+AGENCY = ("Example Agency", "https://example.org/stage")
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+def test_attribution(data, adopt):
+    def show(layer, spec):
+        return layers.adopt(layer, layers.create(spec)) if adopt else layers.apply(layer, spec)
+
+    stage = {"source": str(data / "stage.gulfo"), "selection": {"array": "stage"}}
+    landcover = {**stage, "selection": {"array": "landcover"}}
+    layer = layers.create(stage)
+    assert attribution(layer) == AGENCY
+    show(layer, landcover)  # several credits: one text, no link
+    assert attribution(layer) == ("Example Agency, Survey team", "")
+    show(layer, stage)
+    assert attribution(layer) == AGENCY
+    # the user's own text or link is kept
+    layer.serverProperties().setAttributionUrl("https://example.org/mine")
+    show(layer, landcover)
+    assert attribution(layer) == ("Example Agency", "https://example.org/mine")
+    # an analysis credits its inputs
+    assert attribution(layers.create({"source": str(data / "twice.gulfo-analysis.yaml")})) == AGENCY
+
+
+def test_attribution_vector(data):
+    layer = layers.create({"source": str(data / "cells.gulfo")})
+    assert attribution(layer) == ("", "")
+    layer.serverProperties().setAttribution("Mine")
+    assert layers.set_level(layer, 1)
+    assert attribution(layer) == ("Mine", "")
+
+
+def test_attribution_expressions(data):
+    """The expressions the README gives for print layouts and the Copyright Label decoration."""
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    on_layout, on_map = re.findall(r"`(\[% array_to_string.*? %\])`", readme)
+    stage = {"source": str(data / "stage.gulfo"), "selection": {"array": "stage"}}
+    shown = [layers.create(stage), layers.create(stage), layers.create({"source": str(data / "cells.gulfo")})]
+    project = QgsProject.instance()
+    project.addMapLayers(shown)
+    try:
+        layout = QgsPrintLayout(project)
+        layout.initializeDefaults()
+        item = QgsLayoutItemMap(layout)
+        item.setLayers(shown)
+        layout.addLayoutItem(item)
+        label = QgsLayoutItemLabel(layout)
+        layout.addLayoutItem(label)
+        label.setText(on_layout)
+        assert label.currentText() == "Example Agency"
+        ms = QgsMapSettings()
+        ms.setLayers(shown)
+        context = QgsExpressionContext([QgsExpressionContextUtils.mapSettingsScope(ms)])
+        assert QgsExpression.replaceExpressionText(on_map, context) == "Example Agency"
+    finally:
+        project.removeMapLayers([x.id() for x in shown])

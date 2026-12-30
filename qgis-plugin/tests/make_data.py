@@ -6,9 +6,10 @@ Run with the gulfo-py development environment, which has shapely for irregular g
 - ``stage.gulfo``: a regular 40×60 grid (100 m cells, EPSG:26915, 2 overview levels), array
   ``stage`` (float32, m) with catalog ``scenario`` (low/high) and ``run``, axis ``year``
   (2030/2040/2050; the high scenario has no 2050), display metadata and a ramp style;
-  array ``landcover`` (uint8 classes with categories, fill 0).
+  array ``landcover`` (uint8 classes with categories, fill 0). The file has a credit with a
+  link, ``landcover`` two credits.
 - ``cells.gulfo``: an irregular grid of 12×8 squares (250 m), array ``depth`` with two
-  entries and a classes style.
+  entries and a classes style, and no credit.
 - ``lib/``: a library of copies of both with facets, a child library, and an analysis.
 """
 
@@ -24,6 +25,7 @@ DIMS = [
     {"name": "scenario", "long_name": "Scenario", "labels": [{"value": "low", "label": "Low"}, {"value": "high", "label": "High"}]},
     "year",
 ]
+CREDIT = {"text": "Example Agency", "url": "https://example.org/stage"}
 RAMP = {"type": "ramp", "stops": [[0, "#000000"], [30, "#ffffff"]]}
 CATS = [
     {"value": 1, "label": "Water", "color": "#0000ff"},
@@ -47,7 +49,7 @@ def landcover():
 
 def write_stage(path, facets=None):
     grid = gulfo.RegularGrid("EPSG:26915", [100, 0, 500000, 0, -100, 3300000], (40, 60), levels=2)
-    with gulfo.create(path, grid, attrs={"title": "Stage", **({"facets": facets} if facets else {})}) as f:
+    with gulfo.create(path, grid, attrs={"title": "Stage", "attribution": CREDIT, **({"facets": facets} if facets else {})}) as f:
         a = f.create_array(
             "stage",
             "float32",
@@ -61,7 +63,12 @@ def write_stage(path, facets=None):
             for k in years:
                 a.write(stage_value(e, k)[None, None], entry=e, year=k)
         lc = f.create_array(
-            "landcover", "uint8", chunks=(1, 20, 20), overview="mode", fill_value=0, attrs={"long_name": "Land cover", "categories": CATS}
+            "landcover",
+            "uint8",
+            chunks=(1, 20, 20),
+            overview="mode",
+            fill_value=0,
+            attrs={"long_name": "Land cover", "categories": CATS, "attribution": [CREDIT, "Survey team"]},
         )
         lc.append({"source": ["survey"]})
         lc.write(landcover()[None], entry=0)

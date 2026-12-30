@@ -1,8 +1,8 @@
 """Creating Gulfo layers and changing what they show.
 
 A layer's source URI holds its full source (``source.encode``), so projects reopen it.
-Custom properties keep the "Update symbology" setting and the last automatic name (a name
-the user changed is left alone).
+Custom properties keep the "Update symbology" setting and the last automatic name and
+attribution (ones the user changed are left alone).
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from . import source, symbology
 
 SYMBOLOGY = "gulfo/update_symbology"
 AUTO_NAME = "gulfo/auto_name"
+AUTO_ATTRIBUTION = "gulfo/auto_attribution"
 MIN_PIXELS = 4.0  # vector cells drawn at least this many pixels wide
 
 
@@ -46,6 +47,24 @@ def _error(layer) -> str:
     return msg or layer.error().summary() or "the layer is invalid"
 
 
+def _attribution(st: dict) -> tuple[str, str]:
+    """The credits of a state's array as the one text and one link a QGIS layer holds:
+    several credits are joined, without a link, as it would seem to be for all of them."""
+    credits = st["array"].get("attribution") or []
+    url = credits[0].get("url") or "" if len(credits) == 1 else ""
+    return ", ".join(c["text"] for c in credits), url
+
+
+def _set_attribution(layer, text: str, url: str) -> None:
+    """Set the layer's attribution, unless the user changed it since it was last set."""
+    p = layer.serverProperties()
+    if f"{p.attribution()}\n{p.attributionUrl()}".strip() != layer.customProperty(AUTO_ATTRIBUTION, ""):
+        return
+    p.setAttribution(text)
+    p.setAttributionUrl(url)
+    layer.setCustomProperty(AUTO_ATTRIBUTION, f"{text}\n{url}".strip())
+
+
 def create(spec: dict, update_symbology: bool = True, view=None):
     """A new layer for ``spec`` (its selection completed), styled from its metadata.
 
@@ -64,6 +83,7 @@ def create(spec: dict, update_symbology: bool = True, view=None):
         set_level(layer, level_for(layer, _view_units_per_pixel(layer, view)))
     layer.setCustomProperty(SYMBOLOGY, update_symbology)
     layer.setCustomProperty(AUTO_NAME, st["name"])
+    _set_attribution(layer, *_attribution(st))
     symbology.apply(layer, st["style"], st["display"])
     if view is not None:
         _read_ahead(layer, view)
@@ -131,6 +151,8 @@ def adopt(layer, new):
     if not auto or auto == old_name:
         layer.setName(name)
         layer.setCustomProperty(AUTO_NAME, name)
+    credit = new.serverProperties()
+    _set_attribution(layer, credit.attribution(), credit.attributionUrl())
     if update_symbology(layer):
         layer.setRenderer(new.renderer().clone())
         if isinstance(layer, QgsVectorLayer):
@@ -166,6 +188,7 @@ def apply(layer, spec: dict):
     if not auto or auto == old_name:
         layer.setName(st["name"])
         layer.setCustomProperty(AUTO_NAME, st["name"])
+    _set_attribution(layer, *_attribution(st))
     if update_symbology(layer):
         symbology.apply(layer, st["style"], st["display"])
     else:
