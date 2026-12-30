@@ -12,6 +12,7 @@ use gulfo::data::NdArray;
 use gulfo::{Collection, Error, File, Grid, GridSource, Grids, HttpOptions, Library, ReadOptions, Result, is_url};
 use serde_json::{Map, Value, json};
 
+use crate::attribution::{self, Attribution};
 use crate::tools::{self, Tool};
 use crate::units::Display;
 use crate::{cascade, facets, level, ranges, selection, style, urls};
@@ -303,7 +304,8 @@ impl Browser {
     /// - `selection`: the full selection, in the shape of `req`;
     /// - `read`: `{dataset, array, entry, positions}`, or null when nothing can be read;
     /// - `array`: the chosen array's `dtype`, `fill_value`, `levels`, `attrs`, `grid` and
-    ///   `title`; `style`: its symbology (`style::resolve`);
+    ///   `title`, and its `attribution`, whom to credit: a list of `{text, url}`, the `url` only if
+    ///   there is one (`attribution::of`); `style`: its symbology (`style::resolve`);
     ///   `display`: the `units` values are shown in, the `scale` to multiply them by, and their
     ///   `decimals` (`units::Display`); `name`: a layer name;
     /// - `maps`: URLs of maps of it (`urls::map_urls`), when a Gulfo server draws them.
@@ -567,6 +569,7 @@ impl Browser {
                 "grid": grid_info(&sc.grid),
                 "title": style::title(&sc.attrs, name),
                 "kind": target.kind_name(),
+                "attribution": attribution::of(&sc.attrs, &target.dataset().attrs()).iter().map(Attribution::to_json).collect::<Vec<_>>(),
             },
             "style": style::resolve(&sc.attrs),
             "display": Display::of(&sc.attrs).to_json(),

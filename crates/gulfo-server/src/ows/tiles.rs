@@ -80,8 +80,16 @@ impl Snapshot {
         if let Some(t) = v.description() {
             d["description"] = t.into();
         }
-        if let Some(t) = v.attribution() {
-            d["attribution"] = t.into();
+        let credits: Vec<String> = v
+            .attribution()
+            .iter()
+            .map(|a| match &a.url {
+                Some(u) => format!("<a href=\"{}\">{}</a>", doc::esc(u), doc::esc(&a.text)),
+                None => doc::esc(&a.text),
+            })
+            .collect();
+        if !credits.is_empty() {
+            d["attribution"] = credits.join(", ").into();
         }
         if let Some(b) = v.bounds(&Crs::lon_lat())? {
             // web maps end at the latitudes that make Web Mercator square

@@ -1,7 +1,7 @@
 // A map of one array at a time. What is asked for is loaded out of sight and shown once it is
 // complete, so that going from day to day doesn't flicker.
 
-import { isMissing, type Box, type Chunk, type GridDetail, type GridMesh, type Scalar, type Source, type State, type Style, type Values } from '@gulfo/client';
+import { isMissing, type Attribution, type Box, type Chunk, type GridDetail, type GridMesh, type Scalar, type Source, type State, type Style, type Values } from '@gulfo/client';
 import Feature from 'ol/Feature.js';
 import type { MapBrowserEvent } from 'ol';
 import { defaults as controls } from 'ol/control/defaults.js';
@@ -25,6 +25,12 @@ import { needs, Painter } from './painter.js';
 import { CellLayer } from './polygons.js';
 import { extentIn, projection, related, transform, Viewport, WEB_MERCATOR } from './projection.js';
 import { RasterDrawing, TileCache, undrawable } from './raster.js';
+
+const escaped = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+/** A credit as HTML, which OpenLayers takes. The text and address come from the data, which nobody has checked. */
+const credit = ({ text, url }: Attribution) =>
+  url && /^https?:\/\//i.test(url) ? `<a href="${escaped(url)}" target="_blank" rel="noreferrer">${escaped(text)}</a>` : escaped(text);
 
 /** What to draw: a state of a source, and its grid. `style` takes the place of the state's own. */
 export interface Subject {
@@ -125,6 +131,7 @@ export class GulfoMap {
   private inUse = new Map<string, number>();
   private waiting = new Set<PixelDrawing>();
   private opacity = 1;
+  private credits: Attribution[] = [];
   private chosen: Mark[] = [];
   private marking = 0;
   private inspecting = false;
@@ -226,6 +233,7 @@ export class GulfoMap {
     this.chunksOf = undefined;
     this.select([]);
     this.grid.getSource()!.clear();
+    this.credit();
     this.tell();
   }
 
@@ -259,6 +267,18 @@ export class GulfoMap {
     for (const o of left) this.drop(o.layer);
     // between the lines of the grid and the marks
     this.over.forEach((o, k) => o.layer.setZIndex(21 + k / 1000));
+  }
+
+  /** Credit others besides the data shown, which is credited anyway: that of a map beneath this one, say. */
+  setAttribution(credits: Attribution[]) {
+    this.credits = credits;
+    this.credit();
+  }
+
+  private credit() {
+    const shown = this.current?.subject.state.array?.attribution ?? [];
+    // the layer of the marks is always there
+    this.marks.getSource()!.setAttributions([...new Set([...this.credits, ...shown].map(credit))]);
   }
 
   private drop(layer: BaseLayer) {
@@ -437,6 +457,7 @@ export class GulfoMap {
       this.cells!.show(d.mesh, d.painter.paint(d.values, d.subject.state.array!.fill_value));
     }
     if (old && old !== d) this.remove(old);
+    this.credit();
     this.settled();
     this.tell();
     this.emit('shown', d);

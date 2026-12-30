@@ -11,7 +11,7 @@ use gulfo::data::{DType, NdArray};
 use gulfo::grid::IrregularGrid;
 use gulfo_browse::cascade::cascade;
 use gulfo_browse::urls::{array_url, query_string, with_query};
-use gulfo_browse::{Display, Selection, Target, facets, selection, style};
+use gulfo_browse::{Attribution, Display, Selection, Target, attribution, facets, selection, style};
 use gulfo_render::{Crs, Painter, Transform, regular};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -188,9 +188,8 @@ impl View {
     }
 
     /// Whom maps should credit: the array's or dataset's `attribution`.
-    pub fn attribution(&self) -> Option<String> {
-        let of = |v: &Value| v["attribution"].as_str().map(String::from);
-        of(&self.schema.attrs).or_else(|| of(&self.record["attrs"]))
+    pub fn attribution(&self) -> Vec<Attribution> {
+        attribution::of(&self.schema.attrs, &self.record["attrs"])
     }
 
     /// The dimensions there's a choice of, in the order they're chosen.

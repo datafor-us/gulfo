@@ -101,6 +101,12 @@ function MapPane({ i, className, clip }: { i: number; className: string; clip?: 
     };
   }, [explorer, i]);
 
+  // in a swipe one corner is that of both maps
+  const panes = useView((v) => v.panes);
+  useEffect(() => {
+    explorer.maps[i]?.setAttribution(compare === 'swipe' ? panes.flatMap((p) => p.state?.array?.attribution ?? []) : []);
+  }, [explorer, i, compare, panes]);
+
   if (!pane) return null;
   const busy = pane.asking || pane.loading;
   return (

@@ -263,8 +263,9 @@ impl Snapshot {
         if let Some(t) = v.description() {
             d["description"] = t.into();
         }
-        if let Some(t) = v.attribution() {
-            d["attribution"] = t.into();
+        let credits: Vec<String> = v.attribution().into_iter().map(|a| a.text).collect();
+        if !credits.is_empty() {
+            d["attribution"] = credits.join(", ").into();
         }
         if let Some(b) = v.bounds(&Crs::lon_lat())? {
             d["extent"]["spatial"] = json!({"bbox": [b], "crs": CRS84});

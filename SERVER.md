@@ -316,7 +316,7 @@ Tiles are 256 pixels a side, with row 0 at the top. They're the web's usual ones
 
 A level or a tile that doesn't exist is an error. One outside the data is transparent.
 
-`/ows/{dataset}/{array}/tilejson.json` is a [TileJSON 3.0](https://github.com/mapbox/tilejson-spec/tree/master/3.0.0) description of the Web Mercator tiles, with their bounds and useful zoom levels. The tile URLs in it repeat the choices in its own query. `attribution` comes from the array's or the file's attribute of that name, and `legend` is an HTML `<img>` of the legend (§8.5).
+`/ows/{dataset}/{array}/tilejson.json` is a [TileJSON 3.0](https://github.com/mapbox/tilejson-spec/tree/master/3.0.0) description of the Web Mercator tiles, with their bounds and useful zoom levels. The tile URLs in it repeat the choices in its own query. `attribution` comes from the array's or the file's attribute of that name (SPEC §2.7), as HTML with its links, and `legend` is an HTML `<img>` of the legend (§8.5).
 
 **Vector tiles.** The cells of irregular grids also come as [Mapbox vector tiles](https://github.com/mapbox/vector-tile-spec), so that a web map can color them itself and show their values:
 

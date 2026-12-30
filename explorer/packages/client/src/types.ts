@@ -103,6 +103,12 @@ export interface Display {
   decimals?: number;
 }
 
+/** Whom to credit for data: plain text, and the web page to link it to. */
+export interface Attribution {
+  text: string;
+  url?: string;
+}
+
 export interface ArrayInfo {
   dtype: string;
   fill_value: number | string | boolean | null;
@@ -111,6 +117,8 @@ export interface ArrayInfo {
   grid: GridInfo;
   title: string;
   kind: string;
+  /** The array's credits, or else its file's. */
+  attribution: Attribution[];
 }
 
 export interface MapUrls {

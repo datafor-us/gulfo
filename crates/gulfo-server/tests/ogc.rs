@@ -157,3 +157,20 @@ fn a_collection_says_what_it_can_be_asked() {
         assert!(all.contains(s), "{s}");
     }
 }
+
+#[test]
+fn data_is_credited() {
+    let credits = |path: &str| doc(path)["attribution"].clone();
+    // TileJSON's is HTML: the text of the data is escaped
+    let link = "<a href=\"https://example.org/?a=1&amp;b=2\">A &amp; B</a>";
+    assert_eq!(credits("ows/deep/er/cover/cover/tilejson.json"), json!(link));
+    assert_eq!(credits("ows/zones/w/tilejson.json"), json!("&lt;b&gt;Zoners&lt;/b&gt;, <a href=\"https://c.example/\">C</a>"));
+    assert_eq!(credits("ows/reg/v/tilejson.json"), Value::Null);
+    assert_eq!(credits("ogc/collections/deep:er:cover:cover"), json!("A & B"));
+    assert_eq!(credits("ogc/collections/zones:w"), json!("<b>Zoners</b>, C"));
+    let wms = |a: &str| text(&format!("ows/{a}/wms?service=WMS&request=GetCapabilities"));
+    let one = "<Attribution><Title>A &amp; B</Title><OnlineResource xlink:type=\"simple\" xlink:href=\"https://example.org/?a=1&amp;b=2\"/></Attribution>";
+    assert!(wms("deep/er/cover/cover").contains(one));
+    assert!(wms("zones/w").contains("<Attribution><Title>&lt;b&gt;Zoners&lt;/b&gt;, C</Title></Attribution>"));
+    assert!(!wms("reg/v").contains("<Attribution>"));
+}

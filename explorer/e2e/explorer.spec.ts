@@ -131,7 +131,7 @@ test('places stay when another grid or CRS is shown', async ({ page }) => {
   await page.getByRole('button', { name: /^Variable: / }).click();
   await page.getByRole('option', { name: 'Water level' }).click();
   await drawn(page);
-  await expect(page.getByTestId('exact-0')).toContainText(/(Marsh|Bank|Channel|Flat|Point)/);
+  await expect(page.getByTestId('exact-0')).toContainText(/\d\sm.*(Marsh|Bank|Channel|Flat|Point)/);
   const cell = await page.getByTestId('exact-0').textContent();
   await page.goto(`${page.url()}&crs=web`);
   await page.reload();
@@ -211,6 +211,26 @@ test('plays through time', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Year: 2035' })).toBeVisible({ timeout: 10_000 });
   await page.getByRole('button', { name: 'Pause' }).click();
   await expect(page).toHaveURL(/dim\.year=20[34]/);
+});
+
+test('credits the data, with links', async ({ page }) => {
+  const corner = page.locator('.ol-attribution');
+  await open(page, 'dataset=elevation');
+  const link = corner.getByRole('link', { name: 'Example Survey' });
+  await expect(link).toHaveAttribute('href', 'https://example.org/survey');
+  await expect(corner).toContainText('A test map');
+  await page.getByRole('button', { name: 'Details' }).click();
+  await expect(page.getByRole('complementary', { name: 'Details' }).getByRole('link', { name: 'Example Survey' })).toBeVisible();
+});
+
+test('credits the data behind other maps', async ({ page }) => {
+  const corner = page.locator('.ol-attribution');
+  // what is computed from the data credits it too
+  await open(page, 'dataset=elevation&tool=difference&tool.dimension=year');
+  await expect(corner.getByRole('link', { name: 'Example Survey' })).toBeVisible();
+  // text isn't HTML; the corner of a swipe is that of both maps
+  await open(page, 'dataset=temperature&compare=swipe&b.dataset=elevation');
+  for (const k of [0, 1]) await expect(corner.nth(k)).toContainText(/Example <Weather> Office.*Example Survey/);
 });
 
 test('changes colors, projection and basemap', async ({ page }) => {

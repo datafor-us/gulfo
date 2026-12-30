@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
+use gulfo_browse::Attribution;
 use gulfo_browse::cascade;
 use gulfo_browse::ranges::step;
 use gulfo_browse::selection;
@@ -376,8 +377,15 @@ impl Snapshot {
                 esc(&extent(d))
             );
         }
-        if let Some(a) = v.attribution() {
-            let _ = write!(x, "<Attribution><Title>{}</Title></Attribution>", esc(&a));
+        let credits = v.attribution();
+        if !credits.is_empty() {
+            let texts: Vec<&str> = credits.iter().map(|a| a.text.as_str()).collect();
+            let _ = write!(x, "<Attribution><Title>{}</Title>", esc(&texts.join(", ")));
+            // there's room for one link
+            if let [Attribution { url: Some(u), .. }] = &credits[..] {
+                let _ = write!(x, "<OnlineResource xlink:type=\"simple\" xlink:href=\"{}\"/>", esc(u));
+            }
+            x.push_str("</Attribution>");
         }
         // GetMap separates the names of styles by commas
         for (name, title) in style_names(v).into_iter().filter(|(n, _)| !n.contains(',')) {

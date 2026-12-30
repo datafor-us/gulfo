@@ -423,6 +423,7 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 | `keywords` | list of strings |
 | `license` | [SPDX](https://spdx.org/licenses/) license expression, such as `"CC-BY-4.0"` |
 | `institution` | who produced the data |
+| `attribution` | whom to credit where the data is shown, such as in the corner of a map (see below) |
 | `source` | how it was produced: model name and version, or instrument |
 | `history` | list of processing steps, oldest first, one string each |
 | `references` | list of citations or URLs that describe the data or the method |
@@ -437,12 +438,19 @@ A reader that meets an unsupported feature MUST report it by name, and MAY still
 | `cell_methods` | how each value summarizes its cell and axis interval, in CF syntax with axis names, such as `"calendar_year: maximum"` or `"cell: mean"` |
 | `valid_min`, `valid_max` | the range of meaningful values |
 | `categories` | for categorical arrays, the legend: a list of `{"value", "label"}` objects, optionally with `description` and `color` (`"#rrggbb"`), in display order |
+| `attribution` | whom to credit for this array, in place of the file's `attribution` |
 | `vertical_crs` | for heights, depths and stages: the vertical CRS or datum of the values, in the form of `crs` (§3) |
 | `dimensions` | for selection interfaces: the catalog columns and axes in the order a user chooses them, with display names and value labels (§2.8) |
 | `default` | for selection interfaces: the selection shown first, an object from catalog column and axis names to values (§2.8) |
 | `style` | default symbology for continuous values (§2.8) |
 | `styles` | other styles a client can offer, by name (§2.8) |
 | `display` | the units to show the values in, if not those they're stored in (§2.8) |
+
+An `attribution` is a string, or an object with `text` and optionally `url`, a web page to link the text to, or a list of these. The text is plain, not HTML, and short enough for the edge of a map: a full citation goes in `references`. Applications that show the data on a map SHOULD show it there. They MUST NOT link to a `url` that isn't an `http` or `https` one. For example:
+
+```json
+{"attribution": {"text": "Example Geological Survey", "url": "https://doi.org/10.1234/example"}}
+```
 
 *Axis* (the `attrs` of an entry in an array's `axes`, §2.4):
 

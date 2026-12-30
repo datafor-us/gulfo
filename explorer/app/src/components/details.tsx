@@ -1,4 +1,4 @@
-import type { About, DimInfo, LevelStorage, LogEntry, Scalar, State, Storage } from '@gulfo/client';
+import type { About, Attribution, DimInfo, LevelStorage, LogEntry, Scalar, State, Storage } from '@gulfo/client';
 import { cn } from 'cn';
 import { XIcon } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
@@ -41,7 +41,7 @@ export function DefaultDetails({ close }: { close(): void }) {
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto p-4 text-sm">
           {about.error && <p className="text-destructive">{about.error}</p>}
-          <TabsContent value="about">{a && <AboutTab opened={opened} about={a} />}</TabsContent>
+          <TabsContent value="about">{a && <AboutTab opened={opened} about={a} credits={state?.array?.attribution} />}</TabsContent>
           <TabsContent value="structure">{a && <StructureTab about={a} />}</TabsContent>
           <TabsContent value="grid">{a && grid && <GridTab about={a} detail={grid} />}</TabsContent>
           <TabsContent value="storage">{read && <StorageTab opened={opened} state={state} />}</TabsContent>
@@ -116,7 +116,20 @@ const attrs = (a: Record<string, unknown> | undefined, but: string[] = []): [str
 
 const KINDS: Record<string, string> = { file: 'File', collection: 'Collection of files', analysis: 'Analysis, computed when it is read', library: 'Library', server: 'Gulfo server' };
 
-function AboutTab({ opened, about: { dataset, array } }: { opened: Opened; about: About }) {
+const Credits = ({ of }: { of: Attribution[] }) =>
+  of.map(({ text, url }, i) => (
+    <div key={i}>
+      {url ? (
+        <a href={url} target="_blank" rel="noreferrer" className="underline underline-offset-2">
+          {text}
+        </a>
+      ) : (
+        text
+      )}
+    </div>
+  ));
+
+function AboutTab({ opened, about: { dataset, array }, credits = [] }: { opened: Opened; about: About; credits?: Attribution[] }) {
   const { info } = opened.source;
   const text = dataset.description ?? (dataset.attrs.description as string | undefined);
   return (
@@ -129,12 +142,13 @@ function AboutTab({ opened, about: { dataset, array } }: { opened: Opened; about
             ['Location', opened.url ? <Value v={dataset.location} /> : dataset.location.replace('http://local.invalid/', '')],
             ['Files', dataset.members && count(dataset.members.length)],
             ...attrs(dataset.params).map(([k, v]): [string, ReactNode] => [titled(k), v]),
-            ...attrs(dataset.attrs, ['description', 'title']),
+            ['Attribution', credits.length > 0 && <Credits of={credits} />],
+            ...attrs(dataset.attrs, ['description', 'title', 'attribution']),
           ]}
         />
       </Part>
       <Part title={array.title}>
-        <Facts rows={attrs(array.attrs)} />
+        <Facts rows={attrs(array.attrs, ['attribution'])} />
         {!Object.keys(array.attrs).length && <p className="text-muted-foreground">It has no attributes.</p>}
       </Part>
       <Part title="Source">

@@ -280,6 +280,47 @@ outputs:
 }
 
 #[test]
+fn outputs_credit_their_inputs() {
+    let dir = setup("credits");
+    let (a, b) = (json!({"text": "A", "url": "https://a.example/"}), json!("B"));
+    std::fs::copy(dir.join("d.gulfo"), dir.join("e.gulfo")).unwrap();
+    for (file, credit) in [("d.gulfo", &a), ("e.gulfo", &json!([b, a]))] {
+        let mut f = File::open_append(dir.join(file), &gulfo::Grids::none()).unwrap();
+        f.attrs_mut()["attribution"] = credit.clone();
+        f.array_mut("cover").unwrap().attrs["attribution"] = json!("C");
+        f.close().unwrap();
+    }
+    let doc = |attrs: &str| {
+        format!(
+            "gulfo_analysis: 1
+{attrs}inputs:
+  d: {{href: d.gulfo, array: stage}}
+  e: {{href: e.gulfo, array: stage}}
+  c: {{href: d.gulfo, array: cover}}
+steps:
+  - calculate: d - e
+    as: de
+  - calculate: c * d
+    as: cd
+outputs:
+  own: {{from: d, attrs: {{attribution: Mine}}}}
+  same: {{from: d}}
+  de: {{from: de}}
+  cd: {{from: cd}}
+  cover: {{from: c}}"
+        )
+    };
+    let x = build(&dir, &doc("")).unwrap();
+    let of = |o: &str| x.schema(o).unwrap().attrs["attribution"].clone();
+    assert_eq!(of("own"), json!("Mine"));
+    // an array's comes before its file's; each is given once
+    assert_eq!((of("same"), of("de"), of("cd"), of("cover")), (a.clone(), json!([a, b]), json!(["C", a]), json!("C")));
+    // the analysis's own holds for all its outputs
+    let x = build(&dir, &doc("attrs: {attribution: Us}\n")).unwrap();
+    assert!(x.schema("de").unwrap().attrs.get("attribution").is_none());
+}
+
+#[test]
 fn errors() {
     let dir = setup("errors");
     let cases = [

@@ -10,6 +10,7 @@ Draw Gulfo data on an [OpenLayers](https://openlayers.org) map: rasters and poly
 - `select`, `inspect`, `setBasemap`, `setOpacity` and `image` mark a cell, show the grid, and so on.
 - `setBasemap` takes tile pictures (`url`) or a MapLibre style of vector tiles (`style`), and draws either in the data's own CRS.
 - `setOverlays` puts layers over the data: GeoJSON, tiles, WMS, WMTS or an OpenLayers layer.
+- The data's [`attribution`](https://github.com/datafor-us/gulfo/blob/main/SPEC.md#27-attributes) is in the map's corner with that of the basemap, and in the picture `image` makes. `setAttribution` adds others.
 - `map.ol` is the OpenLayers map, for layers and controls of your own.
 
 Maps made with the same `Viewport` move together.

@@ -681,7 +681,8 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
                     .or(input_method)
                     .unwrap_or(Method::Nearest),
             };
-            let display = (!passthrough || o.attrs.is_some()).then(|| display_attrs(&b.nodes, n));
+            let display = (!passthrough || o.attrs.is_some()).then(|| display_attrs(&b.nodes, &built, n));
+            let credit = if attrs.contains_key("attribution") { None } else { attribution(&b.nodes, &built, n) };
             let s = &mut b.nodes[n].schema;
             s.overview = Some(method.name().to_string());
             s.levels = if fast > 0 { fast } else { s.grid.default_levels() };
@@ -691,6 +692,9 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
                     a.entry(k).or_insert(v);
                 }
                 s.attrs = Value::Object(a);
+            }
+            if let (Some(credit), Some(a)) = (credit, s.attrs.as_object_mut()) {
+                a.entry("attribution").or_insert(credit);
             }
             if let Some(c) = &o.chunks {
                 if c.len() != s.ndim() || c.contains(&0) {
@@ -737,12 +741,8 @@ pub fn build(doc: Document, resolver: &dyn Resolver, params: &Map<String, Value>
     })
 }
 
-/// The display metadata an output inherits (ANALYSIS §7): its inputs' `dimensions` items
-/// and `default` values for the catalog columns and axes it keeps, the first input (in
-/// operand order) giving each name.
-fn display_attrs(nodes: &[Node], out: usize) -> Map<String, Value> {
-    let schema = &nodes[out].schema;
-    let kept = |name: &str| schema.catalog.column(name).is_some() || schema.axis(name).is_some();
+/// The input nodes that node `out` is computed from, in operand order.
+fn inputs_of(nodes: &[Node], out: usize) -> Vec<usize> {
     let (mut inputs, mut seen, mut stack) = (vec![], HashSet::new(), vec![out]);
     while let Some(n) = stack.pop() {
         if !seen.insert(n) {
@@ -756,9 +756,39 @@ fn display_attrs(nodes: &[Node], out: usize) -> Map<String, Value> {
             NodeOp::Calc { operands, .. } => stack.extend(operands.iter().rev().map(|o| o.node)),
         }
     }
+    inputs
+}
+
+/// Whom an output credits (ANALYSIS §7): the distinct `attribution`s of its inputs' arrays,
+/// or else of their files. `built` has the schemas from before outputs changed any.
+fn attribution(nodes: &[Node], built: &[Schema], out: usize) -> Option<Value> {
+    let mut all: Vec<Value> = vec![];
+    for n in inputs_of(nodes, out) {
+        let NodeOp::Input { ds, .. } = &nodes[n].op else { continue };
+        let of = |attrs: &Value| attrs.get("attribution").filter(|v| !v.is_null()).cloned();
+        let items = match of(&built[n].attrs).or_else(|| of(&ds.attrs())) {
+            Some(Value::Array(items)) => items,
+            Some(v) => vec![v],
+            None => continue,
+        };
+        for v in items {
+            if !all.contains(&v) {
+                all.push(v);
+            }
+        }
+    }
+    if all.len() > 1 { Some(Value::Array(all)) } else { all.pop() }
+}
+
+/// The display metadata an output inherits (ANALYSIS §7): its inputs' `dimensions` items
+/// and `default` values for the catalog columns and axes it keeps, the first input (in
+/// operand order) giving each name. `built` has the schemas from before outputs changed any.
+fn display_attrs(nodes: &[Node], built: &[Schema], out: usize) -> Map<String, Value> {
+    let schema = &nodes[out].schema;
+    let kept = |name: &str| schema.catalog.column(name).is_some() || schema.axis(name).is_some();
     let (mut dims, mut named, mut default) = (vec![], HashSet::new(), Map::new());
-    for n in inputs {
-        let attrs = &nodes[n].schema.attrs;
+    for n in inputs_of(nodes, out) {
+        let attrs = &built[n].attrs;
         for item in attrs.get("dimensions").and_then(Value::as_array).into_iter().flatten() {
             let name = item.as_str().or_else(|| item.get("name").and_then(Value::as_str));
             if let Some(name) = name.filter(|x| kept(x))

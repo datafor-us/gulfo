@@ -84,7 +84,7 @@ fn dimensions() -> serde_json::Value {
 }
 
 fn elevation(p: &Path) -> Result<()> {
-    let attrs = json!({"title": "Land surface", "source": "Made-up data", "facets": {"area": "estuary", "variable": "elevation"}});
+    let attrs = json!({"title": "Land surface", "source": "Made-up data", "attribution": {"text": "Example Survey", "url": "https://example.org/survey"}, "facets": {"area": "estuary", "variable": "elevation"}});
     let mut f = File::create(p, estuary()?, attrs, false)?;
     let mut spec = ArraySpec::new(DType::Int16, &[1, 3, 256, 256]).axis("year", ints("year", &YEARS), None).fill(Scalar::Int(-32768));
     spec = spec.overview(Method::Mean);
@@ -264,7 +264,7 @@ fn water(grid: &Path, p: &Path) -> Result<()> {
 /// A world grid in longitude and latitude, without a style.
 fn world(p: &Path) -> Result<()> {
     let g = RegularGrid::new("EPSG:4326", [1.0, 0.0, -180.0, 0.0, -1.0, 90.0], (180, 360), None, None)?;
-    let attrs = json!({"title": "Air temperature", "source": "Made-up data", "facets": {"area": "world", "variable": "temperature"}});
+    let attrs = json!({"title": "Air temperature", "source": "Made-up data", "attribution": "Example <Weather> Office", "facets": {"area": "world", "variable": "temperature"}});
     let mut f = File::create(p, NewGrid::Regular(g), attrs, false)?;
     let months = (0..12).map(|m| month(m) * 86_400).collect();
     let time = Column::new("time", ColType::Timestamp("s".into()), Values::Prim(Data::Int64(months)));

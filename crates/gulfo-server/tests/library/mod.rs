@@ -61,7 +61,13 @@ outputs:
 /// at dates.
 pub fn write_cover(p: &Path) {
     let g = RegularGrid::new("EPSG:4326", [0.1, 0.0, -90.0, 0.0, -0.1, 30.0], (10, 20), None, None).unwrap();
-    let mut f = File::create(p, NewGrid::Regular(g), json!({"title": "Land cover"}), false).unwrap();
+    let mut f = File::create(
+        p,
+        NewGrid::Regular(g),
+        json!({"title": "Land cover", "attribution": {"text": "A & B", "url": "https://example.org/?a=1&b=2"}}),
+        false,
+    )
+    .unwrap();
     let attrs = json!({"categories": [
         {"value": 1, "label": "Water", "color": "#0000ff"},
         {"value": 2, "label": "Marsh", "color": "#00aa00"},
@@ -133,7 +139,13 @@ pub fn write_zones(p: &Path) {
         group_rows: 1024,
         levels: vec![level],
     };
-    let mut f = File::create(p, NewGrid::Irregular(g), json!({"title": "Zones"}), false).unwrap();
+    let mut f = File::create(
+        p,
+        NewGrid::Irregular(g),
+        json!({"title": "Zones", "attribution": ["<b>Zoners</b>", {"text": "C", "url": "https://c.example/"}]}),
+        false,
+    )
+    .unwrap();
     let mut spec = ArraySpec::new(DType::Float32, &[1, 3, 4]).axis("year", common::ints("year", &[2020, 2030, 2040]), None);
     spec.attrs = json!({"units": "m", "style": {"type": "stretch", "min": 0, "max": 10}});
     f.create_array("w", spec).unwrap();
