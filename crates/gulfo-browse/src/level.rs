@@ -11,13 +11,11 @@ pub fn cell_sizes(grid: &Grid, levels: usize) -> gulfo::Result<Vec<f64>> {
             let w = (t[0] * t[0] + t[3] * t[3]).sqrt().max((t[1] * t[1] + t[4] * t[4]).sqrt());
             Ok((0..=levels).map(|k| w * f64::from(1u32 << k.min(31))).collect())
         }
-        Grid::Irregular(g) => (0..=levels.min(g.levels()))
-            .map(|k| {
-                let a = g.area(k)?;
-                let n = a.iter().filter(|x| **x > 0.0).count().max(1);
-                Ok((a.iter().filter(|x| **x > 0.0).sum::<f64>() / n as f64).sqrt())
-            })
-            .collect(),
+        Grid::Irregular(g) => {
+            // levels cover the same area, and the last has the fewest cells to read
+            let area: f64 = g.area(g.levels())?.iter().filter(|a| **a > 0.0).sum();
+            Ok(g.counts.iter().take(levels + 1).map(|&n| (area / n.max(1) as f64).sqrt()).collect())
+        }
         Grid::Subset(_) => Ok(vec![0.0]),
     }
 }

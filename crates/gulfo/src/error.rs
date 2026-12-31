@@ -29,6 +29,13 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
+impl Error {
+    /// Whether a transport has yet to get what was asked of it (`remote::Transport`).
+    pub(crate) fn pending(&self) -> bool {
+        matches!(self, Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) fn format_err(msg: impl Display) -> Error {

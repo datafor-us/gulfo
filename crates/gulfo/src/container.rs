@@ -600,6 +600,16 @@ pub fn read_typed(src: &dyn Source, r: Ref, rtype: &[u8; 4]) -> Result<Vec<u8>> 
     Ok(check_record(&b, r, rtype)?.to_vec())
 }
 
+/// The payloads of several BLOBs, read together.
+pub(crate) fn read_records<const N: usize>(src: &dyn Source, refs: [Ref; N]) -> Result<[Vec<u8>; N]> {
+    refs.iter().try_for_each(|&r| check_ref(r, src.size()))?;
+    let mut out = src.read_many(&refs)?;
+    for (b, &r) in out.iter_mut().zip(&refs) {
+        *b = check_record(b, r, b"BLOB")?.to_vec();
+    }
+    Ok(out.try_into().expect("one for each"))
+}
+
 /// The payload of the BLOB at `r`, checked as `check_record` does.
 pub fn read_record(src: &dyn Source, r: Ref) -> Result<Vec<u8>> {
     read_typed(src, r, b"BLOB")

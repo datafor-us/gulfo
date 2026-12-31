@@ -191,7 +191,7 @@ impl Analysis {
             NodeOp::Calc { operands, leaves, prog } => {
                 let ndim = node.schema.ndim();
                 let n_axes = node.schema.axes.len();
-                let mut srcs: Vec<Src> = operands.iter().map(|m| self.operand_src(m, r, n_axes, level)).collect::<Result<_>>()?;
+                let mut srcs: Vec<Src> = crate::pool::each(operands, |m| self.operand_src(m, r, n_axes, level))?;
                 let mut idx = Vec::with_capacity(leaves.len());
                 for l in leaves {
                     let v = match l {

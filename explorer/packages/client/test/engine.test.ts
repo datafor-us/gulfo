@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 
 import { localSource } from '../src/local.js';
-import type { About, Chunk, GridDetail, Mesh, Series, State, Values } from '../src/types.js';
+import { Replay, type HostResponse } from '../src/replay.js';
+import type { About, Chunk, GridDetail, LogEntry, Mesh, Series, State, Values } from '../src/types.js';
 import { client, demo, files, host, ranged, served } from './util.js';
 
 let web: Awaited<ReturnType<typeof host>>;
@@ -258,6 +259,83 @@ test('calls share requests, and stop them when cancelled', async () => {
   await expect(d).rejects.toThrow(/abort/i);
   while (!gone) await new Promise((r) => setTimeout(r, 5));
   h.close();
+});
+
+test('neighbouring ranges of a file are one request', async () => {
+  const h = await host();
+  const file = readFileSync(join(demo, 'elevation.gulfo'));
+  const log: LogEntry[] = [];
+  const replay = new Replay((e) => log.push(e));
+  const url = `${h.url}elevation.gulfo`;
+  const range = (from: number, n: number) => ({ url, range: `bytes=${from}-${from + n - 1}` });
+  // out of order, overlapping, with a small gap and a large one, and to past the end
+  const all = [range(5000, 1000), range(100, 200), range(250, 100), range(2_000_000, 50), range(file.length - 10, 40)];
+  const got = await replay.run(() => {
+    const out = replay.host(all);
+    if (out.includes(null)) throw new Error('pending');
+    return out as HostResponse[];
+  });
+  expect(log.map((e) => e.range).sort()).toEqual([`bytes=100-5999`, `bytes=2000000-2000049`, `bytes=${file.length - 10}-${file.length + 29}`].sort());
+  all.forEach((r, i) => {
+    const [from, to] = r.range.slice(6).split('-').map(Number) as [number, number];
+    const end = Math.min(to + 1, file.length);
+    expect(got[i]).toMatchObject({ status: 206, range: `bytes ${from}-${end - 1}/${file.length}` });
+    expect(Buffer.compare(got[i]!.body, file.subarray(from, end))).toBe(0);
+  });
+  h.close();
+});
+
+test('cancelling a call keeps the parts of a request that another waits for', async () => {
+  let hold: (() => void)[] | undefined = [];
+  let gone = 0;
+  const h = await host((req, res, file) => {
+    res.on('close', () => !res.writableEnded && gone++);
+    hold!.push(() => ranged(req, res, file));
+  });
+  const replay = new Replay();
+  const url = `${h.url}elevation.gulfo`;
+  const read = (signal: AbortSignal, ...ranges: string[]) =>
+    replay.run(() => {
+      const out = replay.host(ranges.map((range) => ({ url, range })));
+      if (out.includes(null)) throw new Error('pending');
+      return out as HostResponse[];
+    }, signal);
+  const [one, two] = [new AbortController(), new AbortController()];
+  const a = read(one.signal, 'bytes=0-9', 'bytes=10-19');
+  const b = read(two.signal, 'bytes=10-19');
+  a.catch(() => {});
+  while (!hold.length) await new Promise((r) => setTimeout(r, 5));
+  one.abort();
+  await expect(a).rejects.toThrow(/abort/i);
+  await new Promise((r) => setTimeout(r, 50));
+  expect([hold.length, gone]).toEqual([1, 0]);
+  hold[0]!();
+  expect((await b)[0]).toMatchObject({ range: expect.stringMatching(/^bytes 10-19\//) });
+
+  hold = [];
+  const three = new AbortController();
+  const c = read(three.signal, 'bytes=20-29', 'bytes=30-39');
+  c.catch(() => {});
+  while (!hold.length) await new Promise((r) => setTimeout(r, 5));
+  three.abort();
+  await expect(c).rejects.toThrow(/abort/i);
+  while (!gone) await new Promise((r) => setTimeout(r, 5));
+  h.close();
+});
+
+test('an analysis over files asks for its chunks together', async () => {
+  const c = client();
+  await c.open(web.url);
+  const s: State = await c.call('state', { request: { dataset: 'land-loss' } });
+  const before = c.log.length;
+  const n: Values = await c.call('read', { read: s.read, level: 0, ranges: [0, 512, 0, 512], exact: false });
+  expect(n.length).toBe(512 * 512);
+  // where the chunks are, and then those of both years
+  const [, ...chunks] = c.log.slice(before).sort((a, b) => a.start - b.start);
+  expect(chunks.length).toBeGreaterThan(1);
+  expect(chunks.length).toBeLessThanOrEqual(5);
+  const last = Math.max(...chunks.map((e) => e.start));
+  expect(chunks.every((e) => e.start + e.ms >= last)).toBe(true);
 });
 
 describe('local files in a folder', () => {

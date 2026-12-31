@@ -22,6 +22,10 @@ export const LOCAL = 'http://local.invalid/';
 /** The most of a file that is read when a server sends all of it instead of a range. */
 const WHOLE = 32 * 1024 * 1024;
 
+/** Ranges of a file no further apart than this are asked for together, up to this many bytes. */
+const GAP = 64 * 1024;
+const MOST = 8 * 1024 * 1024;
+
 /** The URL of a local file. */
 export const localUrl = (path: string) => LOCAL + path.split('/').map(encodeURIComponent).join('/');
 
@@ -56,7 +60,24 @@ interface Call {
 interface Flight {
   done: Promise<HostResponse>;
   users: number;
-  control: AbortController;
+  /** Stop it, if it is all that its request is for. */
+  stop(): void;
+}
+
+/** A range `bytes=from-to` of a file, `to` included. */
+interface Span {
+  key: string;
+  from: number;
+  to: number;
+}
+
+/** The part of a response that answers for one of the ranges it was asked for. */
+function part(a: HostResponse, s: Span): HostResponse {
+  const m = a.status === 206 && /^bytes (\d+)-\d+\/(.*)$/.exec(a.range ?? '');
+  if (!m) return a;
+  const start = Number(m[1]);
+  const body = a.body.subarray(Math.max(0, s.from - start), Math.max(0, s.to + 1 - start));
+  return { status: 206, range: `bytes ${s.from}-${s.from + body.length - 1}/${m[2]}`, body };
 }
 
 const text = new TextDecoder();
@@ -115,7 +136,8 @@ export class Replay {
         if ('value' in out) return out.value;
         throw new HostError(this.explain(call, out.error), call.problem);
       }
-      await Promise.all([...call.missing].map(([k, r]) => this.fetch(call, k, r, signal)));
+      this.launch(call.missing);
+      await Promise.all([...call.missing].map(([k, r]) => this.answer(call, k, r, signal)));
     }
   }
 
@@ -129,17 +151,52 @@ export class Replay {
     return m.replaceAll(LOCAL, '');
   }
 
-  private async fetch(call: Call, k: string, r: HostRequest, signal: AbortSignal) {
-    let f = this.flights.get(k);
-    if (!f) {
-      const control = new AbortController();
-      f = { done: this.request(r, control.signal), users: 0, control };
-      f.done.catch(() => {}); // it may have no one left to tell
-      this.flights.set(k, f);
-      const mine = f;
-      const over = () => this.flights.get(k) === mine && this.flights.delete(k);
-      f.done.then(over, over);
+  /** Send what isn't on its way, neighbouring ranges of a file in one request. */
+  private launch(missing: Map<string, HostRequest>) {
+    const spans = new Map<string, Span[]>();
+    for (const [key, r] of missing) {
+      if (this.flights.has(key)) continue;
+      const m = r.url.startsWith(LOCAL) || r.body ? null : /^bytes=(\d+)-(\d+)$/.exec(r.range ?? '');
+      if (!m) this.dispatch(r, [key], (a) => a);
+      else spans.set(r.url, [...(spans.get(r.url) ?? []), { key, from: Number(m[1]), to: Number(m[2]) }]);
     }
+    for (const [url, all] of spans) {
+      all.sort((a, b) => a.from - b.from);
+      for (let i = 0; i < all.length; ) {
+        const from = all[i]!.from;
+        let to = all[i]!.to;
+        const some = [all[i++]!];
+        while (i < all.length && all[i]!.from <= to + GAP && Math.max(to, all[i]!.to) - from < MOST) {
+          to = Math.max(to, all[i]!.to);
+          some.push(all[i++]!);
+        }
+        const of = new Map(some.map((s) => [s.key, s]));
+        this.dispatch({ url, range: `bytes=${from}-${to}` }, [...of.keys()], some.length === 1 ? (a) => a : (a, k) => part(a, of.get(k)!));
+      }
+    }
+  }
+
+  /** Send a request that is the answer, or `pick` finds it, to each of `keys`. */
+  private dispatch(r: HostRequest, keys: string[], pick: (a: HostResponse, key: string) => HostResponse) {
+    const control = new AbortController();
+    const response = this.request(r, control.signal);
+    let wanted = keys.length;
+    for (const k of keys) {
+      const f: Flight = {
+        done: response.then((a) => pick(a, k)),
+        users: 0,
+        stop: () => {
+          if (--wanted === 0) control.abort();
+        },
+      };
+      this.flights.set(k, f);
+      const over = () => this.flights.get(k) === f && this.flights.delete(k);
+      f.done.then(over, over); // it may have no one left to tell
+    }
+  }
+
+  private async answer(call: Call, k: string, r: HostRequest, signal: AbortSignal) {
+    const f = this.flights.get(k)!;
     f.users++;
     try {
       const a = await unless(signal, f.done);
@@ -151,7 +208,7 @@ export class Replay {
       call.have.set(k, e instanceof Error ? e.message : String(e));
     } finally {
       if (--f.users === 0 && signal.aborted) {
-        f.control.abort();
+        f.stop();
         this.flights.delete(k);
       }
     }

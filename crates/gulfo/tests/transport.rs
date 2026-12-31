@@ -134,3 +134,106 @@ fn servers_refusing_long_suffix_ranges() {
         assert_eq!(batches[1], vec![Request::get(url, Some(retry))]);
     }
 }
+
+#[cfg(feature = "analysis")]
+mod pending {
+    use super::*;
+    use gulfo::Grids;
+    use gulfo::analysis::{doc, plan};
+    use gulfo::array::ArraySpec;
+    use gulfo::data::{DType, Data, NdArray};
+    use gulfo::file::NewGrid;
+    use gulfo::grid::RegularGrid;
+    use serde_json::Map;
+
+    /// Has no response to a request until it's called again, as in a web page.
+    struct Later {
+        mem: Memory,
+        have: Mutex<HashMap<(String, Option<String>), Response>>,
+        missing: Mutex<Vec<Request>>,
+    }
+
+    impl Transport for Later {
+        fn fetch(&self, requests: &[Request]) -> Vec<gulfo::Result<Response>> {
+            let have = self.have.lock().unwrap();
+            requests
+                .iter()
+                .map(|r| {
+                    have.get(&(r.url.clone(), r.range.clone())).cloned().ok_or_else(|| {
+                        self.missing.lock().unwrap().push(r.clone());
+                        std::io::Error::from(std::io::ErrorKind::WouldBlock).into()
+                    })
+                })
+                .collect()
+        }
+    }
+
+    impl Later {
+        /// `f`, called until it has what it asks for, and how often that took.
+        fn run<T>(&self, f: impl Fn() -> gulfo::Result<T>) -> (T, usize) {
+            for n in 1.. {
+                let out = f();
+                let missing = std::mem::take(&mut *self.missing.lock().unwrap());
+                if missing.is_empty() {
+                    return (out.unwrap(), n);
+                }
+                assert!(out.is_err(), "a result without {missing:?}");
+                for (r, a) in missing.iter().zip(self.mem.fetch(&missing)) {
+                    self.have.lock().unwrap().insert((r.url.clone(), r.range.clone()), a.unwrap());
+                }
+            }
+            unreachable!()
+        }
+    }
+
+    /// Reads go on past what is pending, so that a few calls find all that they need.
+    #[test]
+    fn pending_responses() {
+        const S: usize = 64;
+        let dir = scratch("transport_pending");
+        let g = RegularGrid::new("EPSG:32615", [0.0, 10.0, 0.0, S as f64 * 10.0, 0.0, -10.0], (S, S), None, None).unwrap();
+        let mut f = File::create(dir.join("p.gulfo"), NewGrid::Regular(g), json!({}), false).unwrap();
+        for (name, k) in [("u", 7919), ("v", 104_729), ("w", 1_299_709)] {
+            // 2 entries x 4 years of 16 chunks each
+            f.create_array(
+                name,
+                ArraySpec::new(DType::Int32, &[1, 1, 16, 16]).axis("year", ints("year", &[2030, 2040, 2050, 2060]), Some(true)),
+            )
+            .unwrap();
+            let v: Vec<i32> = (0..2 * 4 * S as i32 * S as i32).map(|i| i.wrapping_mul(k) % 100_003).collect();
+            let cat = table(vec![strings("scenario", &["a", "b"])]);
+            f.array_mut(name).unwrap().append(&cat, Some(&NdArray::new(vec![2, 4, S, S], Data::Int32(v)).unwrap())).unwrap();
+        }
+        f.close().unwrap();
+        let doc = "gulfo_analysis: 1
+inputs:
+  u: {href: p.gulfo, array: u}
+  v: {href: p.gulfo, array: v}
+  w: {href: p.gulfo, array: w}
+steps:
+  - calculate: u - v[year = 2030] + w[scenario = 'a']
+  - reduce: {axis: year, aggregate: max}
+outputs:
+  out: {}";
+        let build = |base: &str, http: HttpOptions| {
+            let paths = plan::Paths::new(base.into(), Arc::new(Grids::none()), None).with_http(http);
+            plan::build(doc::parse(doc, false)?, &paths, &Map::new())
+        };
+        let want = build(dir.to_str().unwrap(), HttpOptions::default()).unwrap().read("out", 0).unwrap();
+
+        let url = "https://data.example/p.gulfo";
+        let later = Arc::new(Later {
+            mem: Memory { files: HashMap::from([(url.to_string(), std::fs::read(dir.join("p.gulfo")).unwrap())]), ..Memory::default() },
+            have: Mutex::default(),
+            missing: Mutex::default(),
+        });
+        // no merging, and no more of the file than its index
+        let http = HttpOptions { transport: Some(later.clone()), tail: 4096, gap: 0, ..HttpOptions::default() };
+        let (a, _) = later.run(|| build("https://data.example", http.clone()));
+        let before = later.have.lock().unwrap().len();
+        let (got, runs) = later.run(|| a.read("out", 0));
+        assert_eq!((got.shape, got.data.to_le_bytes()), (want.shape, want.data.to_le_bytes()));
+        let asked = later.have.lock().unwrap().len() - before;
+        assert!(asked > 100 && runs <= 4, "{asked} requests in {runs} runs");
+    }
+}

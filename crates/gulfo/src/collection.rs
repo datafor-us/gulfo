@@ -433,7 +433,7 @@ impl Collection {
         for (j, &e) in idx[0].iter().enumerate() {
             by_member.entry(ca.member[e]).or_default().push(j);
         }
-        for (mi, rows) in by_member {
+        crate::pool::each(by_member, |(mi, rows)| {
             let f = self.member_file(mi)?;
             let a = f.array(name).ok_or_else(|| coll_err(format!("{}: no array {name:?}", self.members[mi].path.display())))?;
             let mut sel = vec![rows.iter().map(|&j| ca.local[idx[0][j]]).collect::<Vec<_>>()];
@@ -448,8 +448,8 @@ impl Collection {
                 sel.push(pos.clone());
                 dest.push(None);
             }
-            a.gather(&sel, level, &mut out, &dest)?;
-        }
+            a.gather(&sel, level, &mut out, &dest)
+        })?;
         Ok(out)
     }
 

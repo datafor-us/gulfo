@@ -65,6 +65,19 @@ pub(crate) fn lanes(workers: usize, max_memory: Option<u64>, item_bytes: u64) ->
     }
 }
 
+/// `f` of each item. What is pending (`remote::Transport`) doesn't keep the rest from being
+/// asked for.
+pub(crate) fn each<T, R>(items: impl IntoIterator<Item = T>, mut f: impl FnMut(T) -> Result<R>) -> Result<Vec<R>> {
+    let (mut out, mut pending) = (Vec::new(), None);
+    for x in items {
+        match f(x) {
+            Err(e) if e.pending() => pending = pending.or(Some(e)),
+            r => out.push(r?),
+        }
+    }
+    pending.map_or(Ok(out), Err)
+}
+
 /// Run `f` on each item that `produce` pushes, on `workers` threads, and pass the results to
 /// `sink` in push order. At most `ahead` items are in flight (pushed and not yet consumed),
 /// which bounds memory; `lanes` gives both. With one worker, or called from a worker thread
@@ -76,10 +89,18 @@ pub(crate) fn ordered<T: Send, R: Send>(
     produce: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
 ) -> Result<()> {
     if workers <= 1 || IN_POOL.get() {
-        return produce(&mut |item| {
+        let mut pending = None;
+        produce(&mut |item| {
             check_deadline()?;
-            sink(f(item)?)
-        });
+            match f(item) {
+                Err(e) if e.pending() => pending = pending.take().or(Some(e)),
+                // the results are no use without those that are pending
+                r if pending.is_some() => drop(r?),
+                r => sink(r?)?,
+            }
+            Ok(())
+        })?;
+        return pending.map_or(Ok(()), Err);
     }
     let (deadline, keeps) = (DEADLINE.get(), crate::cache::keeps());
     let ahead = ahead.max(1);
@@ -141,6 +162,36 @@ pub(crate) fn ordered<T: Send, R: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_items_do_not_stop_the_rest() {
+        let pending = || Error::from(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        let mut asked = 0;
+        let mut f = |i: u64| {
+            asked += 1;
+            if i % 3 == 1 { Err(pending()) } else { Ok(i) }
+        };
+        assert!(each(0..10, &mut f).unwrap_err().pending());
+        assert_eq!(asked, 10);
+        let (asked, mut out) = (std::sync::atomic::AtomicUsize::new(0), Vec::new());
+        let r = ordered(
+            (1, 1),
+            |i: u64| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i == 2 { Err(pending()) } else { Ok(i) }
+            },
+            |i| {
+                out.push(i);
+                Ok(())
+            },
+            |push| (0..10).try_for_each(push),
+        );
+        assert!(r.unwrap_err().pending());
+        assert_eq!((asked.into_inner(), out), (10, vec![0, 1]));
+        // another error is final
+        let r = each(0..10, |i| if i == 5 { Err(Error::Format("boom".into())) } else { Err::<(), _>(pending()) });
+        assert!(r.unwrap_err().to_string().contains("boom"));
+    }
 
     #[test]
     fn ordered_keeps_order_and_stops_on_error() {

@@ -214,6 +214,10 @@ pub struct Response {
 /// or an error when there is none (no connection, a timeout). Gulfo checks statuses and
 /// `Content-Range`, merges and caches ranges; a transport may retry dropped connections.
 /// Calls can come from several threads at once.
+///
+/// A host that can't wait (a web page) gives an `std::io::ErrorKind::WouldBlock` error for what
+/// it has yet to get, gets it, and calls Gulfo again. Gulfo goes on after such an error to ask
+/// for whatever else it can tell that it needs, so that few calls are enough.
 pub trait Transport: Send + Sync {
     fn fetch(&self, requests: &[Request]) -> Vec<Result<Response>>;
 }

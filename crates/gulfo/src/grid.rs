@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::codecs::unpack_bits;
-use crate::container::{Ref, Source, Writer, read_record};
+use crate::container::{Ref, Source, Writer, read_record, read_records};
 use crate::data::{DType, Data};
 use crate::error::{Result, bail, format_err, value_err};
 use crate::jcs;
@@ -642,7 +642,11 @@ impl IrregularGrid {
     /// Some columns of the level's cells table (all of them with None): the others, such as
     /// the geometry, are not decoded. Names the table lacks are left out.
     pub fn cell_columns(&self, level: usize, names: Option<&[&str]>) -> Result<Table> {
-        let t = table::decode_columns(&read_record(&*self.src, ref_of(self.entry(level)?, "cells")?)?, names)?;
+        self.decode_cells(level, &read_record(&*self.src, ref_of(self.entry(level)?, "cells")?)?, names)
+    }
+
+    fn decode_cells(&self, level: usize, payload: &[u8], names: Option<&[&str]>) -> Result<Table> {
+        let t = table::decode_columns(payload, names)?;
         if t.rows != self.counts[level] {
             bail!("level {level} cells table has {} rows, count is {}", t.rows, self.counts[level]);
         }
@@ -800,9 +804,10 @@ impl IrregularGrid {
         let quantum = t.get("quantum").and_then(Value::as_f64).ok_or_else(|| format_err("topology has no quantum"))?;
         let o = t.get("origin").and_then(Value::as_array).ok_or_else(|| format_err("topology has no origin"))?;
         let origin = [o.first().and_then(Value::as_f64).unwrap_or(f64::NAN), o.get(1).and_then(Value::as_f64).unwrap_or(f64::NAN)];
-        let cells = self.cell_columns(level, Some(&["faces"]))?;
+        let entry = self.entry(level)?;
+        let [cells, arcs] = read_records(&*self.src, [ref_of(entry, "cells")?, ref_of(entry, "arcs")?])?;
+        let cells = self.decode_cells(level, &cells, Some(&["faces"]))?;
         let faces = cells.column("faces").ok_or_else(|| format_err("cells table has no faces column"))?;
-        let arcs = read_record(&*self.src, ref_of(self.entry(level)?, "arcs")?)?;
         topology::decode_faces(faces, &arcs, origin, quantum)
     }
 

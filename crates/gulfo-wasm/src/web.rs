@@ -15,6 +15,9 @@ use crate::session::{self, Session};
 const CHUNK_CACHE: u64 = 128 << 20;
 /// Bytes of responses kept for later reads.
 const RESPONSE_CACHE: u64 = 64 << 20;
+/// Bytes read from the end of a file to open it: what most files need is much less, and a page
+/// waits for it.
+const TAIL: u64 = 128 << 10;
 
 fn js(e: impl std::fmt::Display) -> JsValue {
     JsError::new(&e.to_string()).into()
@@ -58,7 +61,7 @@ impl Transport for Host {
         let out = self.0.call1(&JsValue::NULL, &list).map(|v| Array::from(&v)).unwrap_or_default();
         let one = |r: JsValue| match r.as_string() {
             Some(e) => Err(std::io::Error::other(e).into()),
-            None if !r.is_object() => Err(std::io::Error::other("not fetched yet").into()),
+            None if !r.is_object() => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into()),
             None => Ok(Response {
                 status: get(&r, "status").as_f64().unwrap_or(0.0) as u16,
                 content_range: get(&r, "range").as_string(),
@@ -94,7 +97,8 @@ impl Gulfo {
     #[wasm_bindgen(constructor)]
     pub fn new(location: &str, grids: Vec<String>, direct: bool, fetch: Function) -> Result<Gulfo, JsValue> {
         gulfo::cache::set_chunk_cache(CHUNK_CACHE);
-        let http = HttpOptions { direct, cache: RESPONSE_CACHE, transport: Some(Arc::new(Host(fetch))), ..HttpOptions::default() };
+        let transport = Some(Arc::new(Host(fetch)) as Arc<dyn Transport>);
+        let http = HttpOptions { direct, cache: RESPONSE_CACHE, tail: TAIL, transport, ..HttpOptions::default() };
         Session::open(location, &grids, http).map(Gulfo).map_err(js)
     }
 
