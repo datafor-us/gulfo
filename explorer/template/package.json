@@ -9,8 +9,8 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@gulfo/client": "^0.3.0",
-    "@gulfo/explorer": "^0.3.0",
+    "@gulfo/client": "^0.4.0",
+    "@gulfo/explorer": "^0.4.0",
     "ol": "^10.11.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
