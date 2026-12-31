@@ -12,6 +12,8 @@ import VectorSource from 'ol/source/Vector.js';
 import XYZ from 'ol/source/XYZ.js';
 import type { FlatStyleLike } from 'ol/style/flat.js';
 
+import { reproject } from './reproject.js';
+
 /** Where a layer's pictures or shapes come from: give one of `url`, `wms`, `wmts` and `createLayer`. */
 export interface LayerSource {
   /** A template of pictures in Web Mercator tiles, with `{z}`, `{x}` and `{y}`. */
@@ -144,5 +146,7 @@ async function draw(layer: VectorTileLayer, b: Basemap, url: string, view: Proje
     webfonts: false,
   });
   applyBackground(layer, style);
-  if (b.attribution) layer.getSource()?.setAttributions(b.attribution);
+  const source = layer.getSource();
+  if (source) reproject(source, view);
+  if (b.attribution) source?.setAttributions(b.attribution);
 }
