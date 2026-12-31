@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.0](https://github.com/datafor-us/gulfo/compare/v0.3.0...v0.4.0) (2026-12-31)
+
+
+### Features
+
+* add Gulfo Explorer, a web viewer for any Gulfo data ([5f23192](https://github.com/datafor-us/gulfo/commit/5f2319218690f471827ac86e4b34458475561f92))
+* add gulfo-server, serving selections, catalogs and analyses ([6418e98](https://github.com/datafor-us/gulfo/commit/6418e982ed979351536ac609d220a47ada2f5879))
+* credit data where it is shown ([d46306e](https://github.com/datafor-us/gulfo/commit/d46306e369ca1181802ed07fcbebe4f7d739785d))
+* **explorer:** offer the public samples in the Open dialog ([6f7eb6f](https://github.com/datafor-us/gulfo/commit/6f7eb6fda9af6a0e143d84d4ea540e2fbe119864))
+* **qgis:** fill in layers' attribution from the data's credits ([a3ad523](https://github.com/datafor-us/gulfo/commit/a3ad523ec29a93339c9cda506a60bc7ad8a7b23c))
+* serve maps, tiles, downloads and standard web services from gulfo-server ([d313256](https://github.com/datafor-us/gulfo/commit/d313256115d6e23174af7c3c1f5f0ec20c681398))
+* **server:** take styles from the data or the request, not built-in ramps ([1d5c204](https://github.com/datafor-us/gulfo/commit/1d5c2046bbdcf079401d5d4ba9c189ae99cc0490))
+
+
+### Bug Fixes
+
+* build for 32-bit targets, WebAssembly among them ([2698150](https://github.com/datafor-us/gulfo/commit/26981501ba971936478036732e1f325e31311f75))
+* build without warnings on Windows and with Rust 1.101 ([ccd46a7](https://github.com/datafor-us/gulfo/commit/ccd46a7e56716d44bb66b1536e08b33bd6cb6102))
+* bump gulfo-server in Cargo.lock to 0.3.0 and catch stale lockfiles ([ae97bb9](https://github.com/datafor-us/gulfo/commit/ae97bb9933e7721c7b15813a58d6e0364b4f81d5))
+* **qgis:** show categories with the same label and color once in legends ([9debefc](https://github.com/datafor-us/gulfo/commit/9debefca3e5f90f379731d15d53ad269536d4ad9))
+* **server:** name downloads after all that was asked for ([8136d54](https://github.com/datafor-us/gulfo/commit/8136d54a7fec95945d684c933a3b905f2b0ae773))
+* **server:** vector tile styles that QGIS 3.44 can draw ([a954af8](https://github.com/datafor-us/gulfo/commit/a954af868b9682090e54b76aa17cc007095c9370))
+
 ## [0.3.0](https://github.com/datafor-us/gulfo/compare/v0.2.0...v0.3.0) (2026-12-24)
 
 
