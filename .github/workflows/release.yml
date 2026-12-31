@@ -148,9 +148,6 @@ jobs:
           path: packed
       # each after the ones it depends on. A rerun skips those that are published already
       - run: |
-          if [ -n "$BOOTSTRAP_TOKEN" ]; then
-            npm config set //registry.npmjs.org/:_authToken "$BOOTSTRAP_TOKEN"
-          fi
           version="${TAG#v}"
           for name in client map explorer; do
             if [ "$(npm view "@gulfo/$name@$version" version 2>/dev/null)" = "$version" ]; then
@@ -161,8 +158,6 @@ jobs:
           done
         env:
           TAG: ${{ needs.release-please.outputs.tag }}
-          # only for the first release, before the packages exist (RELEASING.md)
-          BOOTSTRAP_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   explorer:
     name: Explorer

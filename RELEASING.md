@@ -74,21 +74,31 @@ token:
 3. Delete the `CARGO_REGISTRY_TOKEN` secret and revoke the token. The workflow uses trusted
    publishing whenever that secret is absent.
 
-### npm (token for the first release, then trusted publishing)
+### npm (first version by hand, then trusted publishing)
 
-Set this up before the first release with these packages: without it, that job fails. The others don't
-wait for it.
+Trusted publishing is set up in a package's settings, so each package needs a version on npm first.
+npm is ending tokens that publish without a second factor (January 2027), so publish that version
+yourself. Do this shortly before a release: npm drops a trusted publisher that hasn't published
+within two days.
 
 1. Create the organization `gulfo` on <https://www.npmjs.com/org/create>. It owns the scope `@gulfo`.
-   The packages are public, so the free plan is enough. If the name is taken, the packages need
-   another scope.
-2. Trusted publishing is set up in a package's settings, so the first release uses a token. Create a
-   granular access token that can read and write the packages of the organization and that works
-   without a second factor, with a short expiry. Save it as the secret `NPM_TOKEN` in the `npm`
-   environment.
-3. After the first release, open each package's **Settings → Trusted publishing** and add GitHub
-   Actions: organization `datafor-us`, repository `gulfo`, workflow `release.yml`, environment `npm`.
-4. Delete the `NPM_TOKEN` secret and revoke the token.
+   The packages are public, so the free plan is enough.
+2. Build and pack the packages, then publish each after the ones it depends on. npm asks for your
+   second factor:
+
+   ```sh
+   cd explorer
+   npm ci && npm run wasm && npm run build && npm run pack
+   npm login
+   for name in client map explorer; do npm publish ./packed/gulfo-$name-*.tgz --access public; done
+   ```
+
+3. Open each package's **Settings → Trusted publishing** and add GitHub Actions: organization
+   `datafor-us`, repository `gulfo`, workflow `release.yml`, environment `npm`. Under the allowed
+   actions, turn on `npm publish`.
+4. Merge the release PR within two days.
+
+A package added later needs the same steps.
 
 To see what would be published, run `npm run pack` in `explorer/` after a build.
 
