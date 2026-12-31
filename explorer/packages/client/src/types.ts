@@ -284,7 +284,7 @@ export interface Chunk {
 /** A request the client sent, for a log. */
 export interface LogEntry {
   url: string;
-  method: 'GET' | 'POST';
+  method: 'GET' | 'HEAD' | 'POST';
   range?: string;
   status: number;
   bytes: number;

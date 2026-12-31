@@ -427,7 +427,7 @@ function LogTab({ opened }: { opened: Opened }) {
           .map((l, i) => (
             <li key={`${l.start} ${i}`} className="px-2.5 py-1.5">
               <div className="truncate" title={l.url}>
-                {l.method === 'POST' && 'POST '}
+                {l.method !== 'GET' && `${l.method} `}
                 {short(l.url)}
               </div>
               <div className={cn('flex gap-3 text-muted-foreground tabular-nums', (l.error || l.status >= 400) && 'text-destructive')}>

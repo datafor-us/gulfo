@@ -209,14 +209,46 @@ describe('hosts that are at fault', () => {
     expect(await problem(`${small.url}ice.gulfo`)).toBe('opened');
     small.close();
   });
-  test('hiding Content-Range', async () => {
-    const hide: typeof fetch = async (...a) => {
+  const hide =
+    (...names: string[]): typeof fetch =>
+    async (...a) => {
       const r = await fetch(...a);
       const headers = new Headers(r.headers);
-      headers.delete('Content-Range');
+      for (const n of names) headers.delete(n);
       return new Response(r.body, { status: r.status, headers });
     };
-    expect(await problem(`${web.url}ice.gulfo`, hide)).toBe('hidden-range');
+  test('hiding how large files are', async () => {
+    expect(await problem(`${web.url}ice.gulfo`, hide('Content-Range', 'Content-Length'))).toBe('hidden-range');
+  });
+
+  // what a browser makes of GitHub Pages
+  const strict: typeof fetch = async (url, o) => {
+    if (/bytes=-/.test(new Headers(o?.headers).get('Range') ?? '')) throw new TypeError('Failed to fetch');
+    return hide('Content-Range')(url, o);
+  };
+  test.each([
+    ['hiding Content-Range', hide('Content-Range')],
+    ['refusing requests for the last bytes', strict],
+  ])('%s', async (_, send) => {
+    const read = async (send?: typeof fetch) => {
+      const c = client(send);
+      await c.open(`${web.url}elevation.gulfo`);
+      const { read }: State = await c.call('state', { request: { dataset: 'elevation' } });
+      const v: Values = await c.call('read', { read, level: 0, ranges: [400, 410, 600, 620], exact: false });
+      return { ...c, values: v };
+    };
+    const [there, here] = await Promise.all([read(send), read()]);
+    expect(there.values.length).toBeGreaterThan(0);
+    expect(there.values).toEqual(here.values);
+    // it asks for the last bytes only until it knows better
+    const n = there.log.length;
+    await there.open(`${web.url}ice.gulfo`);
+    const later = there.log.slice(n);
+    expect(later[0]!.method).toBe(send === strict ? 'HEAD' : 'GET');
+    expect(later.filter((e) => e.error)).toEqual([]);
+    await expect(there.open(`${web.url}nothing.gulfo`)).rejects.toThrow(/404/);
+    // files of fewer bytes than are asked for
+    expect((await there.open(`${web.url}grids/zones.gulfo`)).kind).toBe('file');
   });
 });
 

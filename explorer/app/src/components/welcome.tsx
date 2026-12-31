@@ -91,7 +91,7 @@ const ADVICE: Record<Problem, string> = {
   unreachable:
     "The browser couldn't reach it. Either the address is wrong or the host is down, or the host doesn't let other sites read its files: it has to send the header Access-Control-Allow-Origin. A Gulfo server does with --cors-origin.",
   'no-ranges': 'The host answers with whole files. Gulfo reads parts of files, so the host has to support range requests.',
-  'hidden-range': 'The host hides the Content-Range header from web pages. It has to send Access-Control-Expose-Headers: Content-Range.',
+  'hidden-range': "The host doesn't tell web pages how large its files are. It has to send Access-Control-Expose-Headers: Content-Range.",
 };
 
 function Failure() {

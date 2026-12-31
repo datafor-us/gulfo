@@ -46,7 +46,7 @@ export const ranged: Handler = (req, res, file) => {
   const from = m[1] ? Number(m[1]) : Math.max(0, file.length - Number(m[2]));
   const to = m[1] && m[2] ? Math.min(Number(m[2]) + 1, file.length) : file.length;
   if (from >= to) return void res.writeHead(416, { 'Content-Range': `bytes */${file.length}` }).end();
-  res.writeHead(206, { 'Content-Range': `bytes ${from}-${to - 1}/${file.length}` }).end(file.subarray(from, to));
+  res.writeHead(206, { 'Content-Range': `bytes ${from}-${to - 1}/${file.length}`, 'Content-Length': to - from }).end(file.subarray(from, to));
 };
 
 export async function host(handler: Handler = ranged) {

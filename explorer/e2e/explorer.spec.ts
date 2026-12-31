@@ -1,4 +1,6 @@
-import { cpSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 
 import { expect, type Page } from '@playwright/test';
@@ -608,4 +610,32 @@ test('works on a phone', async ({ page }) => {
   await page.getByRole('button', { name: 'Previous Year' }).click();
   await drawn(page);
   await expect(page).toHaveURL(/dim\.year=2045/);
+});
+
+test('opens files on a host such as GitHub Pages, which answers no preflights', async ({ page, problems }) => {
+  const asked: string[] = [];
+  const pages = createServer((req, res) => {
+    asked.push(`${req.method} ${req.headers.range}`);
+    // Playwright answers Chromium's preflights itself, and the request that needed one follows
+    if (req.method === 'OPTIONS' || req.headers.range?.startsWith('bytes=-')) return void res.writeHead(405).end();
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    const file = readFileSync(join(demo, new URL(req.url!, 'http://x').pathname));
+    const [from, to] = (/^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '')?.slice(1) ?? ['0', '']).map((n) => (n ? Number(n) : file.length - 1)) as [number, number];
+    const part = file.subarray(from, to + 1);
+    res.writeHead(req.headers.range ? 206 : 200, { 'Content-Length': part.length, ...(req.headers.range && { 'Content-Range': `bytes ${from}-${from + part.length - 1}/${file.length}` }) });
+    res.end(req.method === 'HEAD' ? undefined : part);
+  });
+  await new Promise<void>((y) => pages.listen(0, '127.0.0.1', y));
+  try {
+    const { port } = pages.address() as AddressInfo;
+    await open(page, `url=http://127.0.0.1:${port}/elevation.gulfo`);
+    expect(await colors(page)).toBeGreaterThan(20);
+    expect(asked).toContain('HEAD bytes=0-');
+    // the browser tells of the one request that was refused, and there are no others
+    expect(asked.filter((a) => /OPTIONS|bytes=-/.test(a))).toHaveLength(1);
+    expect(problems.splice(0).filter((p) => !/CORS|Cross-Origin|Failed to load resource/.test(p))).toEqual([]);
+  } finally {
+    pages.closeAllConnections();
+    pages.close();
+  }
 });

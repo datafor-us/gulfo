@@ -96,6 +96,10 @@ export class Replay {
   private call: Call | undefined;
   private flights = new Map<string, Flight>();
   private files = new Map<string, Blob>();
+  /** Hosts that don't let this page ask for the last bytes of a file. */
+  private strict = new Set<string>();
+  /** The sizes of files whose Content-Range the page can't see. */
+  private sizes = new Map<string, number>();
 
   constructor(
     private log: (e: LogEntry) => void = () => {},
@@ -214,10 +218,46 @@ export class Replay {
     }
   }
 
+  // A page may always ask another site for `bytes=from-to` of a file that all may read, and see how
+  // long the answer is. Asking for the last bytes, and seeing Content-Range, take permissions that
+  // some hosts can't give, such as GitHub Pages. The file's size makes up for both.
   private async request(r: HostRequest, signal: AbortSignal): Promise<HostResponse> {
     if (r.url.startsWith(LOCAL)) return this.local(r);
+    const { origin } = new URL(r.url);
+    const last = Number(/^bytes=-(\d+)$/.exec(r.range ?? '')?.[1] ?? 0);
+    if (!last || !this.strict.has(origin)) {
+      try {
+        const a = await this.ask(r, signal);
+        if (!r.range || a.status !== 206 || a.range) return a;
+        const size = (!last && this.sizes.get(r.url)) || (await this.size(r.url, signal));
+        if (typeof size !== 'number') throw new HostError(`${r.url}: the server doesn't let pages see the Content-Range header`, 'hidden-range');
+        const from = last ? size - a.body.length : Number(/\d+/.exec(r.range)![0]);
+        return { ...a, range: `bytes ${from}-${from + a.body.length - 1}/${size}` };
+      } catch (e) {
+        if (!last || !(e instanceof HostError) || e.problem !== 'unreachable') throw e;
+      }
+    }
+    const size = await this.size(r.url, signal);
+    if (size === 'missing') return { status: 404, body: new Uint8Array() };
+    if (size === undefined) throw new HostError(`${r.url}: no answer that this page may read`, 'unreachable');
+    this.strict.add(origin);
+    if (size === 0) return { status: 416, range: 'bytes */0', body: new Uint8Array() };
+    return this.request({ url: r.url, range: `bytes=${Math.max(0, size - last)}-${size - 1}` }, signal);
+  }
+
+  /** The size of a file, if the page may know. */
+  private async size(url: string, signal: AbortSignal): Promise<number | 'missing' | undefined> {
+    // with a range, the size is that of the file rather than of a compressed copy
+    const a = await this.ask({ url, range: 'bytes=0-' }, signal, 'HEAD').catch(() => undefined);
+    signal.throwIfAborted();
+    if (a?.status === 404) return 'missing';
+    if (a?.length !== undefined) this.sizes.set(url, a.length);
+    return a?.length;
+  }
+
+  private async ask(r: HostRequest, signal: AbortSignal, method: LogEntry['method'] = r.body ? 'POST' : 'GET'): Promise<HostResponse & { length?: number }> {
     const start = performance.timeOrigin + performance.now();
-    const entry = { url: r.url, method: r.body ? 'POST' : 'GET', range: r.range, start } as const;
+    const entry = { url: r.url, method, range: r.range, start };
     const end = (status: number, bytes: number, error?: string) =>
       this.log({ ...entry, status, bytes, ms: performance.timeOrigin + performance.now() - start, error });
     const headers: Record<string, string> = {};
@@ -226,7 +266,7 @@ export class Replay {
     let status = 0;
     try {
       const a = await this.send(r.url, {
-        method: entry.method,
+        method,
         headers,
         body: r.body ?? null,
         signal,
@@ -235,9 +275,10 @@ export class Replay {
       });
       status = a.status;
       const range = a.headers.get('Content-Range') ?? undefined;
-      if (r.range && status === 206 && !range) {
-        void a.body?.cancel();
-        throw new HostError(`${r.url}: the server doesn't let pages see the Content-Range header`, 'hidden-range');
+      if (method === 'HEAD') {
+        end(status, 0);
+        const length = a.ok ? a.headers.get('Content-Length') : null;
+        return { status, body: new Uint8Array(), ...(length !== null && { length: Number(length) }) };
       }
       if (r.range && status === 200 && !(Number(a.headers.get('Content-Length') ?? Infinity) <= WHOLE)) {
         void a.body?.cancel();

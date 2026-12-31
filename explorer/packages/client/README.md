@@ -16,6 +16,6 @@ const values = await source.read(read!, { level: 0, ranges: [0, 512, 0, 512] });
 - `localSource(chosenFiles(input.files))` opens files from the visitor's disk.
 - Every read takes an `AbortSignal`. `source.close()` frees the memory.
 
-The host of the files must allow the page's origin (CORS), with the `Range` request header and the `Content-Range` response header. `open` tells which of these is missing.
+The host of the files must answer range requests, and allow the page's origin (`Access-Control-Allow-Origin`). GitHub Pages does both. A host that also allows the `Range` request header and exposes the `Content-Range` response header saves the page a request or two for each file. If a file can't be read, `open` tells what the host lacks.
 
 Bundlers that understand `new Worker(new URL(…, import.meta.url))` (Vite, webpack 5, Rollup with a plugin) need no configuration. See the [Explorer](https://github.com/datafor-us/gulfo/blob/main/explorer/README.md#the-packages-without-the-explorer) for a whole viewer. `THIRD_PARTY_LICENSES` lists the Rust crates in the WebAssembly.
