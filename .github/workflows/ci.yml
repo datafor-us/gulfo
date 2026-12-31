@@ -96,12 +96,13 @@ jobs:
       - run: npm run wasm
       - run: npm run demo
       - run: npm run check
-      - run: npm test
       - run: npm run build
       - name: The packages work in a project of their own
         run: npm run pack && npm run check-template
       - name: Server with the Explorer built in
         run: cargo build --locked --release -p gulfo-server && cargo test --locked -p gulfo-server --test explorer
+      # they compare with what the server answers
+      - run: npm test
       - run: npx playwright install --with-deps chromium firefox
       # Firefox has WebGL only with a display
       - run: xvfb-run -a npm run e2e

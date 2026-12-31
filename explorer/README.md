@@ -33,7 +33,7 @@ cargo run --release -p gulfo-server -- serve explorer/demo --cors-origin '*'   #
 npm run dev    # then open http://127.0.0.1:5173/#url=http://127.0.0.1:8080/
 ```
 
-`npm run check` checks types and `npm test` runs the unit tests. `npm run e2e` runs the tests in Chromium and Firefox, against a release build of `gulfo-server` with the Explorer in it (`npx playwright install chromium firefox` first). On a machine with no display, use `xvfb-run -a npm run e2e`. `npm run pack` packs what is published to npm, and `npm run check-template` then makes a project from the [template](template) with it.
+`npm run check` checks types and `npm test` runs the unit tests, which need the demo library and `cargo build --release -p gulfo-server`. `npm run e2e` runs the tests in Chromium and Firefox, against a release build of `gulfo-server` with the Explorer in it (`npx playwright install chromium firefox` first). On a machine with no display, use `xvfb-run -a npm run e2e`. `npm run pack` packs what is published to npm, and `npm run check-template` then makes a project from the [template](template) with it.
 
 ## Options
 
