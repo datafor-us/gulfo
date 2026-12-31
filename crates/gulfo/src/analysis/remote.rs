@@ -3,7 +3,7 @@
 //! (`encode_info`) are here too, so both ends share one definition.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -141,6 +141,23 @@ fn now() -> Option<Instant> {
     (!cfg!(target_family = "wasm")).then(Instant::now)
 }
 
+/// The base of a read: the dimension it differs in, its positions there, its values, and the
+/// revision of the files they came from.
+type Base<V = Arc<NdArray>> = (usize, Vec<usize>, V, Option<String>);
+
+/// A read sent whose answer hasn't been used yet, with the base it was sent with. In a
+/// browser a read runs again once its responses are there, and has to ask for the same.
+struct Asked {
+    name: String,
+    level: usize,
+    prefer: Option<Prefer>,
+    idx: Vec<Vec<usize>>,
+    base: Option<Base<Weak<NdArray>>>,
+}
+
+/// The most reads remembered as sent: those given up are never answered.
+const MAX_ASKED: usize = 256;
+
 /// Recent reads, least recently used first, within a byte budget, all of one revision of
 /// the server's files.
 struct Reads {
@@ -148,6 +165,7 @@ struct Reads {
     bytes: usize,
     cap: usize,
     revision: Option<String>,
+    asked: VecDeque<Asked>,
 }
 
 impl Reads {
@@ -165,19 +183,43 @@ impl Reads {
         Some(v)
     }
 
-    /// The most recent read of the same array that differs from `idx` in one dimension at
-    /// most, with as many positions there: the dimension, its positions and values.
-    fn base(&self, name: &str, level: usize, prefer: Option<Prefer>, idx: &[Vec<usize>]) -> Option<(usize, Vec<usize>, Arc<NdArray>)> {
-        self.kept.iter().rev().filter(|k| k.name == name && k.level == level && k.prefer == prefer && k.idx.len() == idx.len()).find_map(
-            |k| {
-                let differ: Vec<usize> = (0..idx.len()).filter(|&d| k.idx[d] != idx[d]).collect();
-                match differ[..] {
-                    [] => Some((0, k.idx[0].clone(), k.value.clone())),
-                    [d] if k.idx[d].len() == idx[d].len() => Some((d, k.idx[d].clone(), k.value.clone())),
-                    _ => None,
+    /// The base to send a read of `idx` with: the one it was sent with before, if it is
+    /// still waiting for its answer, or else the most recent read of the same array, cells
+    /// included, that differs in one other dimension at most, with as many positions there.
+    fn base(&mut self, name: &str, level: usize, prefer: Option<Prefer>, idx: &[Vec<usize>], spatial: usize) -> Option<Base> {
+        if let Some(i) = self.asked(name, level, prefer, idx) {
+            match &self.asked[i].base {
+                None => return None,
+                Some((d, positions, value, revision)) => {
+                    if let Some(v) = value.upgrade() {
+                        return Some((*d, positions.clone(), v, revision.clone()));
+                    }
                 }
-            },
-        )
+            }
+            self.asked.remove(i);
+        }
+        let cells = idx.len().saturating_sub(spatial);
+        let same = |k: &&Kept| k.name == name && k.level == level && k.prefer == prefer && k.idx.len() == idx.len();
+        let base = self.kept.iter().rev().filter(same).find_map(|k| {
+            let differ: Vec<usize> = (0..idx.len()).filter(|&d| k.idx[d] != idx[d]).collect();
+            let d = match differ[..] {
+                [] => 0,
+                // other cells have little in common with these
+                [d] if d < cells && k.idx[d].len() == idx[d].len() => d,
+                _ => return None,
+            };
+            Some((d, k.idx[d].clone(), k.value.clone(), self.revision.clone()))
+        });
+        if self.asked.len() == MAX_ASKED {
+            self.asked.pop_front();
+        }
+        let sent = base.as_ref().map(|(d, p, v, r)| (*d, p.clone(), Arc::downgrade(v), r.clone()));
+        self.asked.push_back(Asked { name: name.to_string(), level, prefer, idx: idx.to_vec(), base: sent });
+        base
+    }
+
+    fn asked(&self, name: &str, level: usize, prefer: Option<Prefer>, idx: &[Vec<usize>]) -> Option<usize> {
+        self.asked.iter().position(|a| a.name == name && a.level == level && a.prefer == prefer && a.idx == idx)
     }
 
     /// Note the revision of the files an answer came from: kept reads of another are
@@ -195,6 +237,9 @@ impl Reads {
     }
 
     fn put(&mut self, k: Kept) {
+        if let Some(i) = self.asked(&k.name, k.level, k.prefer, &k.idx) {
+            self.asked.remove(i);
+        }
         // an exact repeat replaces the read it repeats
         if let Some(i) = self.kept.iter().position(|o| o.name == k.name && o.level == k.level && o.prefer == k.prefer && o.idx == k.idx) {
             let old = self.kept.remove(i).expect("present");
@@ -267,7 +312,7 @@ impl RemoteDataset {
             arrays,
             conn,
             coverage: Mutex::new(HashMap::new()),
-            reads: Mutex::new(Reads { kept: VecDeque::new(), bytes: 0, cap: conn_cache, revision: None }),
+            reads: Mutex::new(Reads { kept: VecDeque::new(), bytes: 0, cap: conn_cache, revision: None, asked: VecDeque::new() }),
         })
     }
 
@@ -326,11 +371,11 @@ impl RemoteDataset {
         }
         // a repeated read, or one a step away from a kept read: the server sends the
         // difference from it when that is smaller
-        let (hit, base, rev) = {
+        let (hit, base) = {
             let mut r = self.reads.lock().unwrap_or_else(|e| e.into_inner());
             match r.get(name, level, prefer, idx) {
-                Some(v) => (Some(v), None, None),
-                None => (None, r.base(name, level, prefer, idx), r.revision.clone()),
+                Some(v) => (Some(v), None),
+                None => (None, r.base(name, level, prefer, idx, a.schema.grid.spatial_dims().len())),
             }
         };
         if let Some(v) = hit {
@@ -350,12 +395,12 @@ impl RemoteDataset {
                     p.insert("prefer".into(), if pr == Prefer::Speed { "speed" } else { "exact" }.into());
                 }
                 p.insert("idx".into(), protocol::format_positions(l).into());
-                if let Some((d, positions, _)) = &base {
+                if let Some((d, positions, _, rev)) = &base {
                     let mut b = (*l).clone();
                     b[*d] = positions[offs[*d]..offs[*d] + l[*d].len()].to_vec();
                     p.insert("base".into(), protocol::format_positions(&b).into());
                     // the files the base came from: the server ignores the base if they changed
-                    if let Some(r) = &rev {
+                    if let Some(r) = rev {
                         p.insert("rev".into(), r.clone().into());
                     }
                 }
@@ -371,7 +416,7 @@ impl RemoteDataset {
             }
             let want: Vec<usize> = l.iter().map(Vec::len).collect();
             if h.get("delta").and_then(Value::as_bool) == Some(true) {
-                let Some((_, _, bv)) = &base else { return Err(format_err("server: a difference for a read without a base")) };
+                let Some((_, _, bv, _)) = &base else { return Err(format_err("server: a difference for a read without a base")) };
                 let b = slice_box(bv, offs, &want)?;
                 arr = NdArray::new(arr.shape.clone(), protocol::undelta(&b.data, &arr.data)?)?;
             }

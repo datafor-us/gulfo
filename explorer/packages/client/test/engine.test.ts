@@ -19,6 +19,24 @@ afterAll(() => {
 
 const water = { dataset: 'water', array: 'level' };
 
+test('reads running together ask a server for each tile once', async () => {
+  const c = client();
+  await c.open(server.url);
+  for (const year of [2045, 2050]) {
+    const { read }: State = await c.call('state', { request: { dataset: 'elevation', dims: { year } } });
+    const before = c.log.length;
+    const tiles = [0, 256, 512].flatMap((r) => [0, 256, 512, 768].map((k) => [r, r + 256, k, k + 256]));
+    await Promise.all(tiles.map((ranges) => c.call('read', { read, level: 0, ranges, exact: false })));
+    const sent = c.log.slice(before).map((e) => new URL(e.url).searchParams).filter((q) => q.has('idx'));
+    expect(sent.map((q) => q.get('idx')).sort()).toEqual([...new Set(sent.map((q) => q.get('idx')))].sort());
+    expect(sent).toHaveLength(tiles.length);
+    // of the same place in another year, if of anything
+    const place = (idx: string) => idx.split(';').slice(-2).join();
+    for (const q of sent) if (q.has('base')) expect(place(q.get('base')!)).toBe(place(q.get('idx')!));
+    expect(sent.filter((q) => q.has('base'))).toHaveLength(year === 2045 ? 0 : tiles.length);
+  }
+});
+
 describe.each(['static host', 'server', 'server, files only', 'local files'])('%s', (where) => {
   const c = client();
   beforeAll(async () => {
