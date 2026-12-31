@@ -458,6 +458,8 @@ export class Explorer implements ExplorerApi {
       this.maps[i]?.clear();
       this.pane(i, { asking: false, error: message(e), drawn: undefined, scale: undefined });
     }
+    // there is nothing to place the others by, which waited for it
+    if (i === this.view.value.active && !this.viewport.isPlaced) this.view.value.panes.forEach((p, k) => k !== i && p.state && void this.draw(k));
   }
 
   private async show(i: number, state: State, signal: AbortSignal) {
@@ -665,6 +667,7 @@ export class Explorer implements ExplorerApi {
     if (!p?.grid) return;
     const crs = v.mercator && related(p.grid.crs, WEB_MERCATOR) ? WEB_MERCATOR : p.grid.crs;
     const changed = crs.code !== this.viewport.crs.code;
+    const first = !this.viewport.isPlaced;
     if (changed) this.maps.forEach((m) => m?.clear());
     this.viewport.setCrs(crs, p.grid.extent, p.grid.crs);
     if (this.place) {
@@ -680,7 +683,8 @@ export class Explorer implements ExplorerApi {
       void this.locate();
     }
     this.maps.forEach((m) => m && this.around(m));
-    if (changed) {
+    // others may have waited for the view to have a place
+    if (changed || (first && this.viewport.isPlaced)) {
       v.panes.forEach((x, k) => x !== p && x.state && void this.draw(k));
     }
   }
@@ -690,7 +694,10 @@ export class Explorer implements ExplorerApi {
     const p = this.view.value.panes[i];
     if (!map || !p?.state?.read || !p.grid || !p.style) return;
     const { state } = p;
-    if (i === this.view.value.active || !this.viewport.isPlaced) this.turn();
+    const { active, panes } = this.view.value;
+    // the active map is what places the view, whichever comes first
+    if (i !== active && !this.viewport.isPlaced && panes[active]?.asking) return;
+    if (i === active || !this.viewport.isPlaced) this.turn();
     try {
       const d = await map.show(this.subject(i)!, signal);
       if (d) this.landed(i, state, d);

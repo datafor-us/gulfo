@@ -223,15 +223,33 @@ test('credits the data, with links', async ({ page }) => {
   await expect(page.getByRole('complementary', { name: 'Details' }).getByRole('link', { name: 'Example Survey' })).toBeVisible();
 });
 
-test('credits the data behind other maps', async ({ page }) => {
+test('credits the data behind a tool', async ({ page }) => {
   const corner = page.locator('.ol-attribution');
   // what is computed from the data credits it too
   await open(page, 'dataset=elevation&tool=difference&tool.dimension=year');
   await expect(corner.getByRole('link', { name: 'Example Survey' })).toBeVisible();
+});
+
+test('credits both maps of a swipe', async ({ page }) => {
+  const corner = page.locator('.ol-attribution');
   // text isn't HTML; the corner of a swipe is that of both maps
   await open(page, 'dataset=temperature&compare=swipe&b.dataset=elevation');
   for (const k of [0, 1]) await expect(corner.nth(k)).toContainText(/Example <Weather> Office.*Example Survey/);
 });
+
+for (const slow of ['temperature', 'elevation']) {
+  test(`starts where the first map is, even if ${slow} comes last`, async ({ page }) => {
+    await page.route(new RegExp(`/api/v1/dataset\\?id=${slow}`), async (r) => {
+      await new Promise((f) => setTimeout(f, 1500));
+      await r.continue();
+    });
+    await open(page, 'dataset=temperature&compare=side&b.dataset=elevation');
+    // all of the world, rather than an estuary
+    await expect(page).toHaveURL(/at=/);
+    const metres = Number(new URL(page.url()).hash.match(/at=[^&]*,([^,&]+)/)![1]);
+    expect(metres).toBeGreaterThan(5000);
+  });
+}
 
 test('changes colors, projection and basemap', async ({ page }) => {
   await open(page);
