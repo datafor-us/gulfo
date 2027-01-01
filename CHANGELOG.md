@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.0](https://github.com/datafor-us/gulfo/compare/v0.4.0...v0.5.0) (2027-01-01)
+
+
+### Features
+
+* **explorer:** open data on hosts such as GitHub Pages from any site ([75c3626](https://github.com/datafor-us/gulfo/commit/75c3626caf725999838fe92a1f8e4952f7275960))
+* give Gulfo Explorer and the QGIS plugin the new Gulfo logo ([1e5c39c](https://github.com/datafor-us/gulfo/commit/1e5c39ccef14c0618ee7102390dae1316f7287dc))
+
+
+### Bug Fixes
+
+* ask a server for each tile once from a browser ([d5c076d](https://github.com/datafor-us/gulfo/commit/d5c076dd7bcb9c35144764dbe4b34e8efc384c1f))
+* **explorer:** start where the active map is, whichever map loads first ([475fbb9](https://github.com/datafor-us/gulfo/commit/475fbb9d772f3e176b25b2ef36c916b02fb1536e))
+* join an analysis's inputs to its web address on Windows ([74a0d40](https://github.com/datafor-us/gulfo/commit/74a0d40f1b6ca9053948a6159502c5532a2fab0f))
+
+
+### Performance Improvements
+
+* ask for what a remote read needs in fewer, larger requests ([57793db](https://github.com/datafor-us/gulfo/commit/57793db790952e3898cef2c527586a68059f0e66))
+* **explorer:** convert polygons to the map's CRS once per tile ([26925ba](https://github.com/datafor-us/gulfo/commit/26925ba82d7e1e165b46ae2c6b4413cc1fb82b24))
+
 ## [0.4.0](https://github.com/datafor-us/gulfo/compare/v0.3.0...v0.4.0) (2026-12-31)
 
 

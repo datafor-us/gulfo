@@ -1,6 +1,6 @@
 {
   "name": "@gulfo/explorer",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Gulfo Explorer, a web page that shows Gulfo data on a map: set it up, change it and add to it",
   "license": "MIT OR Apache-2.0",
   "keywords": [
@@ -47,8 +47,8 @@
   "dependencies": {
     "@base-ui/react": "^1.10.0",
     "@fontsource-variable/geist": "^5.3.1",
-    "@gulfo/client": "0.4.0",
-    "@gulfo/map": "0.4.0",
+    "@gulfo/client": "0.5.0",
+    "@gulfo/map": "0.5.0",
     "class-variance-authority": "^0.7.1",
     "cmdk": "^1.1.1",
     "cn": "^0.5.2",
