@@ -1,0 +1,46 @@
+---
+title: Why Gulfo?
+description: The problem Gulfo solves, who it's for, and when to use something else.
+---
+
+Suppose you model flooding along a coast. You run three scenarios, and each gives a map for every year from 2025 to 2100. That's 228 maps of the same place.
+
+You'll want to ask two kinds of question:
+
+- **What does the whole coast look like in 2050?** That's one map.
+- **How does my town change over the years, in each scenario?** That's one spot on every map.
+
+## Where it gets hard
+
+Common formats make you choose:
+
+- **A GeoTIFF for each map** is quick to draw. To follow one spot, though, you open 228 files.
+- **A table of polygons**, as in GeoPackage or a shapefile, either repeats each polygon's ID in a row for every year and scenario, or needs a column for each. The file grows large or awkward.
+- **NetCDF and Zarr** handle many years well, but they have no single standard way to hold detailed polygons, or smaller versions of a map for zooming out.
+
+## What Gulfo does
+
+Gulfo stores the place once and the values in blocks. The place is a **grid**, made of either square pixels or polygons. Each block covers part of the area for several years, so a map and a history both touch only a few blocks.
+
+The file also holds:
+
+- a **catalog**, a small table that says what each run is (its scenario, model or version);
+- **overviews**, coarser copies of each map, so zooming out is quick. Polygons have them too;
+- **names, units, colors and credits**, so a map looks right as soon as it's opened.
+
+## Is it for you?
+
+Gulfo is a good fit when:
+
+- you have many maps of the **same** pixels or polygons;
+- people need both maps and histories;
+- you want to share data online without running a server.
+
+Use something else when:
+
+- **you have a single map.** A GeoTIFF or GeoPackage is simpler, and opens everywhere.
+- **the shapes change** from one date to the next, as with parcels or roads. Gulfo needs a fixed grid.
+- **you edit single features** by hand. Use GeoPackage or a database.
+- **your tools must open it today.** Gulfo is new. It works with Python, QGIS, the web, Rust, C and Fortran, but other software doesn't know it yet.
+
+Next: [make your first file](/gulfo/first-file/), or [look at real data](/gulfo/see-on-a-map/) with nothing to install.

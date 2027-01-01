@@ -1,0 +1,102 @@
+---
+// A bar for each format, from what benchmarks/format_figures.py measured.
+import formats from '../data/formats.json';
+
+type Row = { format: string; files: number; bytes: number; map: Read; series: Read };
+type Read = { requests: number; bytes: number };
+interface Props {
+  data: 'polygons' | 'raster';
+  show: 'size' | 'map' | 'series';
+  title: string;
+}
+const { data, show, title } = Astro.props;
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const rows = (formats[data] as Row[]).map((r) => {
+  const bytes = show === 'size' ? r.bytes : r[show].bytes;
+  const note = show === 'size' ? plural(r.files, 'file') : plural(r[show].requests, 'request');
+  const mb = bytes / 1e6;
+  return { name: r.format, mb, text: `${mb.toFixed(mb < 100 ? 1 : 0)} MB`, note };
+});
+const most = Math.max(...rows.map((r) => r.mb));
+---
+
+<figure class="bars not-content">
+  <figcaption>{title}</figcaption>
+  <table>
+    <thead class="sr-only"><tr><th>Format</th><th>Amount</th></tr></thead>
+    <tbody>
+      {
+        rows.map((r) => (
+          <tr class:list={{ own: r.name === 'Gulfo' }}>
+            <th scope="row">{r.name}</th>
+            <td>
+              <span class="bar" style={`--share: ${r.mb / most}`} />
+              <span class="value">
+                {r.text} <small>{r.note}</small>
+              </span>
+            </td>
+          </tr>
+        ))
+      }
+    </tbody>
+  </table>
+</figure>
+
+<style>
+  .bars {
+    margin: 1.5rem 0;
+  }
+  figcaption {
+    font-weight: 800;
+    color: var(--sl-color-white);
+    margin-bottom: 0.5rem;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--sl-text-sm);
+  }
+  th {
+    width: 9.5rem;
+    text-align: start;
+    font-weight: 400;
+    padding: 0.2rem 0.75rem 0.2rem 0;
+    white-space: nowrap;
+  }
+  .own th,
+  .own .value {
+    font-weight: 750;
+    color: var(--sl-color-white);
+  }
+  td {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.2rem 0;
+  }
+  .bar {
+    flex: none;
+    height: 1.25rem;
+    /* the rest of the row is for the value */
+    width: max(2px, calc((100% - 10rem) * var(--share)));
+    background: var(--sl-color-white);
+    transform: var(--slant);
+  }
+  .own .bar {
+    background: var(--pink);
+  }
+  .value {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  small {
+    color: var(--sl-color-gray-3);
+    font-weight: 400;
+  }
+  @media (max-width: 40rem) {
+    th {
+      width: 7rem;
+      white-space: normal;
+    }
+  }
+</style>

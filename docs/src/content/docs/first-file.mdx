@@ -1,0 +1,101 @@
+---
+title: Your first file
+description: Install Gulfo, write a file and read parts of it back, in Python.
+---
+
+import { Steps } from '@astrojs/starlight/components';
+
+You need Python 3.12 or later. This takes a few minutes.
+
+<Steps>
+
+1. **Install Gulfo**
+
+   ```sh
+   pip install gulfo
+   ```
+
+2. **Make some data**
+
+   We'll invent a small flood study: how deep the water is each year for 30 years, in three scenarios.
+
+   ```python
+   import numpy as np
+   import gulfo
+
+   years = np.arange(2025, 2055)
+   y, x = np.mgrid[0:400, 0:600]
+   ground = 2 + np.sin(x / 90) + np.cos(y / 70)
+   rise = np.array([0.01, 0.02, 0.04])[:, None, None, None]  # m a year
+   sea = 1 + rise * (years - 2025)[None, :, None, None]
+   depth = np.maximum(sea - ground, 0).round(2).astype("float32")
+
+   print(depth.shape)  # (3, 30, 400, 600)
+   ```
+
+3. **Write the file**
+
+   The grid says where the pixels are: the coordinate system, the pixel size and corner, and the number of rows and columns.
+
+   ```python
+   grid = gulfo.RegularGrid(
+       "EPSG:32615",                         # UTM zone 15N
+       (30, 0, 700_000, 0, -30, 3_300_000),  # 30 m pixels
+       (400, 600),
+       levels=2,                             # two coarser copies
+   )
+
+   with gulfo.create("flood.gulfo", grid) as f:
+       a = f.create_array(
+           "depth", "float32",
+           axes={"year": years},
+           chunks=(1, 10, 256, 256),  # runs, years, rows, columns
+           overview="mean",
+       )
+       a.append({"scenario": ["low", "middle", "high"]}, depth)
+   ```
+
+   `levels` adds coarser copies of each map, for zooming out. `chunks` is the size of the blocks that are read together: here 1 run, 10 years and 256 × 256 pixels.
+
+   The values take 86 MB in memory. The file is about 1 MB.
+
+4. **Read one map**
+
+   ```python
+   with gulfo.open("flood.gulfo") as f:
+       m = f["depth"].read(scenario="high", year=2050)
+       print(m.data.shape)   # (1, 1, 400, 600)
+   ```
+
+5. **Read one spot through all the years**
+
+   ```python
+   with gulfo.open("flood.gulfo") as f:
+       s = f["depth"].read(scenario="high", window=(200, 201, 300, 301))
+       print(s.to_polars())   # a table with a row for each year
+   ```
+
+</Steps>
+
+You choose by name. Use a single value (`year=2050`), a list (`year=[2030, 2050]`) or a range that includes both ends (`year=(2030, 2039)`). Leave a name out to get all of it.
+
+## Read from the web
+
+Give `gulfo.open` a web address in place of a file name:
+
+```python
+url = "https://datafor-us.github.io/gulfo-sample-data/us-climate/"
+
+with gulfo.open(url + "precipitation-counties.gulfo", grids=url + "grids/counties.gulfo") as f:
+    july = f["precipitation"].read(month=np.datetime64("2023-07-01"))
+    print(july.data.shape)   # (1, 1, 3108): a value for each county
+    print(f.io_stats)        # how much was downloaded
+```
+
+The file is 10.6 MB. This reads about 1.3 MB of it, in two requests. (The county shapes are in a file of their own, which several datasets share.)
+
+## Next
+
+- [See your file on a map](/gulfo/see-on-a-map/)
+- [Use polygons in place of pixels](/gulfo/polygons/)
+- [Add more runs and years later](/gulfo/growing/)

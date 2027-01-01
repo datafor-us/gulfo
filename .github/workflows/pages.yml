@@ -1,4 +1,5 @@
-# Builds Gulfo Explorer and publishes it on GitHub Pages: https://datafor-us.github.io/gulfo/
+# Builds the documentation and Gulfo Explorer, and publishes them on GitHub Pages:
+# https://datafor-us.github.io/gulfo/ and https://datafor-us.github.io/gulfo/explorer/
 # Runs for each release (release.yml), and when it's started by hand.
 # Setup: RELEASING.md.
 name: Pages
@@ -15,7 +16,7 @@ permissions: {}
 
 jobs:
   build:
-    name: Build the Explorer
+    name: Build the site
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -40,9 +41,12 @@ jobs:
       - run: npm ci
       - run: npm run wasm
       - run: npm run build
+      - name: The documentation, with the Explorer in it
+        working-directory: docs
+        run: npm ci && npm run build && cp -r ../explorer/app/dist dist/explorer
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: explorer/app/dist
+          path: docs/dist
 
   deploy:
     name: Deploy

@@ -1,0 +1,123 @@
+{
+ "polygons": [
+  {
+   "format": "Gulfo",
+   "files": 1,
+   "bytes": 7177043,
+   "map": {
+    "requests": 3,
+    "bytes": 3383723
+   },
+   "series": {
+    "requests": 17,
+    "bytes": 1703720
+   }
+  },
+  {
+   "format": "NetCDF-4 / HDF5",
+   "files": 1,
+   "bytes": 22505760,
+   "map": {
+    "requests": 45,
+    "bytes": 11457088
+   },
+   "series": {
+    "requests": 22,
+    "bytes": 5466400
+   }
+  },
+  {
+   "format": "Zarr",
+   "files": 179,
+   "bytes": 15054133,
+   "map": {
+    "requests": 35,
+    "bytes": 7417305
+   },
+   "series": {
+    "requests": 19,
+    "bytes": 846417
+   }
+  },
+  {
+   "format": "GeoParquet",
+   "files": 1,
+   "bytes": 22534673,
+   "map": {
+    "requests": 53,
+    "bytes": 13621777
+   },
+   "series": {
+    "requests": 12,
+    "bytes": 2873873
+   }
+  },
+  {
+   "format": "GeoPackage",
+   "files": 1,
+   "bytes": 318722048,
+   "map": {
+    "requests": 100,
+    "bytes": 27574272
+   },
+   "series": {
+    "requests": 693,
+    "bytes": 11354112
+   }
+  }
+ ],
+ "raster": [
+  {
+   "format": "Gulfo",
+   "files": 1,
+   "bytes": 32029393,
+   "map": {
+    "requests": 2,
+    "bytes": 5323004
+   },
+   "series": {
+    "requests": 7,
+    "bytes": 2625849
+   }
+  },
+  {
+   "format": "NetCDF-4 / HDF5",
+   "files": 1,
+   "bytes": 45709055,
+   "map": {
+    "requests": 33,
+    "bytes": 8388608
+   },
+   "series": {
+    "requests": 18,
+    "bytes": 4456448
+   }
+  },
+  {
+   "format": "Zarr",
+   "files": 98,
+   "bytes": 58479469,
+   "map": {
+    "requests": 20,
+    "bytes": 9748927
+   },
+   "series": {
+    "requests": 10,
+    "bytes": 3665054
+   }
+  },
+  {
+   "format": "GeoTIFF (COG)",
+   "files": 60,
+   "bytes": 51019093,
+   "map": {
+    "requests": 3,
+    "bytes": 688946
+   },
+   "series": {
+    "requests": 177,
+    "bytes": 4538368
+   }
+  }
+ ]
+}

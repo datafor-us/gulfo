@@ -1,0 +1,8 @@
+---
+// The home page has no menu, so on a phone the site's sections go at its top.
+import Default from '@astrojs/starlight/components/Banner.astro';
+import Sections from './Sections.astro';
+---
+
+{!Astro.locals.starlightRoute.hasSidebar && <Sections class="strip md:sl-hidden" />}
+<Default />

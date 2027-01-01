@@ -1,0 +1,30 @@
+---
+// Starlight's own footer, then who makes Gulfo.
+import Default from '@astrojs/starlight/components/Footer.astro';
+import datafor from '../assets/datafor-white.svg';
+---
+
+<Default />
+<div class="maker not-content">
+  <img src={datafor.src} width={datafor.width} height={datafor.height} alt="Datafor" />
+  <span>© 2026 Datafor LLC</span>
+</div>
+
+<style>
+  .maker {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem 2rem;
+    margin-top: 3rem;
+    padding: 1.25rem 1.5rem;
+    background: #000;
+    color: #fff;
+    font-size: var(--sl-text-sm);
+  }
+  img {
+    height: 2.5rem;
+    width: auto;
+  }
+</style>

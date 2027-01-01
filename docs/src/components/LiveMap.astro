@@ -1,0 +1,94 @@
+---
+// The Explorer in the page. It loads once it's asked for: until then, this is a picture of it.
+import { Image } from 'astro:assets';
+import poster from '../assets/explorer.png';
+
+interface Props {
+  /** What the Explorer shows: the part of its address after the # */
+  view: string;
+  alt: string;
+}
+const { view, alt } = Astro.props;
+const src = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/explorer/#${view}`;
+---
+
+<live-map class="not-content" data-src={src}>
+  <button type="button">
+    <Image src={poster} alt={alt} />
+    <span>Try it live</span>
+  </button>
+</live-map>
+<p class="caption"><a href={src}>Open it in a page of its own</a></p>
+
+<script>
+  class LiveMap extends HTMLElement {
+    connectedCallback() {
+      this.querySelector('button')!.addEventListener('click', () => {
+        const frame = document.createElement('iframe');
+        frame.src = this.dataset.src!;
+        frame.title = 'Gulfo Explorer';
+        this.replaceChildren(frame);
+        frame.focus();
+      });
+    }
+  }
+  customElements.define('live-map', LiveMap);
+</script>
+
+<style is:global>
+  live-map {
+    display: block;
+    aspect-ratio: 16 / 10;
+    border: 3px solid var(--pink);
+    overflow: hidden;
+  }
+  live-map > * {
+    display: block;
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: 0;
+  }
+  live-map button {
+    position: relative;
+    cursor: pointer;
+    background: none;
+  }
+  live-map img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: top;
+  }
+  live-map span {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    transform: translate(-50%, -50%);
+    padding: 0.8rem 1.8rem;
+    font-size: var(--sl-text-lg);
+    font-weight: 750;
+    white-space: nowrap;
+    color: #fff;
+  }
+  live-map span::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    transform: var(--slant);
+    background: #000;
+  }
+  live-map button:hover span,
+  live-map button:focus-visible span {
+    color: #000;
+  }
+  live-map button:hover span::before,
+  live-map button:focus-visible span::before {
+    background: var(--pink);
+  }
+  @media (max-width: 40rem) {
+    live-map {
+      aspect-ratio: 3 / 4;
+    }
+  }
+</style>

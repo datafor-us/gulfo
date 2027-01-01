@@ -1,0 +1,8 @@
+---
+// Links to the site's sections, with the current one marked.
+const { sections } = Astro.locals;
+---
+
+<nav class:list={['sections not-content print:hidden', Astro.props.class]} aria-label="Sections">
+  {sections.map(({ label, href, current }) => <a href={href} aria-current={current ? 'true' : undefined}>{label}</a>)}
+</nav>

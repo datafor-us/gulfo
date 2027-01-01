@@ -1,0 +1,18 @@
+---
+// The logo, the search box, and the links together in one slab. On a phone, the links are in the menu.
+import Search from '@astrojs/starlight/components/Search.astro';
+import SiteTitle from '@astrojs/starlight/components/SiteTitle.astro';
+import SocialIcons from '@astrojs/starlight/components/SocialIcons.astro';
+import Sections from './Sections.astro';
+import ThemeToggle from './ThemeToggle.astro';
+---
+
+<div class="bar">
+  <div class="title"><SiteTitle /></div>
+  <Search />
+  <div class="slab print:hidden">
+    <Sections class="sl-hidden md:sl-flex" />
+    <span class="sl-hidden md:sl-flex"><SocialIcons /></span>
+    <ThemeToggle />
+  </div>
+</div>

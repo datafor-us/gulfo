@@ -1,0 +1,54 @@
+---
+title: Many maps, one small file
+description: Gulfo keeps many maps of the same place in one file, and reads just the part you need, from your disk or over the web.
+template: splash
+hero:
+  tagline: Gulfo is an open file format for many maps of the same place, such as model runs, scenarios and years. Open one map, or the whole history of one spot, without downloading the rest.
+  image:
+    file: ../../assets/stack.svg
+  actions:
+    - text: Make your first file
+      link: /gulfo/first-file/
+      icon: right-arrow
+    - text: Why Gulfo?
+      link: /gulfo/why/
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+import Bars from '../../components/Bars.astro';
+import LiveMap from '../../components/LiveMap.astro';
+
+## See it work
+
+This is the average temperature of every county in the lower 48 states, for every month since 1895. That's almost 5 million values in one 6 MB Gulfo file, on an ordinary web host. Your browser fetches only the parts it shows.
+
+<LiveMap
+  view="url=https://datafor-us.github.io/gulfo-sample-data/us-climate/gulfo-library.json&dataset=temperature-counties&place=-97.7,30.3"
+  alt="Gulfo Explorer showing a map of July 2023 temperatures by county, and a chart of one county's temperature since 1895"
+/>
+
+## What you get
+
+<CardGrid>
+  <Card title="One file" icon="document">
+    Shapes, values, dates and scenario names stay together. There are no folders of GeoTIFFs to keep in order.
+  </Card>
+  <Card title="Small, and exact" icon="approve-check">
+    Gulfo tries several ways to compress each block and keeps the smallest. Every value comes back exactly as you stored it.
+  </Card>
+  <Card title="Quick in both directions" icon="rocket">
+    Draw one map, or chart one place through every year and run. Both read a small part of the file.
+  </Card>
+  <Card title="No server needed" icon="cloud-download">
+    Put the file on a web host or in cloud storage. Python, QGIS and the browser read it from there.
+  </Card>
+</CardGrid>
+
+## How it compares
+
+We stored the same data in five formats: 10,000 polygons, with 12 model runs of 50 years each.
+
+<Bars data="polygons" show="map" title="Downloaded to draw one map (one run, one year, and all the shapes)" />
+
+[See the full comparison](/gulfo/comparison/), including where other formats do better.

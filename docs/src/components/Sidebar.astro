@@ -1,0 +1,8 @@
+---
+// On a phone, the menu starts with the site's sections: there's no room for them at the top.
+import Default from '@astrojs/starlight/components/Sidebar.astro';
+import Sections from './Sections.astro';
+---
+
+<Sections class="list md:sl-hidden" />
+<Default />

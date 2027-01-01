@@ -826,8 +826,21 @@ class File:
 
     def create_array(self, name, dtype, *, axes=None, chunks, fill_value=None, overview=None, overview_levels=None,
                      overview_decimals="auto", pipelines=None, codec_selection="ranked", attrs=None) -> Array:
-        """Define a new array with dims (entry, *axes, *spatial); arguments as in the reference
-        implementation's ``File.create_array``."""
+        """Define a new array with dims (entry, *axes, *spatial).
+
+        ``axes`` maps each axis's name to its values (or an ``Axis``), in dimension order.
+        ``chunks`` is the chunk size along each dimension, entries first. ``fill_value`` marks
+        missing values (default: NaN for floats, none otherwise).
+
+        ``overview`` is how cells are combined for the overview levels: "mean", "sum", "min",
+        "max", "mode", "nearest" or None (no overviews). ``overview_levels`` is how many levels
+        (default: the grid's). ``overview_decimals`` is the decimal places that float means and
+        sums are rounded to ("auto": those of the first data written; None: not rounded).
+
+        ``pipelines`` lists the codec pipelines to choose from (SPEC §5; default: a list that
+        suits the dtype). ``codec_selection`` is "ranked" (estimate their sizes for
+        each chunk and try only the best), "smallest" (try them all) or "first" (always use the
+        first). ``attrs`` are the array's attributes (SPEC §2.7)."""
         ax = []
         for aname, spec in dict(axes or {}).items():
             spec = spec if isinstance(spec, Axis) else Axis(spec)

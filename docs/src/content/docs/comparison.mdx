@@ -1,0 +1,61 @@
+---
+title: Comparison with other formats
+description: The same data in Gulfo, NetCDF, Zarr, GeoParquet, GeoPackage and GeoTIFF, measured.
+---
+
+import Bars from '../../components/Bars.astro';
+
+We put the same made-up data in each format, and measured how large it is and how much must be downloaded to read parts of it.
+
+**In short:** Gulfo gives the smallest file in both tests. It's a strong choice for maps and histories of the same place. For reading one raster map at a time, a cloud-optimized GeoTIFF is better.
+
+## Polygons
+
+10,000 polygons with detailed borders, and a value for each of 12 model runs and 50 years: 6 million values.
+
+<Bars data="polygons" show="size" title="Size on disk" />
+
+<Bars data="polygons" show="map" title="Downloaded to draw one map (one run, one year, and all the shapes)" />
+
+<Bars data="polygons" show="series" title="Downloaded to chart one polygon (every run and year)" />
+
+Neighboring polygons share borders, and Gulfo stores each border once. That's much of the difference in the first two charts. For the history of one polygon, Zarr downloads the least.
+
+## Pixels
+
+A raster of 1,024 × 1,024 pixels, with 6 model runs and 10 years: 63 million values.
+
+<Bars data="raster" show="size" title="Size on disk" />
+
+<Bars data="raster" show="map" title="Downloaded to draw one map" />
+
+<Bars data="raster" show="series" title="Downloaded to chart one pixel (every run and year)" />
+
+A GeoTIFF holds just one map, so reading one map wastes nothing. A Gulfo block holds ten years, so the first map brings the other nine with it, and stepping through those years then needs no more downloads. To chart a pixel, the GeoTIFFs must all be opened, which takes many more requests. Each request adds a wait, so on a real network that is slow.
+
+## What each can hold
+
+<div class="dense">
+
+| | Gulfo | GeoTIFF (COG) | NetCDF-4 | Zarr | GeoParquet | GeoPackage |
+|---|---|---|---|---|---|---|
+| Pixels | Yes | Yes | Yes | Yes | No | Yes, as image tiles |
+| Polygons | Yes | No | By convention | By convention | Yes | Yes |
+| Many runs and years | Yes | As bands or files | Yes | Yes | As columns or rows | As columns or rows |
+| Coarser copies for zooming out | Yes, polygons too | Yes | No | By convention | No | Pixels only |
+| One file | Yes | One per map, usually | Yes | Usually many | Yes | Yes |
+| Opens in most GIS software | No, with a plugin for QGIS | Yes | Often | Sometimes | Often | Yes |
+
+</div>
+
+"By convention" means that the format can hold it, but programs must agree on how, and not all do.
+
+## About these tests
+
+- **The data is made up**, so that anyone can repeat this. Your data will give other numbers.
+- **We tried to be fair.** Formats with blocks got the same blocks as Gulfo. Each used its usual compression: gzip for NetCDF, and zstd for Zarr, GeoParquet and GeoTIFF. Zarr can also use the compressor that Gulfo often picks (pcodec), which would make it smaller.
+- **Polygons needed a decision in some formats.** In NetCDF and Zarr, we stored the borders as plain arrays. GeoParquet has a column for each run and year. GeoPackage has a row for each value, with indexes, which is why it's so large.
+- **Each read starts fresh**, with a common Python package for that format. Other programs and settings will give other numbers.
+- **We counted bytes and requests, not seconds**, since time depends on your network.
+
+You can run it yourself: [`benchmarks/format_figures.py`](https://github.com/datafor-us/gulfo/blob/main/benchmarks/format_figures.py).

@@ -1,0 +1,40 @@
+---
+title: See data on a map
+description: Open Gulfo data in your browser with Gulfo Explorer.
+---
+
+import LiveMap from '../../components/LiveMap.astro';
+
+[**Gulfo Explorer**](/gulfo/explorer/) is a web page that shows Gulfo data on a map. There's nothing to install.
+
+<LiveMap
+  view="url=https://datafor-us.github.io/gulfo-sample-data/us-climate/gulfo-library.json&dataset=temperature-counties"
+  alt="Gulfo Explorer showing a map of July 2023 temperatures by county, and a chart of one county's temperature since 1895"
+/>
+
+## Open something
+
+Choose **Open** at the top. You can pick:
+
+- a **sample**, real public data from the U.S. Geological Survey and NOAA;
+- a **file on your computer**, such as the `flood.gulfo` from [your first file](/gulfo/first-file/). It stays on your computer: the page reads it without uploading it;
+- a **web address** of a Gulfo file or library.
+
+## Things to try
+
+- **Click the map** to chart that place through time.
+- **Move the slider**, or press play, to step through the years.
+- **Choose Compare** to put two maps side by side, or swipe between them.
+- **Share what you see.** The page's address holds your choices, so you can copy it into an email.
+
+## Put it on your own site
+
+Every view has an address, so you can show one in a frame:
+
+```html
+<iframe
+  src="https://datafor-us.github.io/gulfo/explorer/#url=https://data.example.org/flood/"
+  width="100%" height="600"></iframe>
+```
+
+You can also host the Explorer yourself, change its name and colors, or add your own charts. See [making your own viewer](/gulfo/viewer/).

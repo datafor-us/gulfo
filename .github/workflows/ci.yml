@@ -1,5 +1,6 @@
 # Tests: the Rust crates (with the C and Fortran ABI), the Python bindings and the independent
-# Python reader, the QGIS plugin (LTR and latest), the Explorer, the conformance corpus, lint,
+# Python reader, the QGIS plugin (LTR and latest), the Explorer, the documentation site, the
+# conformance corpus, lint,
 # and the license files.
 name: CI
 
@@ -113,6 +114,23 @@ jobs:
           path: |
             explorer/test-results
             explorer/playwright-report
+
+  docs:
+    name: Documentation site
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm ci
+      # checks the links between pages too
+      - run: npm run build
 
   msrv:
     name: Rust (minimum version)

@@ -2,18 +2,21 @@
 
 Gulfo is a single-file format for many attribute sets (simulation runs, scenarios, …) on one fixed grid, either regular (masked raster) or irregular (a polygon coverage stored as an arc-node topology). It has a columnar catalog of entries, balanced multidimensional chunks, lossless per-chunk codec selection, COG-like overviews for both grid types, external grid files referenced by fingerprint, and append support.
 
+**New here? Start with the [documentation](https://datafor-us.github.io/gulfo/).** This page and the ones below have the details.
+
 - [SPEC.md](SPEC.md): format specification, draft 0.1
 - [ANALYSIS.md](ANALYSIS.md): analysis files, pipelines that derive arrays from Gulfo datasets, draft 0.1, implemented by the Rust crate (feature `analysis`), the Python module and the C API
 - [crates/gulfo](crates/gulfo): the Rust implementation (reader and writer)
 - [crates/gulfo-py](crates/gulfo-py): its Python module, `gulfo`, and the `gulfo` command
 - [crates/gulfo-browse](crates/gulfo-browse): selection logic for interfaces that browse Gulfo data (dataset facets, catalog and axis choices, default symbology, overview level for a map scale), shared by the QGIS plugin, `gulfo-server` and the Explorer
 - [crates/gulfo-wasm](crates/gulfo-wasm): `gulfo-browse` compiled to WebAssembly, for web pages
-- [explorer](explorer): Gulfo Explorer, a web page that opens any Gulfo data and shows it on a map ([use it](https://datafor-us.github.io/gulfo/)), and the TypeScript packages it's made of, for viewers of your own
+- [explorer](explorer): Gulfo Explorer, a web page that opens any Gulfo data and shows it on a map ([use it](https://datafor-us.github.io/gulfo/explorer/)), and the TypeScript packages it's made of, for viewers of your own
 - [crates/gulfo-c](crates/gulfo-c): its C ABI ([gulfo.h](crates/gulfo-c/include/gulfo.h)) and Fortran module ([gulfo.f90](crates/gulfo-c/fortran/gulfo.f90))
 - [qgis-plugin](qgis-plugin): a QGIS plugin (3.44 LTR and 4.x) for browsing and displaying Gulfo files, collections, libraries and analyses
 - [reference](reference): `gulfo_reference`, an independent Python reader and checker written from the spec alone, which the Rust implementation's files are checked against
 - [conformance](conformance): files a reader must decode or reject, for checking implementations
-- [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md and this README, on synthetic data
+- [docs](docs): the documentation site
+- [benchmarks](benchmarks): scripts that reproduce the figures in SPEC.md, this README and the documentation site, on synthetic data
 
 `gulfo` is the module to use. `gulfo_reference` only reads and validates files (`python -m gulfo_reference check FILE`).
 

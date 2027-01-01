@@ -1,0 +1,406 @@
+/* The site's look, in Datafor's visual identity: black, white and hot pink, Raleway, and one angle.
+   The header and home page carry the color; pages for reading stay plain. */
+
+/* Files in src/fonts, under the license there (OFL.txt). The italic's digits have a file of their own. */
+@font-face { font-family: Raleway; font-style: normal; font-weight: 100 900; font-display: swap; src: url(../fonts/raleway-latin-wght-normal.woff2) format('woff2'); }
+@font-face { font-family: Raleway; font-style: italic; font-weight: 100 900; font-display: swap; src: url(../fonts/raleway-latin-wght-italic.woff2) format('woff2'); }
+@font-face { font-family: Raleway; font-style: italic; font-weight: 100 900; font-display: swap; src: url(../fonts/italic-figures.woff2) format('woff2'); unicode-range: U+30-39; }
+
+:root {
+  --pink: #ff1493;
+  --green: #39ff14;
+  --slant: skewX(-14.4deg);
+
+  --sl-font: Raleway, 'Avenir Next', 'Segoe UI';
+  --sl-text-body: 1.0625rem;
+  --sl-line-height: 1.6;
+  --sl-line-height-headings: 1.1;
+  --sl-shadow-sm: none;
+  --sl-shadow-md: none;
+  --sl-shadow-lg: none;
+
+  /* dark */
+  --sl-color-white: #fff;
+  --sl-color-gray-1: #f0f0f0;
+  --sl-color-gray-2: #dcdcdc;
+  --sl-color-gray-3: #a6a6a6;
+  --sl-color-gray-4: #6b6b6b;
+  --sl-color-gray-5: #3d3d3d;
+  --sl-color-gray-6: #1c1c1c;
+  --sl-color-black: #000;
+  --sl-color-accent-low: #3a0a24;
+  --sl-color-accent: var(--pink);
+  --sl-color-accent-high: #fff;
+  --sl-color-bg-nav: var(--pink);
+  --sl-color-bg-sidebar: #000;
+  --sl-color-hairline-shade: var(--sl-color-gray-5);
+}
+
+:root[data-theme='light'] {
+  --sl-color-white: #000;
+  --sl-color-gray-1: #111;
+  --sl-color-gray-2: #1f1f1f;
+  --sl-color-gray-3: #555;
+  --sl-color-gray-4: #757575;
+  --sl-color-gray-5: #c4c4c4;
+  --sl-color-gray-6: #ececec;
+  --sl-color-gray-7: #f6f6f6;
+  --sl-color-black: #fff;
+  --sl-color-accent-low: #ffd9ec;
+  --sl-color-accent-high: #000;
+  --sl-color-bg-nav: var(--pink);
+  --sl-color-bg-sidebar: #fff;
+}
+
+body {
+  font-weight: 500;
+  font-feature-settings: 'lnum';
+}
+table {
+  font-feature-settings: 'lnum', 'tnum';
+}
+:focus-visible {
+  outline: 3px solid currentColor;
+  outline-offset: 3px;
+}
+
+/* ---- Headings and links */
+h1,
+.sl-markdown-content :is(h2, h3):not(:where(.not-content *)) {
+  font-weight: 800;
+  font-style: italic;
+  letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+.sl-markdown-content :is(h4, h5, h6):not(:where(.not-content *)) {
+  font-weight: 800;
+}
+.sl-markdown-content a:not(:where(.not-content *)) {
+  color: var(--sl-color-white);
+  text-decoration: underline 2px var(--pink);
+  text-underline-offset: 0.2em;
+}
+.sl-markdown-content a:not(:where(.not-content *)):hover {
+  color: #000;
+  background: var(--pink);
+}
+.sl-markdown-content strong {
+  font-weight: 750;
+}
+
+/* names in the reference pages */
+.sl-markdown-content :is(h2, h3, h4) code:not(:where(.not-content *)) {
+  padding: 0;
+  background: none;
+  font-style: normal;
+  letter-spacing: 0;
+}
+
+/* ---- Header: pink in both themes */
+header.header {
+  border-bottom: 0;
+  color: #000;
+}
+.header :is(a, button, svg) {
+  color: #000;
+}
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  height: 100%;
+}
+.bar .title {
+  flex: none;
+  margin-right: auto;
+}
+.bar :is(button, a) {
+  cursor: pointer;
+}
+
+/* White slabs: the search box, and the links. What's in them stays upright. */
+.header button[data-open-modal],
+.slab {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  height: 2.5rem;
+  border: 0;
+  background: none;
+}
+.header button[data-open-modal]::before,
+.slab::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  transform: var(--slant);
+  background: #fff;
+}
+.header button[data-open-modal] {
+  flex: none;
+  width: auto;
+  padding: 0 0.8rem;
+  font-size: var(--sl-text-sm);
+}
+.header button[data-open-modal] svg {
+  font-size: 1.25rem;
+}
+.header button[data-open-modal] kbd {
+  color: #000;
+  background: none;
+}
+.header button[data-open-modal]:focus-visible {
+  outline-color: #000;
+}
+.slab {
+  flex: none;
+  gap: 0.9rem;
+  padding: 0 0.55rem;
+}
+.slab .sections {
+  gap: 1.35rem;
+  align-items: center;
+  font-size: var(--sl-text-sm);
+  font-weight: 700;
+}
+.sections a {
+  color: inherit;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.sections a:is(:hover, [aria-current]) {
+  text-decoration: underline 3px var(--pink);
+  text-underline-offset: 0.35em;
+}
+.slab a:has(> svg) {
+  display: flex;
+}
+.theme-toggle {
+  display: flex;
+  padding: 0.25rem;
+  border: 0;
+  background: none;
+}
+.theme-toggle:not([data-choice='auto']) .auto,
+.theme-toggle:not([data-choice='light']) .light,
+.theme-toggle:not([data-choice='dark']) .dark {
+  display: none;
+}
+/* the search box is a button with an icon until there's room for its words */
+@media (max-width: 71.99rem) {
+  .header button[data-open-modal] > :not(svg) {
+    display: none !important;
+  }
+}
+@media (min-width: 50rem) {
+  .slab {
+    padding: 0 0.9rem;
+  }
+}
+@media (min-width: 72rem) {
+  .slab {
+    gap: 1.25rem;
+  }
+  .header button[data-open-modal] {
+    flex: 0 1 15rem;
+    padding: 0 0.75rem 0 1rem;
+  }
+}
+
+/* the same links on a phone: first in the menu, or across the top of the home page */
+.sections.list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 1rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 3px solid var(--sl-color-white);
+}
+.sections.list a {
+  padding: 0.5rem;
+  font-weight: 750;
+}
+.sections.strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.25rem;
+  padding: 0.4rem var(--sl-nav-pad-x);
+  color: #fff;
+  background: #000;
+  font-size: var(--sl-text-sm);
+  font-weight: 700;
+}
+.sections.strip a {
+  padding-block: 0.4rem;
+}
+@media (min-width: 50rem) {
+  .sections:is(.list, .strip) {
+    display: none;
+  }
+}
+button.sl-menu-button.sl-menu-button {
+  border-radius: 0;
+  color: #fff;
+  background: #000;
+}
+
+/* the page's contents, on a phone */
+mobile-starlight-toc nav {
+  border: 0;
+}
+mobile-starlight-toc summary :is(.toggle, .display-current) {
+  color: #000;
+}
+mobile-starlight-toc summary .toggle {
+  border: 0;
+  border-radius: 0;
+  background: #fff;
+}
+
+/* ---- Where you are, in the sidebar and in the page */
+.sidebar-content a {
+  position: relative;
+  isolation: isolate;
+  border-radius: 0;
+}
+.sidebar-content a[aria-current='page'] {
+  color: #000;
+  background: none;
+  font-weight: 750;
+}
+.sidebar-content a[aria-current='page']::before {
+  content: '';
+  position: absolute;
+  /* the slant moves the top right and the bottom left, away from and towards the text */
+  inset: 0 0.35rem 0 -0.25rem;
+  z-index: -1;
+  transform: var(--slant);
+  background: var(--pink);
+}
+.sidebar-content .large {
+  font-weight: 800;
+}
+starlight-toc a[aria-current='true'] {
+  color: var(--sl-color-white);
+  font-weight: 750;
+  text-decoration: underline 3px var(--pink);
+  text-underline-offset: 0.25em;
+}
+
+/* ---- Slanted buttons. The slab is behind the text, which stays upright. */
+.sl-link-button {
+  position: relative;
+  isolation: isolate;
+  min-height: 3.125rem;
+  padding: 0.5rem 1.6rem;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-weight: 750;
+}
+.sl-link-button::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  transform: var(--slant);
+  background: var(--fill, none);
+  box-shadow: inset 0 0 0 2px #000;
+}
+.hero .sl-link-button.primary {
+  --fill: #000;
+  color: #fff;
+}
+.hero .sl-link-button:not(.primary) {
+  color: #000;
+}
+.hero .sl-link-button:hover {
+  --fill: #fff;
+  color: #000;
+}
+
+/* ---- Home: the header's pink goes on, edge to edge */
+/* Scrolling can bounce past the top. What shows then is the part of the page behind the header, and
+   above that, what's behind the page: pink in the window's top half, so that the bottom can bounce too. */
+html:has(.hero) {
+  background: var(--sl-color-bg);
+}
+html:has(.hero)::before {
+  content: '';
+  position: fixed;
+  inset: 0 0 50%;
+  z-index: -1;
+  background: var(--pink);
+}
+html:has(.hero) body {
+  background: linear-gradient(var(--pink), var(--pink)) top / 100% var(--sl-nav-height) no-repeat var(--sl-color-bg);
+}
+.hero {
+  color: #000;
+  background: var(--pink);
+  box-shadow: 0 0 0 100vmax var(--pink);
+  clip-path: inset(-1.5rem -100vmax 0);
+  padding-bottom: 2.5rem;
+  margin-bottom: 1.5rem;
+}
+.hero :is(h1, .tagline) {
+  color: #000;
+}
+.hero h1 {
+  font-weight: 800;
+  line-height: 1.02;
+}
+.hero .tagline {
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+/* ---- No icons, frames or rounded corners */
+.card {
+  border: 0;
+  border-top: 4px solid var(--sl-color-white);
+  padding: 1rem 0 1.5rem;
+}
+.card .icon {
+  display: none;
+}
+.card .title {
+  font-weight: 800;
+}
+.sl-markdown-content :is(code, img, pre, kbd):not(:where(.not-content *)),
+.pagination-links a,
+site-search dialog,
+.starlight-aside {
+  border-radius: 0;
+}
+.pagination-links a {
+  box-shadow: none;
+}
+.pagination-links a:hover {
+  border-color: var(--pink);
+}
+.sl-markdown-content thead th {
+  border-bottom: 3px solid var(--sl-color-white);
+}
+
+#starlight__search {
+  --sl-search-corners: 0;
+  --pagefind-ui-border-radius: 0;
+}
+
+.starlight-aside {
+  border-color: var(--pink);
+  background: var(--sl-color-gray-6);
+}
+.starlight-aside__title {
+  color: var(--sl-color-white);
+}
+
+/* a table of many columns */
+.dense table {
+  font-size: var(--sl-text-xs);
+}
+.dense :is(th, td) {
+  padding-inline: 0.35rem;
+}

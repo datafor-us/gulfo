@@ -1,0 +1,53 @@
+---
+// One button for the colors: the system's choice, then the other of light and dark, then the system's.
+// Keeps the choice where Starlight's own script (ThemeProvider) looks for it before the page is drawn.
+import { Icon } from '@astrojs/starlight/components';
+---
+
+<button type="button" class="theme-toggle">
+  <Icon name="laptop" class="auto" size="1.25rem" />
+  <Icon name="sun" class="light" size="1.25rem" />
+  <Icon name="moon" class="dark" size="1.25rem" />
+</button>
+
+<script is:inline>
+  (() => {
+    const key = 'starlight-theme';
+    const root = document.documentElement;
+    const light = matchMedia('(prefers-color-scheme: light)');
+    const system = () => (light.matches ? 'light' : 'dark');
+    const button = document.currentScript.previousElementSibling;
+    const stored = () => {
+      try {
+        const theme = localStorage.getItem(key);
+        return theme === 'light' || theme === 'dark' ? theme : '';
+      } catch {
+        return '';
+      }
+    };
+    // without storage, the choice lasts as long as the page
+    let choice = stored();
+    const show = () => {
+      root.dataset.theme = choice || system();
+      button.dataset.choice = choice || 'auto';
+      button.title = `Colors: ${choice || "your system's"}`;
+      button.setAttribute('aria-label', `Change colors (now ${choice || "your system's"})`);
+    };
+    show();
+    button.addEventListener('click', () => {
+      const other = system() === 'light' ? 'dark' : 'light';
+      choice = choice === '' ? other : choice === other ? system() : '';
+      try {
+        localStorage.setItem(key, choice);
+      } catch {}
+      show();
+    });
+    light.addEventListener('change', show);
+    // chosen in another tab
+    addEventListener('storage', (e) => {
+      if (e.key !== key) return;
+      choice = stored();
+      show();
+    });
+  })();
+</script>

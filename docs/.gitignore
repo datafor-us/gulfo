@@ -1,0 +1,10 @@
+dist/
+.astro/
+# made by scripts/pages.mjs
+src/content/docs/contributing/
+src/content/docs/reference/
+src/content/docs/specification/
+src/content/docs/python.md
+src/content/docs/python-module.md
+src/content/docs/release-notes.md
+src/content/docs/viewer.md
