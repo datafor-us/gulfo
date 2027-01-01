@@ -267,8 +267,10 @@ impl Paths {
 
     /// `href` relative to `base`, inside `root`.
     fn join(&self, href: &str) -> Result<PathBuf> {
-        if self.root.is_some() && is_url(&self.base) {
-            return self.confine(crate::remote::join(self.base.join("_"), href), href);
+        if is_url(&self.base) {
+            // not Path::join, which puts a backslash in a URL on Windows
+            let dir = self.base.to_string_lossy();
+            return self.confine(crate::remote::join(format!("{}/_", dir.trim_end_matches('/')), href), href);
         }
         self.confine(self.base.join(href), href)
     }
@@ -1940,6 +1942,26 @@ mod tests {
     use crate::data::Data;
     use crate::grid::RegularGrid;
     use crate::table::{ColType, Values};
+
+    /// Hrefs of an analysis on the web are URL references, on Windows too.
+    #[test]
+    fn hrefs_in_urls() {
+        for root in [None, Some(PathBuf::from("https://h.example"))] {
+            for base in ["https://h.example/a/b", "https://h.example/a/b/"] {
+                let paths = Paths { root: root.clone(), ..Paths::new(base.into(), Arc::new(Grids::none()), None) };
+                for (href, want) in [
+                    ("p.gulfo", "https://h.example/a/b/p.gulfo"),
+                    ("c/p.gulfo", "https://h.example/a/b/c/p.gulfo"),
+                    ("../p.gulfo", "https://h.example/a/p.gulfo"),
+                    ("/p.gulfo", "https://h.example/p.gulfo"),
+                ] {
+                    assert_eq!(paths.join(href).unwrap().to_str(), Some(want), "{href} in {base}");
+                }
+            }
+        }
+        let paths = Paths::new("https://h.example".into(), Arc::new(Grids::none()), None);
+        assert_eq!(paths.join("p.gulfo").unwrap().to_str(), Some("https://h.example/p.gulfo"));
+    }
 
     fn ints(name: &str, v: &[i64]) -> Column {
         Column::new(name, ColType::Prim(DType::Int64), Values::Prim(Data::Int64(v.to_vec())))
