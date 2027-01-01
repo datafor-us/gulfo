@@ -11,6 +11,7 @@ email=noreply@example.com
 homepage=https://github.com/datafor-us/gulfo
 repository=https://github.com/datafor-us/gulfo
 tracker=https://github.com/datafor-us/gulfo/issues
+icon=icon.svg
 category=Raster
 tags=gulfo,raster,mesh,scenarios,analysis
 experimental=True
